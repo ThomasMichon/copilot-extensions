@@ -105,3 +105,78 @@ def test_empty_unassigned_legacy_recovery_requires_qualified_binding_observation
     assert q.get_reservation(reserved.key).state == (
         SpawnState.FAILED if qualified else released.state
     )
+
+
+@pytest.mark.parametrize("present,expected", [(True, 0), (None, 0), (False, 1)])
+def test_pool_releasing_recovers_only_on_positive_creating_host_absence(
+    q: TaskQueue, present: bool | None, expected: int,
+) -> None:
+    publish(q, pool())
+    requested = task(q, exclusive_key="shared")
+    reserved, _ = place(q, requested)
+    q.record_spawn_worktree(
+        reserved.key, "wt-missing", ownership="created", execution_machine="host-a",
+        creating_host="host-a", driver="cli", allocation_project="repo-a",
+    )
+    q.request_spawn_release(reserved.key)
+    client = QueueBackedClient(q)
+    probed: list[tuple[str, str]] = []
+
+    def probe(worktree: str, project: str) -> bool | None:
+        probed.append((worktree, project))
+        return present
+
+    supervisor = Supervisor(
+        client,
+        machine="host-a",
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        worktree_directory_present_fn=probe,
+    )
+    assert supervisor.recover_stranded_releasing_reservations(now=701) == expected
+    assert probed == [("wt-missing", "repo-a")]
+    if expected:
+        assert q.get_reservation(reserved.key).state == SpawnState.FAILED
+        assert place(q, task(q, exclusive_key="shared"))[1]
+    else:
+        assert q.get_reservation(reserved.key).state == SpawnState.RELEASING
+
+
+def test_pool_releasing_never_retires_across_different_creating_host(q: TaskQueue) -> None:
+    publish(q, pool())
+    requested = task(q)
+    reserved, _ = place(q, requested)
+    q.record_spawn_worktree(
+        reserved.key, "wt-remote", ownership="created", execution_machine="host-a",
+        creating_host="host-a", driver="cli", allocation_project="repo-a",
+    )
+    q.request_spawn_release(reserved.key)
+    client = QueueBackedClient(q)
+    supervisor = Supervisor(
+        client,
+        machine="host-b",
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        worktree_directory_present_fn=lambda _wt, _proj: False,
+    )
+    assert supervisor.recover_stranded_releasing_reservations(now=701) == 0
+    assert q.get_reservation(reserved.key).state == SpawnState.RELEASING
+
+
+@pytest.mark.parametrize("concluded,expected", [(True, 1), (False, 0)])
+def test_unbound_concluded_releasing_recovers_without_matching_pool_labels(
+    q: TaskQueue, concluded: bool, expected: int,
+) -> None:
+    requested = q.create("abandoned cli task", repo="example", labels=["unmatched-label"])
+    reserved, _ = q.reserve_spawn(requested.id, reserved_by="cli:deadbeef")
+    q.request_spawn_release(reserved.key, detail="embody exited 1")
+    if concluded:
+        q.abandon(requested.id, permitted=True, reason="no longer needed")
+    client = QueueBackedClient(q)
+    supervisor = Supervisor(
+        client,
+        labels=["pool-label"],
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+    )
+    assert supervisor.recover_stranded_releasing_reservations(now=701) == expected
+    assert q.get_reservation(reserved.key).state == (
+        SpawnState.FAILED if expected else SpawnState.RELEASING
+    )

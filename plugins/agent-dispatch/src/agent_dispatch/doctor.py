@@ -54,6 +54,7 @@ from .client import DispatchError
 from .procutil import agent_worktrees_launch_prefix, no_window_kwargs
 from .queue_records import SpawnState, Status
 from .spawn_factories import _parse_fleet_body_handle, _parse_local_body_handle
+from .spawn_releasing_recovery import STRANDED_RELEASING_TIMEOUT_SECONDS
 
 log = logging.getLogger("agent-dispatch.doctor")
 
@@ -123,6 +124,12 @@ REPAIRABLE_VERDICT = "orphaned_worktree_gone"
 #: retry on the scheduler's own next pass, so this is never auto-repaired --
 #: see :func:`repair`'s verdict check.
 QUEUED_STUCK_RESERVATION_VERDICT = "queued_with_reservation_detail"
+
+#: Verdict for an aged handle-less ``RELEASING`` reservation whose worktree
+#: absence could not be positively confirmed via :func:`resolve_worktree`
+#: (for example, CLI lookup returned ``None`` or no worktree was recorded),
+#: preventing ``diagnose`` from falsely reporting ``healthy``.
+STRANDED_RELEASING_VERDICT = "stranded_releasing_reservation"
 
 
 @dataclass(frozen=True)
@@ -263,21 +270,28 @@ def _reservation_session_liveness(
     return None
 
 
-def resolve_worktree(worktree_id: str, *, timeout: float = 15.0) -> dict | None:
+def resolve_worktree(
+    worktree_id: str, *, project: str | None = None, timeout: float = 15.0,
+) -> dict | None:
     """Best-effort resolve one worktree's agent-worktrees tracking record.
 
     Returns ``None`` when the CLI is unavailable or the call fails outright
     -- an *indeterminate* result :func:`diagnose` must never treat as gone.
     An empty/absent record (agent-worktrees no longer tracks this worktree at
     all) reports back as ``{"status": "absent"}``, itself a confirmed-gone
-    signal (see :data:`GONE_STATUSES`).
+    signal (see :data:`GONE_STATUSES`). Passing ``project`` scopes the lookup
+    so ``agent-dispatch doctor`` works accurately outside a repository CWD.
     """
     prefix = agent_worktrees_launch_prefix()
     if prefix is None:
         return None
+    argv = [*prefix]
+    if isinstance(project, str) and project:
+        argv.extend(["--project", project])
+    argv.extend(["list", "--json", "--all", "--worktree-id", worktree_id])
     try:
         result = subprocess.run(  # noqa: S603 -- fixed argv, launcher resolved locally
-            [*prefix, "list", "--json", "--all", "--worktree-id", worktree_id],
+            argv,
             check=False,
             capture_output=True,
             text=True,
@@ -376,7 +390,11 @@ def diagnose(
         )
 
     if worktree_id:
-        wt = resolve(worktree_id)
+        project = reservation.get("allocation_project")
+        if resolve is resolve_worktree and isinstance(project, str) and project:
+            wt = resolve_worktree(worktree_id, project=project)
+        else:
+            wt = resolve(worktree_id)
         if wt is not None:
             wt_status = wt.get("status")
             if wt_status in GONE_STATUSES:
@@ -385,6 +403,22 @@ def diagnose(
                     f"worktree {worktree_id!r} is {wt_status} -- this task can never "
                     "resume there; safe to unbind and re-queue",
                 )
+
+    if reservation.get("state") == SpawnState.RELEASING and not reservation.get("session_handle"):
+        updated_at = reservation.get("updated_at")
+        reserved_at = reservation.get("reserved_at")
+        anchor = updated_at if isinstance(updated_at, (int, float)) else reserved_at
+        if isinstance(anchor, (int, float)) and (now - anchor) >= STRANDED_RELEASING_TIMEOUT_SECONDS:
+            age = now - anchor
+            detail = reservation.get("detail") or "no detail recorded"
+            return result(
+                STRANDED_RELEASING_VERDICT,
+                f"spawn reservation {reservation_key} has remained handle-less in "
+                f"RELEASING for {age:.0f}s ({detail}) -- verify worktree/session "
+                "absence and clear with `agent-dispatch reservations fail "
+                f"{reservation_key} --force"
+                f"{' --confirmed-absent' if worktree_id else ''}`",
+            )
 
     if status == "started":
         lease_expires_at = task.get("lease_expires_at")
@@ -434,22 +468,28 @@ def repair(diagnosis: Diagnosis, client: DispatchClient, *, reason: str) -> dict
         }
     actions: dict[str, Any] = {"task_id": diagnosis.task_id}
     task_is_terminal = diagnosis.status in Status.CONCLUDED
+    reservation_only = task_is_terminal or diagnosis.status == Status.QUEUED
     if diagnosis.reservation_key:
         try:
             fail_result = client.fail_spawn(
                 diagnosis.reservation_key,
                 detail=reason,
-                force=task_is_terminal,
-                confirmed_absent=task_is_terminal,
+                force=reservation_only,
+                confirmed_absent=reservation_only,
                 release_requested=True,
             )
             actions["reservation"] = {"state": fail_result.get("state")}
         except Exception as exc:
             actions["reservation"] = {"error": str(exc)}
-    if task_is_terminal:
+    if reservation_only:
         actions["task"] = {
-            "skipped": f"status {diagnosis.status!r} is already terminal -- only "
-            "the stale reservation was cleared, no task transition attempted"
+            "skipped": (
+                f"status {diagnosis.status!r} is already terminal -- only "
+                "the stale reservation was cleared, no task transition attempted"
+                if task_is_terminal
+                else "status 'queued' is already queued -- only the stale "
+                "reservation was cleared, no task transition attempted"
+            )
         }
         return actions
     owner = diagnosis.owner or ""
@@ -544,12 +584,16 @@ def diagnose_many(
             # that concluded-status case, clears only the stale reservation
             # (never attempting the invalid `yield_task`/`release` task
             # transition; see `repair()`'s own concluded-status branch,
-            # copilot-extensions#3025). Any other non-examined,
-            # non-concluded status (e.g. `queued`/`proposed`, which have no
-            # owner/reservation to repair in the first place) is still
-            # excluded.
+            # copilot-extensions#3025) or a `queued` task whose confirmed-absent
+            # worktree is still held by a stale `releasing` reservation. Any
+            # other non-examined, non-concluded status (e.g. `proposed`, which
+            # has no owner/reservation to repair) stays excluded.
             if d.verdict == REPAIRABLE_VERDICT
-            and (d.status in EXAMINED_STATUSES or d.status in Status.CONCLUDED)
+            and (
+                d.status in EXAMINED_STATUSES
+                or d.status in Status.CONCLUDED
+                or d.status == Status.QUEUED
+            )
         ]
     return payload
 

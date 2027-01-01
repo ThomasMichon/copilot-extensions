@@ -8,7 +8,7 @@ from typing import Any
 
 from .client import DispatchError
 from .ordinary_native_bindings import RESERVATION_NATIVE_IDENTITY_PROTOCOL
-from .queue import SpawnState
+from .queue import SpawnState, Status
 
 log = logging.getLogger("agent-dispatch.supervisor")
 
@@ -18,6 +18,54 @@ log = logging.getLogger("agent-dispatch.supervisor")
 #: trusted for the sibling "stuck mid-launch" gap (#3354), not a new
 #: judgment call.
 STRANDED_RELEASING_TIMEOUT_SECONDS = 600.0
+
+
+def _pool_releasing_worktree_confirmed_absent(
+    supervisor: Any, reservation: dict[str, Any], task: dict[str, Any],
+) -> bool:
+    """Confirm positive local absence for a handle-less pool RELEASING row.
+
+    Mirrors ``Supervisor._reserving_worktree_confirmed_absent``: age alone can
+    never retire an accountable pool placement, so this requires every
+    identity, ownership, creating-host, and unresolved-retry guard to hold
+    before probing ``worktree_directory_present_fn`` and requiring an explicit
+    ``False`` return.
+    """
+    worktree = reservation.get("worktree")
+    probe_project = reservation.get("allocation_project")
+    creating_host = reservation.get("creating_host")
+    machine = getattr(supervisor, "machine", None)
+    if (
+        reservation.get("session_handle")
+        or reservation.get("cooling_token")
+        or task.get("owner") is not None
+        or task.get("owner_session_id") is not None
+        or not isinstance(worktree, str)
+        or not worktree
+        or reservation.get("worktree_ownership") != "created"
+        or not isinstance(creating_host, str)
+        or not isinstance(machine, str)
+        or not machine
+        or creating_host.casefold() != machine.casefold()
+        or not isinstance(probe_project, str)
+        or not probe_project
+    ):
+        return False
+    if (
+        reservation.get("startup_complete") is not True
+        and reservation.get("startup_fenced") is not True
+    ):
+        from .supervisor_pool_retry import reconcile_retry_completion
+
+        if reconcile_retry_completion(supervisor, reservation, task, observe_only=True) is not None:
+            return False
+    probe = getattr(supervisor, "worktree_directory_present_fn", None)
+    if probe is None:
+        return False
+    try:
+        return probe(worktree, probe_project) is False
+    except Exception:
+        return False
 
 
 def qualified_handleless_identity(supervisor: Any, reservation: dict) -> dict | None:
@@ -96,10 +144,23 @@ def recover_stranded_releasing_reservations(
     """
     now = time.time() if now is None else now
     recovered = 0
+    candidates: dict[str, dict[str, Any]] = {}
     for res in supervisor._pool_reservations(state=SpawnState.RELEASING):
         key = str(res.get("key") or "")
-        if not key:
-            continue
+        if key:
+            candidates[key] = res
+    if getattr(supervisor, "labels", None):
+        list_safe = getattr(supervisor, "_list_reservations_safe", None)
+        if callable(list_safe):
+            for res in list_safe(
+                state=SpawnState.RELEASING,
+                repo=getattr(supervisor, "repo", None),
+                limit=10000,
+            ):
+                key = str(res.get("key") or "")
+                if key and key not in candidates:
+                    candidates[key] = res
+    for key, res in candidates.items():
         if res.get("session_handle"):
             continue  # a real handle exists -- the liveness-checked path owns this
         reserved_at = res.get("reserved_at")
@@ -113,7 +174,9 @@ def recover_stranded_releasing_reservations(
             task = supervisor.client.get(res["task_id"])
         except DispatchError:
             continue  # task vanished; leave the reservation for a human
-        if not supervisor._matches_pool(task):
+        matches_pool = supervisor._matches_pool(task)
+        task_concluded = task.get("status") in Status.CONCLUDED
+        if not matches_pool and not task_concluded:
             continue
         current = qualified_handleless_identity(supervisor, res)
         if current is None:
@@ -122,12 +185,59 @@ def recover_stranded_releasing_reservations(
             continue
         native = current["reservation_native_session_id"]
         if native is not None:
+            if not matches_pool:
+                continue
             recovered += retire_historical_native(
                 supervisor, current, task, native_session_id=native,
             )
             continue
-        if current.get("reservation_pool_bound") is not False:
-            log.warning("release %s retains pool or unqualified placement custody", key)
+        pool_bound = current.get("reservation_pool_bound")
+        if pool_bound is not False:
+            if not matches_pool or pool_bound is not True or not _pool_releasing_worktree_confirmed_absent(
+                supervisor, current, task,
+            ):
+                log.warning("release %s retains pool or unqualified placement custody", key)
+                continue
+            try:
+                detail = (
+                    "auto-recovered by recover_stranded_releasing_reservations: "
+                    f"pool RELEASING with no session_handle for "
+                    f"{now - anchor:.0f}s (>= "
+                    f"{STRANDED_RELEASING_TIMEOUT_SECONDS:.0f}s bound) and "
+                    f"created worktree {current.get('worktree')!r} positively "
+                    "confirmed absent on creating host"
+                )
+                if (
+                    current.get("startup_complete") is not True
+                    and current.get("startup_fenced") is not True
+                ):
+                    supervisor.client.request_spawn_release(
+                        key,
+                        detail=detail,
+                        worktree=current.get("worktree"),
+                        finished_startup_revision=current.get("startup_revision"),
+                    )
+                supervisor.client.retire_spawn(
+                    key,
+                    exact_absence=True,
+                    detail=detail,
+                    conclusion_state="skipped",
+                )
+            except DispatchError:
+                log.exception(
+                    "failed to auto-recover confirmed-absent pool releasing reservation %s",
+                    key,
+                )
+                continue
+            recovered += 1
+            log.warning(
+                "auto-recovered confirmed-absent pool releasing reservation %s for task %s "
+                "(handle-less, worktree %r absent, stuck %.0fs)",
+                key,
+                task.get("id"),
+                current.get("worktree"),
+                now - anchor,
+            )
             continue
         try:
             supervisor.client.fail_spawn(

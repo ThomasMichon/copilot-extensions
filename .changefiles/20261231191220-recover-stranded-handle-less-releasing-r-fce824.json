@@ -1,0 +1,9 @@
+{
+  "comment": "Recover stranded handle-less RELEASING reservations on confirmed-absent pool worktrees and concluded unbound tasks, and fix doctor resolution and queued repair blind spots",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
