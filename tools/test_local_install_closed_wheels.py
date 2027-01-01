@@ -814,10 +814,14 @@ def test_source_preparation_never_overwrites_reserved_identity(application: dict
     assert (application["output"] / "source/app" / reserved.name).read_bytes() == reserved.read_bytes()
 
 
-def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(tmp_path: Path) -> None:
+def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from contextlib import ExitStack
     from datetime import datetime, timezone
-    from types import SimpleNamespace
+    import ssl
+    from types import ModuleType, SimpleNamespace
+    import installer_wheel_acquisition as acquisition_mod
     from installer_wheel_snapshot import WheelInstallInputs, retain_wheel_inputs
 
     cache_dir = tmp_path / ".registry-wheel-cache"
@@ -851,6 +855,8 @@ def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(tmp_
     by_fn = {fn_a: (path_a, ev_a), fn_b: (path_b, ev_b), fn_b2: (path_b2, ev_b2)}
 
     downloaded_batches: list[list[str]] = []
+    admitted_batches: list[list[str]] = []
+    withdrawn_fns: set[str] = set()
 
     @contextmanager
     def _fake_acquire(expected: list[dict[str, Any]], **_kw: Any) -> Iterator[Any]:
@@ -869,7 +875,36 @@ def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(tmp_
             evidence=(lambda d=ev_doc: d),
         )
 
-    kw = {"policy_id": policy_id, "deadline": time.monotonic() + 60.0}
+    def _fake_worker(
+        _root: Path, selected: list[dict[str, Any]], *_args: Any, retained_sizes: dict[str, int] | None = None, **_kw: Any,
+    ) -> dict[str, Any]:
+        assert retained_sizes is not None
+        fns = [r["filename"] for r in selected]
+        admitted_batches.append(fns)
+        for fn in fns:
+            if fn in withdrawn_fns:
+                raise acquisition_mod.AcquisitionUnavailable("selected exact wheel is refused by its feed")
+        return {
+            "files": [by_fn[fn][1] for fn in fns],
+            "metadata_bytes": 64 * len(fns),
+            "wheel_bytes": 0,
+            "request_count": len(fns),
+            "redirect_count": 0,
+            "control_bytes": 32,
+        }
+
+    monkeypatch.setattr(acquisition_mod, "_run_worker", _fake_worker)
+    base_kw: dict[str, Any] = {
+        "feeds": (acquisition_mod.WheelFeed("sha256:" + "1" * 64, "https://feed.invalid/simple"),),
+        "download_origins": (),
+        "policy_id": policy_id,
+        "limits": closed._acquisition_limits(),
+        "deadline": time.monotonic() + 60.0,
+        "ssl_context": ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT),
+        "proxies": {},
+        "procutil": ModuleType("test_procutil"),
+    }
+    kw = dict(base_kw)
     rows_v1 = [
         {"name": "alpha-pkg", "filename": fn_a, "sha256": sh_a},
         {"name": "beta-pkg", "filename": fn_b, "sha256": sh_b},
@@ -882,10 +917,13 @@ def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(tmp_
             transport_key_sha256=tk_hash, cache_dir=cache_dir,
         )
     assert downloaded_batches == [[fn_a, fn_b]]
+    assert admitted_batches == []
     assert len(res1) == 1
 
-    # 2. Warm cache (<48h) with unchanged alpha + changed beta (2.1.0): downloads ONLY beta 2.1.0!
+    # 2. Warm cache (<48h) with unchanged alpha + changed beta (2.1.0): re-admits alpha via
+    #    real admit_retained_wheel_inputs() with zero wheel downloads and downloads ONLY beta 2.1.0!
     downloaded_batches.clear()
+    admitted_batches.clear()
     rows_v2 = [
         {"name": "alpha-pkg", "filename": fn_a, "sha256": sh_a},
         {"name": "beta-pkg", "filename": fn_b2, "sha256": sh_b2},
@@ -896,9 +934,12 @@ def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(tmp_
             transport_key_sha256=tk_hash, cache_dir=cache_dir,
         )
         assert downloaded_batches == [[fn_b2]]
+        assert admitted_batches == [[fn_a]]
         # Verify cached acquisition.json passes strict WheelInstallInputs._acquisition().
         hit_sfiles, hit_paths, hit_ev = res2[0]
         assert [r["filename"] for r in hit_sfiles] == [fn_a]
+        assert hit_ev["metadata_bytes"] == 64
+        assert hit_ev["control_bytes"] == 32
         raw_ev = closed._component_acquisition_bytes(policy_id, hit_ev["files"], [hit_ev]).decode("ascii")
         with retain_wheel_inputs(
             {fn_a: hit_paths[fn_a]}, {fn_a: sh_a},
@@ -909,6 +950,23 @@ def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(tmp_
                 snapshot=retained_snap, binding_json="{}", distributions=(), acquisition_json=raw_ev,
             )._acquisition()
             assert validated["wheel_bytes"] == len(body_a)
+
+    # 2b. Withdrawal after cache population fails closed via admit_retained_wheel_inputs()
+    #     without bypassing feed admission or downloading wheel bytes.
+    downloaded_batches.clear()
+    admitted_batches.clear()
+    withdrawn_fns.add(fn_a)
+    try:
+        with pytest.raises(acquisition_mod.AcquisitionUnavailable, match="refused by its feed"):
+            with ExitStack() as owner:
+                closed.acquire_with_registry_cache(
+                    owner, [rows_v1[0]], cutoffs, acquire_fn=_fake_acquire, kwargs=kw,
+                    transport_key_sha256=tk_hash, cache_dir=cache_dir,
+                )
+        assert admitted_batches == [[fn_a]]
+        assert downloaded_batches == []
+    finally:
+        withdrawn_fns.discard(fn_a)
 
     # 3. One corrupt wheel in a multi-wheel chunk isolates and downloads ONLY the corrupt wheel
     #    while preserving valid hits in invocation-owned copies immune to subsequent cache pruning.
@@ -962,7 +1020,7 @@ def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(tmp_
     with ExitStack() as owner:
         res_mgr = closed.acquire_with_registry_cache(
             owner, [rows_v1[0]], cutoffs, acquire_fn=_fake_acquire,
-            kwargs={"policy_id": pol_mgr["policyId"], "deadline": time.monotonic() + 60.0},
+            kwargs={**base_kw, "policy_id": pol_mgr["policyId"], "deadline": time.monotonic() + 60.0},
             transport_key_sha256=tk_hash, cache_dir=cache_dir,
         )
         assert downloaded_batches == []
@@ -988,7 +1046,7 @@ def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(tmp_
         with ExitStack() as owner:
             closed.acquire_with_registry_cache(
                 owner, [rows_v1[0]], cutoffs, acquire_fn=_fake_acquire,
-                kwargs={"policy_id": policy_id, "deadline": time.monotonic() - 1.0},
+                kwargs={**base_kw, "deadline": time.monotonic() - 1.0},
                 transport_key_sha256=tk_hash, cache_dir=cache_dir,
             )
     assert cached_a_path.is_file()

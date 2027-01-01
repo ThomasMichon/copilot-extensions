@@ -384,24 +384,19 @@ def lookup_registry_wheel_cache(
     misses: list[dict[str, Any]] = []
     for row in rows:
         fn, sh, hx = row.get("filename"), row.get("sha256"), _digest_hex(row.get("sha256"))
-        slot = cache_dir / hx[:2] / hx if isinstance(fn, str) and isinstance(sh, str) and _SAFE_WHL.fullmatch(fn) and hx else None
-        p = (
-            _parse_valid_meta(
-                slot / fn, slot / f"{fn}.meta.json", ts=ts, ttl_s=ttl_s, hx=hx,
-                tk_sha=transport_key_sha256, fn=fn, sh=sh,
-                cutoff=cutoffs.get(canonicalize_name(str(row.get("name", "")))) if cutoffs else None,
-            )
-            if slot is not None and hx is not None and isinstance(fn, str) and isinstance(sh, str)
-            and wc._is_ordinary_nonlink(slot.parent) and wc._is_ordinary_nonlink(slot) else None
-        )
-        if p is None or slot is None or not isinstance(fn, str) or not isinstance(sh, str):
-            misses.append(dict(row))
-            continue
+        if not (isinstance(fn, str) and isinstance(sh, str) and _SAFE_WHL.fullmatch(fn) and hx):
+            misses.append(dict(row)); continue
+        slot = cache_dir / hx[:2] / hx
+        whl, mp = slot / fn, slot / f"{fn}.meta.json"
+        cut = cutoffs.get(canonicalize_name(str(row.get("name", "")))) if cutoffs else None
+        p = _parse_valid_meta(whl, mp, ts=ts, ttl_s=ttl_s, hx=hx, tk_sha=transport_key_sha256, fn=fn, sh=sh, cutoff=cut) if wc._is_ordinary_nonlink(slot.parent) and wc._is_ordinary_nonlink(slot) else None
+        if p is None:
+            misses.append(dict(row)); continue
         try:
-            os.utime(slot / f"{fn}.meta.json", None)
+            os.utime(mp, None)
         except OSError:
             pass
-        hits[(fn, sh)] = (slot / fn, dict(p[0]["evidence_row"]))
+        hits[(fn, sh)] = (whl, dict(p[0]["evidence_row"]))
     return hits, misses
 
 
@@ -519,7 +514,7 @@ def _transport_key_sha256(tk: tuple[Any, ...]) -> str:
 def _retain_verified_hits(
     owner: ExitStack, rows: list[dict[str, Any]],
     hits: Mapping[tuple[str, str], tuple[Path, dict[str, Any]]], *, deadline: float,
-) -> tuple[list[tuple[list[dict[str, Any]], dict[str, Path]]], list[dict[str, Any]]]:
+) -> tuple[list[tuple[list[dict[str, Any]], Any]], list[dict[str, Any]]]:
     from installer_wheel_inputs import WheelDeadlineError, WheelError
 
     try:
@@ -527,7 +522,7 @@ def _retain_verified_hits(
             {r["filename"]: hits[(r["filename"], r["sha256"])][0] for r in rows},
             {r["filename"]: r["sha256"] for r in rows}, deadline=deadline, read_only=False,
         ))
-        return [(rows, dict(ret.paths))], []
+        return [(rows, ret)], []
     except WheelDeadlineError:
         raise
     except (WheelError, OSError):
@@ -545,18 +540,26 @@ def _retain_verified_hits(
 def acquire_with_registry_cache(
     owner: ExitStack, chunk_files: list[dict[str, Any]], chunk_cutoffs: Mapping[str, datetime], *,
     acquire_fn: Callable[..., Any], kwargs: dict[str, Any], transport_key_sha256: str, cache_dir: Path | None,
+    admit_fn: Callable[..., Any] | None = None,
 ) -> list[tuple[list[dict[str, Any]], dict[str, Path], dict[str, Any]]]:
     results: list[tuple[list[dict[str, Any]], dict[str, Path], dict[str, Any]]] = []
     misses = list(chunk_files)
     if cache_dir is not None:
         hits, misses = lookup_registry_wheel_cache(cache_dir, chunk_files, transport_key_sha256=transport_key_sha256, cutoffs=chunk_cutoffs)
         if hits:
+            admit = admit_fn
+            if admit is None:
+                from installer_wheel_acquisition import admit_retained_wheel_inputs
+                admit = admit_retained_wheel_inputs
             good, bad = _retain_verified_hits(owner, [r for r in chunk_files if (r["filename"], r["sha256"]) in hits], hits, deadline=kwargs["deadline"])
             misses.extend(bad)
-            for grows, gpaths in good:
-                frows = [hits[(r["filename"], r["sha256"])][1] for r in grows]
-                wb = sum(int(r["size"]) for r in frows)
-                results.append((grows, gpaths, {"schema": "copilot-extensions.wheel-acquisition", "version": 1, "policy_id": kwargs["policy_id"], "files": frows, "metadata_bytes": 0, "wheel_bytes": wb, "request_count": sum(len(r["source_origins"]) for r in frows), "redirect_count": 0, "control_bytes": 0, "temporary_highwater_bytes": 2 * wb}))
+            for grows, gsnap in good:
+                gcuts = {str(canonicalize_name(r["name"])): chunk_cutoffs[canonicalize_name(r["name"])] for r in grows}
+                aev = owner.enter_context(admit(grows, snapshot=gsnap, cutoffs=gcuts, **kwargs)).evidence()
+                frows = list(aev["files"])
+                doc = _acq_doc(kwargs["policy_id"], frows, [aev])
+                doc["request_count"] = max(int(doc["request_count"]), sum(len(r["source_origins"]) for r in frows))
+                results.append((grows, dict(gsnap.paths), doc))
     if misses:
         mcuts = {str(canonicalize_name(r["name"])): chunk_cutoffs[canonicalize_name(r["name"])] for r in misses}
         to_store: list[tuple[str, str, Path, Mapping[str, Any]]] = []
@@ -628,20 +631,22 @@ def _acquire_chunk_bounded(
         ]
 
 
-def _component_acquisition_bytes(
-    policy_id: str, file_rows: list[dict[str, Any]], chunk_evs: list[dict[str, Any]],
-) -> bytes:
-    """Build schema-complete v1 ``acquisition.json`` for ``WheelInstallInputs._acquisition()``."""
+def _acq_doc(policy_id: str, file_rows: list[dict[str, Any]], chunk_evs: list[dict[str, Any]]) -> dict[str, Any]:
     wb = sum(int(r["size"]) for r in file_rows)
     cb = sum(int(ev.get("control_bytes", 0)) for ev in chunk_evs)
-    doc = {
+    return {
         "schema": "copilot-extensions.wheel-acquisition", "version": 1, "policy_id": policy_id, "files": file_rows,
         "metadata_bytes": sum(int(ev.get("metadata_bytes", 0)) for ev in chunk_evs), "wheel_bytes": wb,
         "request_count": sum(int(ev.get("request_count", 0)) for ev in chunk_evs),
         "redirect_count": sum(int(ev.get("redirect_count", 0)) for ev in chunk_evs),
         "control_bytes": cb, "temporary_highwater_bytes": max(cb + wb, 2 * wb),
     }
-    return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def _component_acquisition_bytes(
+    policy_id: str, file_rows: list[dict[str, Any]], chunk_evs: list[dict[str, Any]],
+) -> bytes:
+    return json.dumps(_acq_doc(policy_id, file_rows, chunk_evs), sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
 @contextmanager
