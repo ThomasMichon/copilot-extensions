@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import time
 from typing import Any
 
@@ -57,7 +58,7 @@ def check_live_bridge_owner_bounded(
     *,
     deadline: float | None = None,
 ) -> str | None:
-    """Deadline-bounded scan of ``<session-state>/*/bridge.lock`` catching any Bridge owner (registered or not)."""
+    """Deadline-bounded scan of ``<session-state>/*/bridge.lock`` reading each lock directly (fail-closed on EACCES)."""
     from . import sessions
 
     if not worktree_id:
@@ -76,15 +77,76 @@ def check_live_bridge_owner_bounded(
                         continue
                 except OSError:
                     return "bridge-owner-unverified"
-                lock_str = os.path.join(entry.path, "bridge.lock")
-                if not os.path.exists(lock_str):
-                    continue
-                if err := _check_single_bridge_lock(Path(lock_str), expected_worktree_id=worktree_id):
+                if err := _check_single_bridge_lock(Path(entry.path) / "bridge.lock", expected_worktree_id=worktree_id):
                     return err
     except FileNotFoundError:
         return None
     except OSError:
         return "bridge-owner-unverified"
+    return None
+
+
+def _check_unregistered_session_owners_bounded(
+    worktree_id: str,
+    worktree_path: str,
+    *,
+    registered_sids: set[str],
+    deadline: float | None = None,
+) -> str | None:
+    """Single-pass deadline-bounded scan of ``<session-state>/*`` for unregistered ``bridge.lock`` and ``inuse.*.lock``."""
+    from . import reclaim, session_liveness, sessions
+
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + 1.5)
+    if time.monotonic() >= eff_deadline:
+        return "process-owner-unverified"
+    state_dir = sessions._session_state_dir()
+    try:
+        with os.scandir(state_dir) as entries:
+            for idx, entry in enumerate(entries):
+                if idx and (idx & 63) == 0 and time.monotonic() >= eff_deadline:
+                    return "process-owner-unverified"
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    return "process-owner-unverified"
+                entry_path = Path(entry.path)
+                inuse_names: list[str] = []
+                has_bridge = False
+                try:
+                    with os.scandir(entry.path) as sub:
+                        for item in sub:
+                            low = item.name.lower()
+                            if low == "bridge.lock":
+                                has_bridge = True
+                            elif entry.name not in registered_sids and low.startswith("inuse.") and low.endswith(".lock"):
+                                inuse_names.append(item.name)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return "process-owner-unverified"
+                if has_bridge:
+                    if err := _check_single_bridge_lock(entry_path / "bridge.lock", expected_worktree_id=worktree_id):
+                        return err
+                if not inuse_names:
+                    continue
+                cwd = reclaim._session_cwd(entry_path)
+                if cwd and worktree_path and not reclaim._cwd_under(cwd, worktree_path):
+                    continue
+                for name in inuse_names:
+                    match = re.fullmatch(r"inuse\.(\d+)\.lock", name, re.IGNORECASE)
+                    if match is None or int(match[1]) <= 0:
+                        return "process-owner-unverified"
+                    pid = int(match[1])
+                    state = session_liveness.lock_pid_state(pid, lock_path=entry_path / name)
+                    if state is None:
+                        return "process-owner-unverified"
+                    if state is True:
+                        return "process-owner-unverified" if not cwd else "active-copilot-owner"
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "process-owner-unverified"
     return None
 
 
@@ -140,8 +202,10 @@ def check_target_session_owners(
             return "process-owner-unverified"
         if err := _check_single_bridge_lock(state_dir / candidate / "bridge.lock"):
             return err
-    if bridge_err := check_live_bridge_owner_bounded(record.worktree_id, deadline=deadline):
-        return bridge_err
+    if unreg_err := _check_unregistered_session_owners_bounded(
+        record.worktree_id, getattr(record, "worktree_path", ""), registered_sids=seen, deadline=deadline,
+    ):
+        return unreg_err
     return None
 
 

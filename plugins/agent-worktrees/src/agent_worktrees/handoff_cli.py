@@ -507,18 +507,13 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
                 )
             except (ValueError, OSError, TimeoutError, tracking_write.AmbiguousWriteOutcome, tracking_write.ResidentRecoveryHeld) as exc:
                 return output._json_error(f"Could not prepare native startup prompt: {exc}", exit_code=3)
-        try:
-            admission.enter_context(launch_admission.guard(cfg.tracking_dir() / f"{wt_id}.yaml"))
-        except ValueError as exc:
-            return output._json_error(str(exc), exit_code=3)
-        try:
-            admitted_record = embody_resume.checked_launch_record(
-                cfg.tracking_dir() / f"{wt_id}.yaml", record, wt_id, work_dir,
-            )
-        except ValueError as exc:
-            return output._json_error(str(exc), exit_code=3)
-        if acquisition and (error := bridge_acquisition_launch.refusal(args, admitted_record, wt_id)):
-            return output._json_error(error, exit_code=3)
+        launch_guard = ExitStack()
+        try: launch_guard.enter_context(launch_admission.guard(cfg.tracking_dir() / f"{wt_id}.yaml"))
+        except ValueError as exc: return output._json_error(str(exc), exit_code=3)
+        admission.callback(launch_guard.close)
+        try: admitted_record = embody_resume.checked_launch_record(cfg.tracking_dir() / f"{wt_id}.yaml", record, wt_id, work_dir)
+        except ValueError as exc: return output._json_error(str(exc), exit_code=3)
+        if acquisition and (error := bridge_acquisition_launch.refusal(args, admitted_record, wt_id)): return output._json_error(error, exit_code=3)
         admitted_resume = embody_resume.resume_target(args, admitted_record, seed, make_new=make_new)
         if admitted_resume != resume_target:
             return output._json_error(
@@ -571,6 +566,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             )
             if not retired: return output._json_error(f"could not safely retire dead PSMux pane for wt-{wt_id}: {retire_reason}", exit_code=3)
             target.update(dead_pane_recovered=True)
+            launch_guard.close()
         target.update(launch_attempted=True, resume_session=resume_target)
         result = sessions.mux_new_session(wt_id, work_dir, mux_command, embody_receipt.launch_environment(target, env))
         if result.get("ok") and result.get("created") is not False:

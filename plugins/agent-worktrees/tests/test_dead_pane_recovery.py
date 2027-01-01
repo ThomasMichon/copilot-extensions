@@ -621,7 +621,11 @@ def test_embody_resume_head_recovers_positively_dead_pane_on_exact_same_head(
     def _fake_spawn(
         wt: str, wd: str, cmd: list[str], env: dict[str, str] | None, **_k: Any,
     ) -> dict[str, Any]:
-        spawned.append({"wt": wt, "wd": wd, "cmd": list(cmd)})
+        # Replacement setup child can acquire zero-wait launch_admission.guard() while lifecycle fence remains held.
+        from agent_worktrees import launch_admission
+
+        with launch_admission.guard(_yaml_path):
+            spawned.append({"wt": wt, "wd": wd, "cmd": list(cmd)})
         return {"ok": True, "session": f"wt-{wt}", "new_pane": "%9", "error": None, "created": True}
 
     monkeypatch.setattr(embody_completion, "prepare_mux_command", _spy_prepare)
@@ -1833,6 +1837,37 @@ def test_round11_variadic_options_reconcile_retire_and_fenced_deadlines(
         launcher=lambda *_a: pytest.fail("launch-dispatched must never replay"),
     )
     assert non_replay["ok"] is False and non_replay["reason"] == "already_attempted"
+
+    # 9. No self-PID bypass on active retirement marker (defeats Windows PID reuse after crash)!
+    marker = dead_pane_args.retirement_marker_path(yaml_path)
+    marker.write_text(
+        json.dumps({"active": True, "generation": 2, "incarnation": "$1:100", "panes": ["%0"], "pid": os.getpid(), "started_at": time.time()}),
+        encoding="utf-8",
+    )
+    assert dead_pane_args.retirement_in_progress(yaml_path, pid_running=lambda _pid: True) is True
+    marker.unlink()
+
+    # 10. Unregistered existing session dir with workspace.yaml + live inuse.<pid>.lock caught under deadline!
+    unreg_native = state_dir / "99999999-9999-4999-8999-999999999999"
+    unreg_native.mkdir()
+    (unreg_native / "workspace.yaml").write_text(f"cwd: {rec.worktree_path}\n", encoding="utf-8")
+    (unreg_native / f"inuse.{os.getpid()}.lock").write_text("", encoding="utf-8")
+    monkeypatch.setattr("agent_worktrees.session_liveness.lock_pid_state", lambda pid, **_k: True if pid == os.getpid() else False)
+    assert dead_pane_args.check_target_session_owners(
+        rec, HEAD_UUID, check_liveness=lambda _s: "dead", deadline=time.monotonic() + 2.0,
+    ) == "active-copilot-owner"
+    (unreg_native / f"inuse.{os.getpid()}.lock").unlink()
+
+    # 11. PermissionError reading bridge.lock fails closed (never treated as absent via os.path.exists)!
+    orig_read_text = Path.read_text
+
+    def _deny_bridge_lock(self: Path, *a: Any, **k: Any) -> str:
+        if self.name == "bridge.lock":
+            raise PermissionError("access denied")
+        return orig_read_text(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", _deny_bridge_lock)
+    assert dead_pane_args.check_live_bridge_owner_bounded(rec.worktree_id, deadline=time.monotonic() + 2.0) == "bridge-owner-unverified"
 
 
 

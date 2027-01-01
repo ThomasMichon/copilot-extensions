@@ -291,8 +291,6 @@ def retirement_state(
     started = data.get("started_at")
     if type(pid) is not int or pid <= 0 or not isinstance(started, (int, float)):
         return True, gen, "", ()
-    if pid == os.getpid():
-        return False, gen, "", ()
     if pid_running is None:
         from . import dead_pane_recovery
 
