@@ -1,0 +1,9 @@
+{
+  "comment": "Stage a native Dispatch serving launch after verified first writer enrollment",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
