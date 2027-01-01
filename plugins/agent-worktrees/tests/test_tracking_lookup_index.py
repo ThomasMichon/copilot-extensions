@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import tempfile
 
 import pytest
 
-from agent_worktrees import record_cache, tracking, tracking_lookup_index
+from agent_worktrees import config as cfg, record_cache, tracking, tracking_lookup_index
 from agent_worktrees.tracking import (
     SessionEntry,
     WorktreeRecord,
@@ -52,8 +53,8 @@ def test_cold_lookups_avoid_tombstone_yaml_parses_and_preserve_deepest_match_and
 ) -> None:
     tracking_dir = tmp_path / "proj" / "worktrees"
     tracking_dir.mkdir(parents=True)
-    monkeypatch.setattr(tracking.cfg, "tracking_dir", lambda *_a, **_k: tracking_dir)
-    monkeypatch.setattr(tracking.cfg, "project_dir", lambda _p=None: tmp_path / "proj")
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: tracking_dir)
+    monkeypatch.setattr(cfg, "project_dir", lambda _p=None: tmp_path / "proj")
 
     # Seed tombstones, active records, a nested custom-ID worktree, and an ambiguous session.
     for i in range(40):
@@ -141,15 +142,19 @@ def test_corrupt_oversized_malformed_and_readonly_index_degrade_safely(
 ) -> None:
     tracking_dir = tmp_path / "proj" / "worktrees"
     tracking_dir.mkdir(parents=True)
-    monkeypatch.setattr(tracking.cfg, "tracking_dir", lambda *_a, **_k: tracking_dir)
-    monkeypatch.setattr(tracking.cfg, "project_dir", lambda _p=None: tmp_path / "proj")
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: tracking_dir)
+    monkeypatch.setattr(cfg, "project_dir", lambda _p=None: tmp_path / "proj")
 
     save_record(_record("wt-ok", "/ws/wt-ok", sessions=["sid-ok"]), tracking_dir / "wt-ok.yaml")
     bad_file = tracking_dir / "wt-bad.yaml"
     bad_file.write_text(":::invalid: [yaml\n", encoding="utf-8")
 
-    # 1. Corrupt index JSON is discarded and rebuilt cleanly; malformed YAML is skipped without caching failure.
+    # 1. Corrupt index JSON (including deeply nested JSON raising RecursionError) rebuilds cleanly;
+    # malformed YAML is skipped without caching failure.
     idx_path = tracking_lookup_index.index_path_for(tracking_dir)
+    idx_path.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+    record_cache.clear()
+    assert find_worktree_id_by_cwd("/ws/wt-ok/src") == "wt-ok"
     idx_path.write_text("{corrupt-json", encoding="utf-8")
     record_cache.clear()
     assert find_worktree_id_by_cwd("/ws/wt-ok/src") == "wt-ok"
@@ -170,7 +175,7 @@ def test_corrupt_oversized_malformed_and_readonly_index_degrade_safely(
     assert find_worktree_id_by_cwd("/ws/wt-ok") == "wt-ok"
 
     # 4. Read-only / unwritable index parent never breaks lookups.
-    monkeypatch.setattr(tracking_lookup_index.tempfile, "mkstemp", lambda **_k: (_ for _ in ()).throw(PermissionError("ro")))
+    monkeypatch.setattr(tempfile, "mkstemp", lambda **_k: (_ for _ in ()).throw(PermissionError("ro")))
     idx_path.unlink()
     record_cache.clear()
     assert find_worktree_id_by_cwd("/ws/wt-ok") == "wt-ok"
@@ -178,10 +183,56 @@ def test_corrupt_oversized_malformed_and_readonly_index_degrade_safely(
 
     # 5. Monkeypatched tracking.list_records bypasses the index cleanly.
     monkeypatch.undo()
-    monkeypatch.setattr(tracking.cfg, "tracking_dir", lambda *_a, **_k: tracking_dir)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: tracking_dir)
     monkeypatch.setattr(tracking, "list_records", lambda *_a, **_k: [_record("wt-mock", "/ws/mock", sessions=["sid-mock"])])
     assert find_worktree_id_by_cwd("/ws/mock/sub") == "wt-mock"
     assert find_worktree_id_by_session("sid-mock") == "wt-mock"
+
+
+def test_same_size_same_mtime_replacement_with_warmed_record_cache_and_surrogate_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracking_dir = tmp_path / "proj" / "worktrees"
+    tracking_dir.mkdir(parents=True)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: tracking_dir)
+    monkeypatch.setattr(cfg, "project_dir", lambda _p=None: tmp_path / "proj")
+
+    target = tracking_dir / "wt-swap.yaml"
+    save_record(_record("wt-swap", "/ws/path-aaaa", sessions=["sid-aaaa"]), target)
+    # Warm BOTH the lookup index AND record_cache on the old file.
+    assert tracking.load_record(target).worktree_path == "/ws/path-aaaa"
+    assert find_worktree_id_by_cwd("/ws/path-aaaa") == "wt-swap"
+    old_st = target.stat()
+    old_text = target.read_text(encoding="utf-8")
+
+    # Atomically replace with an equal-size file carrying the exact same mtime_ns
+    # (simulating coarse mtime + new inode/ctime) while record_cache stays WARM!
+    new_text = old_text.replace("/ws/path-aaaa", "/ws/path-bbbb").replace("sid-aaaa", "sid-bbbb")
+    assert len(new_text.encode("utf-8")) == len(old_text.encode("utf-8"))
+    replacement = tracking_dir / "wt-swap.yaml.new"
+    replacement.write_text(new_text, encoding="utf-8")
+    os.utime(replacement, ns=(old_st.st_atime_ns, old_st.st_mtime_ns))
+    os.replace(replacement, target)
+    # Ensure stamp differs (force distinct ctime/ino in stored index if OS kept identical ctime).
+    idx_path = tracking_lookup_index.index_path_for(tracking_dir)
+    idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+    idx_data["entries"]["wt-swap.yaml"][2] -= 1
+    idx_path.write_text(json.dumps(idx_data), encoding="utf-8")
+    tracking_lookup_index.clear_memory_cache()
+
+    # Lookup must parse directly from disk (NOT stale record_cache) and persist fresh values!
+    assert find_worktree_id_by_cwd("/ws/path-bbbb") == "wt-swap"
+    assert find_worktree_id_by_session("sid-bbbb") == "wt-swap"
+    record_cache.clear()
+    assert find_worktree_id_by_cwd("/ws/path-bbbb") == "wt-swap"
+    assert find_worktree_id_by_cwd("/ws/path-aaaa") is None
+
+    # Surrogate-escaped key in _save_index round-trips via ASCII escaping without raising UnicodeEncodeError.
+    surr_entry = tracking_lookup_index.LookupEntry((1, 2, 3, 4), "wt-surr", "/ws/surr", ("sid-surr",))
+    tracking_lookup_index._save_index(idx_path, {"wt-\udcff.yaml": surr_entry})
+    loaded, existed = tracking_lookup_index._load_index(idx_path)
+    assert existed is True and "wt-\udcff.yaml" in loaded
 
 
 def test_symlink_index_is_never_followed_or_overwritten(

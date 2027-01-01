@@ -76,7 +76,7 @@ def _stat_stamp(path: Path, stat_result: os.stat_result | None) -> tuple[int, in
 def _parse_disk_entries(raw: bytes) -> dict[str, LookupEntry] | None:
     try:
         payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, ValueError):
+    except (UnicodeError, ValueError, RecursionError):
         return None
     if not isinstance(payload, dict) or payload.get("version") != _INDEX_VERSION:
         return None
@@ -162,7 +162,7 @@ def _save_index(idx_path: Path, entries: dict[str, LookupEntry]) -> None:
                 for name, entry in entries.items()
             },
         }
-        body = json.dumps(serialized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        body = json.dumps(serialized, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
         fd, tmp = tempfile.mkstemp(prefix=idx_path.name + ".", suffix=".tmp", dir=str(parent))
         try:
             with os.fdopen(fd, "wb") as handle:
@@ -180,7 +180,7 @@ def _save_index(idx_path: Path, entries: dict[str, LookupEntry]) -> None:
             return
         with _mem_lock:
             _mem_cache[str(idx_path)] = (int(st.st_mtime_ns), int(st.st_size), dict(entries))
-    except OSError:
+    except (OSError, UnicodeError):
         return
 
 
@@ -197,7 +197,6 @@ def iter_lookup_entries(tracking_path: Path) -> list[LookupEntry]:
     fresh: dict[str, LookupEntry] = {}
     ordered: list[LookupEntry] = []
     dirty = False
-    reporting_context: Any = None
 
     for yaml_file, stat_result in yaml_entries:
         stamp = _stat_stamp(yaml_file, stat_result)
@@ -210,13 +209,9 @@ def iter_lookup_entries(tracking_path: Path) -> list[LookupEntry]:
             ordered.append(hit)
             continue
         try:
-            rec = tracking.load_record(
-                yaml_file,
-                copy_result=False,
-                reporting_context=reporting_context,
-                stat_result=stat_result,
-            )
-            reporting_context = rec._reporting_context
+            # Parse directly on an index miss so a same-size, same-mtime replacement
+            # (different inode/ctime) cannot pull a stale entry from record_cache.
+            rec = tracking._load_record_uncached(yaml_file)
         except Exception:
             continue
         entry = LookupEntry(
