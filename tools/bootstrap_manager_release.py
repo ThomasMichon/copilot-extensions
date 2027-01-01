@@ -139,16 +139,13 @@ def _resolve_local_pairs(
     components: tuple[str, ...], manifest: dict[str, Any],
     extras: dict[str, tuple[str, ...]] | None, *, key_by_resolved: bool,
 ) -> list[tuple[str, str, tuple[str, ...]]]:
-    sel = extras or {}
-    pairs: list[tuple[str, str, tuple[str, ...]]] = []
-    seen: set[str] = set()
+    sel, pairs, seen = extras or {}, [], set()
     for req in components:
         res = _resolve_local_component(req, manifest)
         key = res if key_by_resolved else req
         if key in seen:
             continue
-        seen.add(key)
-        ce = sel.get(key)
+        seen.add(key); ce = sel.get(key)
         pairs.append((key, res, sel.get(req if key_by_resolved else res, ()) if ce is None else ce))
     return pairs
 
@@ -435,15 +432,12 @@ def prepare(checkout: Path, commit: str, repository: str, output: Path, uv: Path
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for flag, kw in (
-        ("--checkout", {"type": Path}), ("--commit", {}), ("--main-head", {}), ("--repository", {}),
-        ("--local-promoted-footprint", {}), ("--output", {"type": Path, "required": True}),
-        ("--marketplace", {"action": "store_true"}), ("--component", {"action": "append"}),
-        ("--snapshot", {"action": "store_true"}), ("--snapshots", {"action": "store_true"}),
-        ("--application-extras", {"type": json.loads}), ("--uv", {"type": Path}),
-        ("--deadline", {"type": float}), ("--github-command", {"type": json.loads}),
+        ("--checkout", {"type": Path}), ("--commit", {}), ("--main-head", {}), ("--repository", {}), ("--local-promoted-footprint", {}),
+        ("--output", {"type": Path, "required": True}), ("--marketplace", {"action": "store_true"}), ("--component", {"action": "append"}),
+        ("--snapshot", {"action": "store_true"}), ("--snapshots", {"action": "store_true"}), ("--application-extras", {"type": json.loads}),
+        ("--uv", {"type": Path}), ("--deadline", {"type": float}), ("--github-command", {"type": json.loads}),
         ("--index-host", {"action": "store_true"}), ("--chat-host", {"action": "store_true"}),
-        ("--frozen-seeds", {"nargs": 2, "metavar": ("MAIN", "DEV")}),
-        ("--published-applications", {"action": "store_true"}),
+        ("--frozen-seeds", {"nargs": 2, "metavar": ("MAIN", "DEV")}), ("--published-applications", {"action": "store_true"}),
     ):
         parser.add_argument(flag, **cast(dict[str, Any], kw))
     parser.add_argument(

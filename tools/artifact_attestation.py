@@ -70,8 +70,8 @@ def _seed_win_tuf_cache(env: dict[str, str], dst_xdg: Path) -> None:
     while stack and nf < 64 and nb < 2 << 20:
         sd, dd, dp = stack.pop()
         try:
-            st0 = sd.lstat()
-            if dp > 4 or stat.S_ISLNK(st0.st_mode) or (getattr(st0, "st_file_attributes", 0) & 0x400) or not stat.S_ISDIR(st0.st_mode):
+            s0 = sd.lstat()
+            if dp > 4 or stat.S_ISLNK(s0.st_mode) or getattr(s0, "st_file_attributes", 0) & 0x400 or not stat.S_ISDIR(s0.st_mode):
                 continue
             ents = list(os.scandir(sd))
         except OSError:
@@ -82,7 +82,7 @@ def _seed_win_tuf_cache(env: dict[str, str], dst_xdg: Path) -> None:
             sp = Path(e.path)
             try:
                 st = sp.lstat()
-                if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
+                if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:
                     continue
                 if stat.S_ISDIR(st.st_mode):
                     stack.append((sp, dd / e.name, dp + 1))
@@ -96,13 +96,17 @@ def _run_win_attestation(
     lock: threading.Lock, cmd: list[str], argv: list[str], *, binary: bool,
     env: dict[str, str], timeout: float, flags: int,
 ) -> subprocess.CompletedProcess[Any]:
-    if argv[:2] == ["attestation", "verify"]:
-        with tempfile.TemporaryDirectory(prefix="gh-tuf-", ignore_cleanup_errors=True) as tmp:
-            _seed_win_tuf_cache(env, Path(tmp))
-            ce = {k: v for k, v in env.items() if k.upper() != "XDG_CACHE_HOME"}
-            ce["XDG_CACHE_HOME"] = tmp
-            return subprocess.run(cmd, capture_output=True, text=not binary, env=ce, timeout=timeout, creationflags=flags)
-    return _run_win_serialized(lock, cmd, binary=binary, env=env, timeout=timeout, flags=flags)
+    if argv[:2] != ["attestation", "verify"]:
+        return _run_win_serialized(lock, cmd, binary=binary, env=env, timeout=timeout, flags=flags)
+    t0 = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="gh-tuf-", ignore_cleanup_errors=True) as tmp:
+        _seed_win_tuf_cache(env, Path(tmp))
+        rem = timeout - (time.monotonic() - t0)
+        if rem <= 0:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        ce = {k: v for k, v in env.items() if k.upper() != "XDG_CACHE_HOME"}
+        ce["XDG_CACHE_HOME"] = tmp
+        return subprocess.run(cmd, capture_output=True, text=not binary, env=ce, timeout=rem, creationflags=flags)
 
 
 def _gh(

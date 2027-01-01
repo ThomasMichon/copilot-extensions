@@ -1705,6 +1705,7 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
     anchor = _init_git_repo(tmp_path / "demo-anchor")
     live_wt = _init_git_repo(tmp_path / "live-wt")
     live_idle_bridge_wt = _init_git_repo(tmp_path / "live-idle-bridge-wt")
+    unobserved_wt = _init_git_repo(tmp_path / "unobserved-wt")
     exited_busy_wt = _init_git_repo(tmp_path / "exited-busy-wt")
     dormant_wt = _init_git_repo(tmp_path / "dormant-wt")
 
@@ -1719,7 +1720,7 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
     )
     now = _time.time()
     # Resident production writer persists schema_version = 2 (NAMING_FREE_STORAGE_VERSION).
-    conn.execute("INSERT INTO worktrees_projection_head VALUES (?, 2, 'g', 1, ?, 5)", ("demo", now))
+    conn.execute("INSERT INTO worktrees_projection_head VALUES (?, 2, 'g', 1, ?, 6)", ("demo", now))
     conn.execute(
         "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
         ("demo", "wt-live", json.dumps({"status": "active", "session_lock_live": True, "path": str(live_wt)})),
@@ -1727,6 +1728,10 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
     conn.execute(
         "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
         ("demo", "wt-live-bridge", json.dumps({"status": "active", "session_bridge_live": True, "live_rest": "idle", "path": str(live_idle_bridge_wt)})),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-unobserved", json.dumps({"status": "active", "session_lock_live": None, "session_lock_observation_unavailable": True, "mux_observation_unavailable": True, "path": str(unobserved_wt)})),
     )
     conn.execute(
         "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
@@ -1757,7 +1762,7 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
 
     def _fake_list_wt(a: Path) -> list[Path]:
         list_wt_calls.append(a)
-        return [anchor, live_wt, live_idle_bridge_wt, exited_busy_wt, dormant_wt]
+        return [anchor, live_wt, live_idle_bridge_wt, unobserved_wt, exited_busy_wt, dormant_wt]
 
     monkeypatch.setattr(pfo, "_list_live_git_worktrees", _fake_list_wt)
 
@@ -1767,7 +1772,7 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
     assert report["errors"] == []
     assert list_wt_calls == []
     checked = {Path(item["checkout"]).resolve() for item in report["results"]}
-    assert checked == {anchor.resolve(), live_wt.resolve(), live_idle_bridge_wt.resolve()}
+    assert checked == {anchor.resolve(), live_wt.resolve(), live_idle_bridge_wt.resolve(), unobserved_wt.resolve()}
     assert not (dormant_wt / pfo._SETTINGS_REL).exists()
     assert not (exited_busy_wt / pfo._SETTINGS_REL).exists()
 

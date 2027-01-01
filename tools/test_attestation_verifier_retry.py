@@ -390,6 +390,30 @@ def test_run_win_attestation_parallelizes_verify_with_isolated_seeded_xdg_cache(
                 lock, ["gh", *TRUST_COMMAND], TRUST_COMMAND, binary=False, env=env, timeout=0.02, flags=0,
             )
 
+    # Slow cache seeding subtracts elapsed time from the subprocess timeout and refuses to launch past deadline.
+    clock = [100.0]
+    seen_timeouts: list[float] = []
+
+    def _slow_seed(_e: dict[str, str], _d: Path) -> None:
+        clock[0] += 3.5
+
+    def _capture_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        t = kwargs["timeout"]
+        assert isinstance(t, (int, float))
+        seen_timeouts.append(float(t))
+        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+    monkeypatch.setattr(attestation, "_seed_win_tuf_cache", _slow_seed)
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(subprocess, "run", _capture_run)
+    attestation._run_win_attestation(lock, ["gh", *argv], argv, binary=False, env=env, timeout=10.0, flags=0)
+    assert seen_timeouts == [6.5]
+
+    seen_timeouts.clear()
+    with pytest.raises(subprocess.TimeoutExpired):
+        attestation._run_win_attestation(lock, ["gh", *argv], argv, binary=False, env=env, timeout=3.0, flags=0)
+    assert seen_timeouts == []
+
 
 def test_inventory_tree_closes_iterator_and_rejects_type_flips(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

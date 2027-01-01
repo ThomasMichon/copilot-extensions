@@ -505,6 +505,9 @@ def _is_live_projection_row(row: dict[str, Any]) -> bool:
         or row.get("mux_session") is True
         or row.get("mux_attached") is True
         or row.get("live_session_ids")
+        or row.get("mux_observation_unavailable") is True
+        or row.get("session_lock_observation_unavailable") is True
+        or ("session_lock_live" in row and row.get("session_lock_live") is None)
     )
 
 
