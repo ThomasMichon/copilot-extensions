@@ -22,6 +22,24 @@ log = logging.getLogger("agent-dispatch.supervisor")
 STRANDED_RELEASING_TIMEOUT_SECONDS = 600.0
 
 
+def _reservation_recorded_on_other_host(
+    supervisor: Any, reservation: dict[str, Any],
+) -> bool:
+    """Return True when recorded creating/execution hosts disagree with supervisor.machine."""
+    recorded = [
+        host.strip().casefold()
+        for field in ("creating_host", "execution_machine")
+        if isinstance((host := reservation.get(field)), str) and host.strip()
+    ]
+    if not recorded:
+        return False
+    machine = getattr(supervisor, "machine", None)
+    if not isinstance(machine, str) or not machine.strip():
+        return True
+    normalized = machine.strip().casefold()
+    return any(host != normalized for host in recorded)
+
+
 def _pool_releasing_worktree_confirmed_absent(
     supervisor: Any, reservation: dict[str, Any], task: dict[str, Any],
 ) -> bool:
@@ -268,6 +286,11 @@ def recover_stranded_releasing_reservations(
                 task.get("id"),
                 current.get("worktree"),
                 now - anchor,
+            )
+            continue
+        if _reservation_recorded_on_other_host(supervisor, current):
+            log.warning(
+                "release %s belongs to another host; skipping unbound recovery", key
             )
             continue
         try:

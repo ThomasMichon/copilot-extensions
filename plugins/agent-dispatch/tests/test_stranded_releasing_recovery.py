@@ -673,3 +673,32 @@ def test_doctor_repair_refuses_queued_task_whose_reservation_is_reserving(
     assert "error" in payload["repaired"][0]["reservation"]
     still = q.get_reservation(reserved.key)
     assert still is not None and still.state == SpawnState.RESERVING
+
+
+def test_unbound_concluded_releasing_refuses_cross_host_reservation(q: TaskQueue) -> None:
+    created = q.create(
+        "remote abandoned cli task", repo="example", labels=["unmatched"], exclusive_key="rem-key",
+    )
+    assert isinstance(created, Task)
+    reserved, _ = q.reserve_spawn(created.id, reserved_by="cli:remote")
+    q.record_spawn_worktree(
+        reserved.key,
+        "wt-remote-cli",
+        ownership="created",
+        creating_host="host-remote",
+        execution_machine="host-remote",
+        driver="cli",
+    )
+    q.request_spawn_release(reserved.key, detail="embody exited 1")
+    q.abandon(created.id, permitted=True, reason="obsolete")
+
+    atomic_client = _AtomicQueueClient(q)
+    supervisor = Supervisor(
+        cast(DispatchClient, atomic_client),
+        machine="host-local",
+        labels=["pool-label"],
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+    )
+    assert supervisor.recover_stranded_releasing_reservations(now=701) == 0
+    still = q.get_reservation(reserved.key)
+    assert still is not None and still.state == SpawnState.RELEASING
