@@ -850,7 +850,9 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             )
             self._tool_calls[update.tool_call_id] = tc
             terminal_start = tc.status.lower() in _TERMINAL_TOOL_STATUSES
-            if not terminal_start:
+            if terminal_start:
+                self._activity.pending_tool_starts.pop(tc.tool_call_id, None)
+            else:
                 self._activity.pending_tool_starts[tc.tool_call_id] = (tc.title, raw_input)
             sub_fields = self._subagent_attr.tool_call_fields(update, settled=terminal_start)
             if not self._prompt_in_flight and not self._loading_session and not sub_fields:
@@ -866,6 +868,18 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
                 "raw_input": raw_input,
                 **sub_fields,
             })
+            if terminal_start:
+                self._emit("tool_call_update", {
+                    "tool_call_id": tc.tool_call_id,
+                    "status": tc.status,
+                    "content": [],
+                    "raw_output": None,
+                    **sub_fields,
+                })
+                self._scan_background_tasks(
+                    tc.tool_call_id, None, None,
+                    tool_title=tc.title, raw_input=raw_input, tool_status=tc.status,
+                )
 
         elif isinstance(update, ToolCallProgress):
             status = getattr(update, "status", None)

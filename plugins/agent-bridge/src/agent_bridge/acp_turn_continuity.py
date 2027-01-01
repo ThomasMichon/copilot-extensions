@@ -716,23 +716,6 @@ def bind_legacy_untracked_recorder(db: Any, session: Any, client: _T) -> _T:
     return client
 
 
-def _effective_untracked_completed_at(db: Any, session_id: str, record: UntrackedTurnRecord) -> float:
-    """Order pre-explicit untracked output strictly before any open explicit turn."""
-    completed_at = record.completed_at
-    try:
-        rows = db.execute_read(
-            "SELECT MIN(started_at) AS min_started FROM turns "
-            "WHERE session_id=? AND completed_at IS NULL",
-            (session_id,),
-        )
-        raw_min = rows[0]["min_started"] if rows else None
-        if isinstance(raw_min, (int, float)) and completed_at >= float(raw_min):
-            return float(raw_min) - 1e-6
-    except Exception:
-        pass
-    return completed_at
-
-
 def persist_untracked_turn_legacy(
     db: Any,
     session: Any,
@@ -753,8 +736,8 @@ def persist_untracked_turn_legacy(
         db_next = int(rows[0]["next_idx"]) if rows else 0
         mem_next = int(getattr(session, "turn_count", 0))
         turn_index = max(db_next, mem_next)
-        tc_json = json.dumps(record.tool_calls) if record.tool_calls else None
-        completed_at = _effective_untracked_completed_at(db, session_id, record)
+        tc_json = json.dumps(record.tool_calls)
+        completed_at = max(record.started_at, record.completed_at)
         db.execute_write(
             "INSERT INTO turns "
             "(session_id, turn_index, prompt, response_text, thought_text, "
@@ -765,7 +748,7 @@ def persist_untracked_turn_legacy(
                 turn_index,
                 _UNTRACKED_PROMPT_PLACEHOLDER,
                 record.response_text,
-                record.thought_text or None,
+                record.thought_text,
                 record.stop_reason,
                 tc_json,
                 record.started_at,
@@ -837,8 +820,8 @@ def persist_untracked_turn_v2(
     try:
         if ensure_session_row is not None:
             ensure_session_row(legacy_db)
-        tc_json = json.dumps(record.tool_calls) if record.tool_calls else None
-        completed_at = _effective_untracked_completed_at(legacy_db, session_id, record)
+        tc_json = json.dumps(record.tool_calls)
+        completed_at = max(record.started_at, record.completed_at)
         legacy_db.execute_write(
             "INSERT OR IGNORE INTO turns "
             "(session_id, turn_index, prompt, response_text, thought_text, "
@@ -849,7 +832,7 @@ def persist_untracked_turn_v2(
                 int(turn_index),
                 _UNTRACKED_PROMPT_PLACEHOLDER,
                 record.response_text,
-                record.thought_text or None,
+                record.thought_text,
                 record.stop_reason,
                 tc_json,
                 record.started_at,

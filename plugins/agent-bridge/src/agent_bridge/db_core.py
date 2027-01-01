@@ -223,6 +223,8 @@ CREATE TABLE IF NOT EXISTS turns (
     PRIMARY KEY (session_id, turn_index),
     FOREIGN KEY (session_id) REFERENCES sessions(id)
 );
+CREATE INDEX IF NOT EXISTS idx_turns_session_completed
+    ON turns(session_id, completed_at DESC, turn_index DESC);
 
 CREATE TABLE IF NOT EXISTS events (
     session_id TEXT NOT NULL,
