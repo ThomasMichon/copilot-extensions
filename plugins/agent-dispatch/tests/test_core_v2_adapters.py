@@ -2638,5 +2638,103 @@ def test_supervisor_v2_omitted_budget_defaults_reach_workspace_authority_and_ove
     assert ws_override.dehyd_budgets == [pytest.approx(33.0)]
 
 
+def test_http_bridge_client_uses_create_timeout_for_session_creation_and_resume() -> None:
+    """Creation and in-place resume use create_timeout_s while fast endpoints stay on timeout_s."""
+    from agent_dispatch.core_v2.bridge_adapter import (
+        _CREATE_TIMEOUT_S,
+        _DEFAULT_TIMEOUT_S,
+    )
+
+    class _FakeResp:
+        def __init__(self, status: int, body: dict[str, Any] | None = None) -> None:
+            self.status = status
+            self._raw = b"" if body is None else json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def close(self) -> None:
+            return None
+
+    seen: list[tuple[str, str, float]] = []
+
+    def _opener(req: Any, timeout: float) -> _FakeResp:
+        path = urllib.parse.urlsplit(req.full_url).path
+        seen.append((req.get_method(), path, timeout))
+        if path == "/health":
+            return _FakeResp(
+                200,
+                {
+                    "status": "ok",
+                    "protocol_version": WORKSPACE_CREATION_PROTOCOL_VERSION,
+                    "min_protocol_version": 1,
+                    "capabilities": {"resume_preferences": 1},
+                },
+            )
+        if path == "/api/v1/sessions/workspace-creations":
+            return _FakeResp(201, {"session_id": "br-1", "status": "running"})
+        if path == "/api/v1/sessions/br-1/resume":
+            return _FakeResp(200, {"session_id": "br-1", "status": "idle"})
+        if path == "/api/v1/sessions/br-1":
+            if req.get_method() == "DELETE":
+                return _FakeResp(204, None)
+            return _FakeResp(200, {"session_id": "br-1", "status": "idle"})
+        if path == "/api/v1/sessions/br-1/turns":
+            return _FakeResp(200, {"session_id": "br-1", "queued": True})
+        raise AssertionError(f"unexpected request {req.get_method()} {path}")
+
+    client = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:1",
+        token="tok",
+        http_opener=_opener,
+    )
+    client.ensure_session(
+        dedup_key="dk-1",
+        target="worker",
+        worktree_id="wt-1",
+        prompt="hello",
+        task_id="t-1",
+    )
+    client.get_session_status("br-1")
+    client.submit_prompt("br-1", "follow-up")
+    client.resume_session("br-1")
+    client.stop_session("br-1", dedup_key="stop-1")
+
+    assert seen == [
+        ("GET", "/health", _DEFAULT_TIMEOUT_S),
+        ("POST", "/api/v1/sessions/workspace-creations", _CREATE_TIMEOUT_S),
+        ("GET", "/api/v1/sessions/br-1", _DEFAULT_TIMEOUT_S),
+        ("POST", "/api/v1/sessions/br-1/turns", _DEFAULT_TIMEOUT_S),
+        ("POST", "/api/v1/sessions/br-1/resume", _CREATE_TIMEOUT_S),
+        ("DELETE", "/api/v1/sessions/br-1", _DEFAULT_TIMEOUT_S),
+    ]
+
+    # Preference-override resume and explicit create_timeout_s override.
+    seen.clear()
+    override_client = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:1",
+        token="tok",
+        timeout_s=12.0,
+        create_timeout_s=75.0,
+        model="gpt-5",
+        http_opener=_opener,
+    )
+    override_client.resume_session("br-1")
+    assert seen == [
+        ("GET", "/health", 12.0),
+        ("POST", "/api/v1/sessions/br-1/resume", 75.0),
+    ]
+
+    # Default create_timeout_s never falls below an explicitly larger timeout_s.
+    large_client = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:1",
+        token="tok",
+        timeout_s=240.0,
+        http_opener=_opener,
+    )
+    assert large_client._create_timeout_s == 240.0
+
+
+
 
 
