@@ -1,0 +1,13 @@
+{
+  "comment": "Prepare published footprints with the exact first-party application already carried in their source.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

@@ -770,6 +770,9 @@ any other. An application needing no adoption, trimming or embedding keeps its
 project metadata byte-for-byte. The declared set is
 whichever projects carry an `application-source.json`; it is not enumerated
 here.
+
+If the emitted application carries the canonical project named in an `application-sources` declaration, the producer verifies that project's identity and the new local path. It then uses the path source in the emitted metadata instead of requiring a second copy of the application during wheel profile preparation. The original project keeps its declaration, and a different origin or path fails the build.
+
 The source emitter also embeds ordinary local libraries for `agent-bridge`, `agent-codespaces`,
 `agent-containers`, `agent-dispatch`, `agent-index`, `agent-logger`, `agent-machines`, `agent-mcp`, `agent-pull-requests`,
 `agent-remote-driver`, `agent-ssh`, and `agent-vault`:
