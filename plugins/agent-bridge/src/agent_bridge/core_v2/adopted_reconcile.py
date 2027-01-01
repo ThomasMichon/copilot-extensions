@@ -584,6 +584,7 @@ async def stop_session_if_quiescent(
     """Atomically stop ``sid`` under its turn lock only if fully quiescent."""
     from agent_bridge.session_activity import evaluate_session_quiescence
     from agent_bridge.session_manager import SessionBusyError
+    from .session_lineage import require_resolved_reap_origin
 
     async with facade._turn_lock_for(sid):
         facade._reconcile_pending_receipt_turns(sid)
@@ -594,6 +595,7 @@ async def stop_session_if_quiescent(
         actor = await facade._ensure_actor_for_record(fresh)
         if reap_host:
             actor._require_ordinary_reap_allowed()
+            require_resolved_reap_origin(facade._registry, sid)
         snap_now = actor.snapshot()
         has_pending_queue = (
             facade._registry.count_pending_prompts(sid) > 0
@@ -628,6 +630,7 @@ async def stop_session_if_quiescent(
                     raise RuntimeError(recorded.record.error or "stop failed")
             regs = await actor._transport.list_registrations(sid)
             actor._require_ordinary_reap_allowed()
+            require_resolved_reap_origin(facade._registry, sid)
             snap_after = actor.snapshot()
             post_reason = _transition_busy_reason()
             if post_reason is not None:
@@ -674,7 +677,9 @@ async def stop_session_if_quiescent(
                 facade._reattach_pending.discard(sid)
                 facade._sync_record(snap, background_recovery_enabled=bg_recovery)
             else:
-                snap = await actor.stop(dedup_key=dedup_key)
+                snap = await actor.stop(
+                    dedup_key=dedup_key, verify_settled=lambda: require_resolved_reap_origin(facade._registry, sid),
+                )
                 facade._event_log_for(sid).append("host_child_retired", {"launch_id": fresh.launch_id})
                 facade._adopted_hosts.discard(sid)
                 facade._reattach_pending.discard(sid)

@@ -15,6 +15,7 @@ from agent_bridge.transport import SpawnTarget
 from .actor import SessionState
 from .actor_types import SessionSubscriberState
 from .facade_native_compat import _FacadeNativeCompatMixin
+from .session_lineage import has_unresolved_launch_origin
 
 if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
@@ -146,7 +147,11 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         if callable(update_status):
             with contextlib.suppress(Exception):
                 update_status(session_id, status, now)
-        if status == "stopped" and not preserve_ownership and callable(getattr(db, "release_worktree_ownership", None)):
+        if (
+            status == "stopped" and not preserve_ownership
+            and not has_unresolved_launch_origin(facade._registry, session_id)
+            and callable(getattr(db, "release_worktree_ownership", None))
+        ):
             with contextlib.suppress(Exception):
                 db.release_worktree_ownership(session_id=session_id)
         eff_native = acp_session_id or (record.acp_session_id if record is not None else None)

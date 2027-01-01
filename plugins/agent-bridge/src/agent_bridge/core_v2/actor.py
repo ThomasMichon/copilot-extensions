@@ -110,6 +110,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._reconnect_probe: asyncio.Task[ReconcileResult] | None = None
         self._paused_reconnect_probe: asyncio.Task[ReconcileResult] | None = None
         self._unclosed_reconnects: dict[int, tuple[ConnectedHost, SessionDriver | None]] = {}
+        self._reconnect_cleanup_lock = asyncio.Lock()
         self._ensure_lock = asyncio.Lock()
         self._retired_launches_pending: dict[str, HostRegistration] = {}
         self._stop_lock = asyncio.Lock()
@@ -253,8 +254,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             raise
 
     async def _close_local_connection(self) -> None:
-        for orphan, driver in tuple(self._unclosed_reconnects.values()):
-            await self._close_reconnect_result(orphan, driver)
+        await self._close_retained_reconnects()
         driver = self._driver
         connected = self._connected
         self._reattached_host = False
@@ -445,18 +445,19 @@ class SessionActor(_SessionActorLifecycleMixin):
         """Passively rediscover and attach an existing live Host without ever launching one."""
         admitted_gen = self._stop_generation
         admitted_detach_gen = self._detach_generation
-        async with ensure_launch_custody(self):
-            self._last_reattach_absent = False
-            if (
-                self._closing
-                or self._stopping
-                or self._end_retirement_held
-                or self._active_detaches > 0
+
+        def reattach_refused() -> bool:
+            return (
+                self._closing or self._stopping or self._end_retirement_held or self._active_detaches > 0
                 or self._passive_cleanup_active
                 or self._confirmed_stopped
                 or self._stop_generation != admitted_gen
                 or self._detach_generation != admitted_detach_gen
-            ):
+            )
+
+        async with ensure_launch_custody(self):
+            self._last_reattach_absent = False
+            if reattach_refused():
                 return None
             if self._connected is not None and self._state in (
                 SessionState.IDLE,
@@ -467,15 +468,8 @@ class SessionActor(_SessionActorLifecycleMixin):
                 self._reconnect_task is not None and not self._reconnect_task.done()
             )
             await self._cancel_reconnect_task()
-            if (
-                self._closing
-                or self._stopping
-                or self._end_retirement_held
-                or self._active_detaches > 0
-                or self._confirmed_stopped
-                or self._stop_generation != admitted_gen
-                or self._detach_generation != admitted_detach_gen
-            ):
+            await self._close_retained_reconnects()
+            if reattach_refused():
                 return None
             if self._connected is not None and self._state in (
                 SessionState.IDLE,
@@ -484,29 +478,24 @@ class SessionActor(_SessionActorLifecycleMixin):
                 return self.snapshot()
             if self._admission_gated_retry and (self._connected is not None or self._driver is not None):
                 await self._close_local_connection()
+                if reattach_refused():
+                    return None
             reconcile = await self._reconciler.reconcile_once(
                 self._target(),
                 self._transport,
                 passive=passive,
             )
             birth = await self._retain_reconciled_birth(reconcile.connected)
-            if (
-                self._closing
-                or self._stopping
-                or self._end_retirement_held
-                or self._active_detaches > 0
-                or self._stop_generation != admitted_gen
-                or self._detach_generation != admitted_detach_gen
-            ):
+            if reattach_refused():
                 if reconcile.connected is not None:
-                    await reconcile.connected.close()
+                    await self._close_reconnect_result(reconcile.connected)
                 return None
             if (
                 reconcile.outcome is ReconcileOutcome.RECONNECTED
                 and reconcile.connected is not None
             ):
                 if self._connected is not None:
-                    await reconcile.connected.close()
+                    await self._close_reconnect_result(reconcile.connected)
                     return self.snapshot()
                 self._bind_connected(
                     reconcile.connected, birth=birth, reattached=True, admission_gated=not background_retry,
@@ -572,11 +561,13 @@ class SessionActor(_SessionActorLifecycleMixin):
             self._confirmed_stopped = False
             self._last_reattach_absent = False
             await self._cancel_reconnect_task()
+            await self._close_retained_reconnects()
             if background_drain and self.awaiting_passive_retry:
                 raise TransportUnavailableError("session-awaiting-passive-reattach")
             if (
                 self._closing
                 or self._stopping
+                or self._end_retirement_held
                 or self._active_detaches > 0
                 or self._stop_generation != admitted_gen
                 or self._detach_generation != eff_detach_gen
@@ -595,7 +586,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             detached_mid_flight = self._active_detaches > 0 or self._detach_generation != eff_detach_gen
             if self._closing or self._end_retirement_held or destructive_stop or detached_mid_flight:
                 if reconcile.connected is not None:
-                    await reconcile.connected.close()
+                    await self._close_reconnect_result(reconcile.connected)
                 if destructive_stop and not self._closing and reconcile.registration is not None:
                     await stop_interrupted_launch(self, reconcile.registration)
                 raise SessionStoppedError(f"Session {self.session_id!r} stopped during ensure")
@@ -669,7 +660,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             detached_mid_flight = self._active_detaches > 0 or self._detach_generation != eff_detach_gen
             if self._closing or self._end_retirement_held or destructive_stop or detached_mid_flight:
                 if attached.connected is not None:
-                    await attached.connected.close()
+                    await self._close_reconnect_result(attached.connected)
                 if destructive_stop and not self._closing:
                     await stop_interrupted_launch(self, reg)
                 raise SessionStoppedError(f"Session {self.session_id!r} stopped during attach")
@@ -851,7 +842,20 @@ class SessionActor(_SessionActorLifecycleMixin):
         self, connected: ConnectedHost, driver: SessionDriver | None = None,
     ) -> None:
         key = id(connected)
-        self._unclosed_reconnects[key] = (connected, driver)
+        self._unclosed_reconnects.setdefault(key, (connected, driver))
+        async with self._reconnect_cleanup_lock:
+            await self._finish_reconnect_close(key)
+
+    async def _close_retained_reconnects(self) -> None:
+        async with self._reconnect_cleanup_lock:
+            while self._unclosed_reconnects:
+                await self._finish_reconnect_close(next(iter(self._unclosed_reconnects)))
+
+    async def _finish_reconnect_close(self, key: int) -> None:
+        retained = self._unclosed_reconnects.get(key)
+        if retained is None:
+            return
+        connected, driver = retained
         if callable(close := getattr(driver, "close", None)):
             await close()
         self._unclosed_reconnects[key] = (connected, None)
@@ -867,8 +871,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 continue
             if self._unclosed_reconnects:
                 try:
-                    for retained, retained_driver in tuple(self._unclosed_reconnects.values()):
-                        await self._close_reconnect_result(retained, retained_driver)
+                    await self._close_retained_reconnects()
                 except Exception:
                     await self._sleep_fn(backoff)
                     backoff = min(backoff * 2.0, self._reconnect_max_backoff_s)

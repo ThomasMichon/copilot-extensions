@@ -94,6 +94,7 @@ class _SessionActorLifecycleMixin:
 
     async def stop(
         self, *, dedup_key: str | None = None, retry_failed: bool = False, on_stop: Callable[[], None] | None = None,
+        verify_settled: Callable[[], None] | None = None,
     ) -> SessionSnapshot:
         """Idempotently stop the SessionHost and transition to ``STOPPED``."""
         from agent_bridge.session_manager import SessionBusyError
@@ -102,8 +103,14 @@ class _SessionActorLifecycleMixin:
         if actor._closing:
             raise RuntimeError(f"SessionActor {actor.session_id!r} is shutting down")
 
-        async def _do_stop() -> dict[str, Any]:
+        async def stop_and_verify() -> SessionSnapshot:
             snap = await actor._stop_impl(on_stop=on_stop)
+            if verify_settled is not None:
+                verify_settled()
+            return snap
+
+        async def _do_stop() -> dict[str, Any]:
+            snap = await stop_and_verify()
             return {"session_id": snap.session_id, "state": snap.state.value}
 
         if dedup_key is not None:
@@ -114,7 +121,7 @@ class _SessionActorLifecycleMixin:
                 payload={},
                 fn=_do_stop,
                 retry_failed=retry_failed,
-                defer_on=(SessionBusyError,) if on_stop is not None else (),
+                defer_on=(SessionBusyError,) if on_stop is not None or verify_settled is not None else (),
             )
             if res.record.status is OperationStatus.FAILED:
                 raise RuntimeError(res.record.error or "stop failed")
@@ -129,6 +136,8 @@ class _SessionActorLifecycleMixin:
                             dedup_key=dedup_key,
                         )
                         if fresh is not None and fresh.status is OperationStatus.SUCCEEDED:
+                            if verify_settled is not None:
+                                verify_settled()
                             return actor.snapshot()
                         actor._active_stops += 1
                         actor._stop_settled_event.clear()
@@ -139,6 +148,8 @@ class _SessionActorLifecycleMixin:
                             actor._stop_generation += 1
                             actor._state = SessionState.STOPPED
                             snap = await actor._stop_locked()
+                            if verify_settled is not None:
+                                verify_settled()
                             if actor._closing:
                                 raise RuntimeError(
                                     f"SessionActor {actor.session_id!r} is shutting down"
@@ -161,9 +172,11 @@ class _SessionActorLifecycleMixin:
                 actor._pending_stop_tasks.add(recovery_task)
                 recovery_task.add_done_callback(actor._pending_stop_tasks.discard)
                 return await recovery_task
+            if not res.executed and verify_settled is not None:
+                verify_settled()
             return actor.snapshot()
 
-        return await actor._stop_impl(on_stop=on_stop)
+        return await stop_and_verify()
 
     async def _stop_for_end(
         self, *, dedup_key: str | None, launch_id: str | None,

@@ -2431,6 +2431,47 @@ async def test_ordinary_stop_retires_confirmed_unpublished_origin_recovered_afte
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("conditional", [False, True])
+async def test_reap_and_conditional_park_retain_an_unresolved_launch_assignment(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, conditional: bool,
+) -> None:
+    class LostLaunch(_FakeTransport):
+        async def launch(self, **kwargs: Any) -> HostRegistration:
+            await super().launch(**kwargs)
+            raise TransportUnavailableError("fixture: lost launch reply")
+
+        async def list_registrations(self, session_id: str | None = None) -> list[HostRegistration]:
+            return []
+
+    transport = LostLaunch()
+    sid, key = "unresolved-park-launch", "park"
+    before, db = reopen_facade(transport)
+    try:
+        record = before._registry.upsert(
+            session_id=sid, venue_id=transport.venue_id, cwd=str(tmp_path), secret_hex="00" * 32,
+        )
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        actor = await before._ensure_actor_for_record(record)
+        with pytest.raises(TransportUnavailableError, match="lost launch reply"):
+            await actor.ensure()
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        with pytest.raises(SessionBusyError, match="unresolved_launch_origin"):
+            await after.stop_session(sid, reap_host=True, if_quiescent=conditional, dedup_key=key)
+        assert db.get_worktree_ownership("retained") is not None
+        receipt = after.engine._store.get(scope=f"session:{sid}", dedup_key=key)
+        assert receipt is None or receipt.status.value == "pending"
+        assert transport.stop_calls == 0 and sid in transport.registrations
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_owned_launch_origin_is_durable_before_an_unacknowledged_dispatch(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

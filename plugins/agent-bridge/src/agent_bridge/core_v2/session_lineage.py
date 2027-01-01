@@ -285,18 +285,28 @@ def last_launch(registry: SessionRegistryStore, session_id: str) -> str | None:
     return str(row[0]) if row is not None else None
 
 
-def require_resolved_launch_origin(registry: SessionRegistryStore, session_id: str) -> None:
-    """A pre-dispatch origin is a hold, not an address or proof of absence."""
+def has_unresolved_launch_origin(registry: SessionRegistryStore, session_id: str) -> bool:
     with registry._lock:
-        unresolved = registry._conn.execute(
+        return registry._conn.execute(
             "SELECT 1 FROM v2_owned_launch_origins o "
             "JOIN v2_sessions s USING (session_id, created_at, venue_id) "
             "LEFT JOIN v2_launch_lineage l USING (session_id) "
             "WHERE s.session_id=? AND o.launch_id IS NOT l.launch_id",
             (session_id,),
-        ).fetchone()
-    if unresolved is not None:
+        ).fetchone() is not None
+
+
+def require_resolved_launch_origin(registry: SessionRegistryStore, session_id: str) -> None:
+    """A pre-dispatch origin is a hold, not an address or proof of absence."""
+    if has_unresolved_launch_origin(registry, session_id):
         raise TransportUnavailableError("session-end-launch-origin-unconfirmed")
+
+
+def require_resolved_reap_origin(registry: SessionRegistryStore, session_id: str) -> None:
+    from agent_bridge.session_manager import SessionBusyError
+
+    if has_unresolved_launch_origin(registry, session_id):
+        raise SessionBusyError(session_id, ["unresolved_launch_origin"])
 
 
 def last_launches(registry: SessionRegistryStore, session_ids: list[str]) -> dict[str, str]:

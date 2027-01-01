@@ -16,8 +16,8 @@ import json
 import sqlite3
 import threading
 import time
-from collections.abc import Awaitable, Callable
-from contextlib import closing
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -286,7 +286,7 @@ class OperationStore:
         operation_scope = scope.removeprefix("end-target:")
         if not operation_scope or operation_scope == scope:
             raise ValueError("End binding requires an end-target scope")
-        with self._lock:
+        with self._full_sync_end_write():
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 previous = self._conn.execute(
@@ -336,14 +336,19 @@ class OperationStore:
             ts=ts,
         )
 
-    def _write_end_result(self, sql: str, args: tuple[Any, ...]) -> bool:
+    @contextmanager
+    def _full_sync_end_write(self) -> Iterator[None]:
         with self._lock:
             previous_sync = int(self._conn.execute("PRAGMA synchronous").fetchone()[0])
             self._conn.execute("PRAGMA synchronous=FULL")
             try:
-                return self._conn.execute(sql, args).rowcount == 1
+                yield
             finally:
                 self._conn.execute(f"PRAGMA synchronous={previous_sync:d}")
+
+    def _write_end_result(self, sql: str, args: tuple[Any, ...]) -> bool:
+        with self._full_sync_end_write():
+            return self._conn.execute(sql, args).rowcount == 1
 
     def reserve_end_preparation(
         self, *, scope: str, alternate: str, dedup_key: str, owner: str,

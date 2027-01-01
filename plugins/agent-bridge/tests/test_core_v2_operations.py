@@ -127,6 +127,22 @@ def test_end_binding_and_ordinary_stop_reservation_exclude_each_other(tmp_path: 
         assert store.get(scope=binding_scope, dedup_key="stop-first") is None
 
 
+def test_end_target_binding_commits_durably_before_any_attempt(tmp_path: Path) -> None:
+    scope, key = "end-target:session:fixture", "bound-before-admission"
+    path = tmp_path / "ops.db"
+    with OperationStore(path) as store:
+        statements: list[str] = []
+        store._conn.set_trace_callback(statements.append)
+        store.bind_end_target(scope=scope, dedup_key=key, target={"launch_id": "original"})
+        commit = statements.index("COMMIT")
+        assert statements.index("PRAGMA synchronous=FULL") < statements.index("BEGIN IMMEDIATE") < commit
+        assert statements.index("PRAGMA synchronous=1") > commit
+        assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+    with OperationStore(path) as store:
+        retry = store.bind_end_target(scope=scope, dedup_key=key, target={"launch_id": "replacement"})
+        assert retry.result == {"launch_id": "original"}
+
+
 @pytest.mark.asyncio
 async def test_exact_preparation_and_dispatch_have_one_durable_owner(tmp_path: Path) -> None:
     path = tmp_path / "ops.db"

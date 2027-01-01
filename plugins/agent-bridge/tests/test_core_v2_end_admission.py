@@ -521,6 +521,64 @@ async def test_failed_adoption_settles_the_same_candidate_before_opening_another
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("passive", [False, True])
+async def test_stale_attachment_retains_failed_close_before_any_new_discovery(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, passive: bool,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "stale-birth-forward"
+    entered, finish = asyncio.Event(), asyncio.Event()
+    attaching: asyncio.Task[Any] | None = None
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None
+        await actor.detach()
+        original = transport.registrations[sid]
+        tunnel = _FakeTunnel(original.remote_port)
+        close = AsyncMock(side_effect=[OSError("close refused"), OSError("close still pending"), None])
+        monkeypatch.setattr(tunnel, "close", close)
+        candidate = ConnectedHost(original, tunnel, SimpleNamespace(aclose=AsyncMock()))
+
+        async def hold_birth(reg: HostRegistration) -> HostRegistration:
+            entered.set()
+            await finish.wait()
+            return reg
+
+        discover = AsyncMock(side_effect=[
+            ReconcileResult(ReconcileOutcome.RECONNECTED, candidate, original),
+            ReconcileResult(ReconcileOutcome.ATTACH_REFUSED),
+        ])
+        monkeypatch.setattr(actor, "_remember_launch_birth", hold_birth)
+        monkeypatch.setattr(actor._reconciler, "reconcile_once", discover)
+        attach = actor.try_reattach if passive else actor.ensure
+        attaching = asyncio.create_task(attach())
+        await asyncio.wait_for(entered.wait(), 2)
+        await actor.detach()
+        finish.set()
+        with pytest.raises(OSError, match="close refused"):
+            await attaching
+        assert actor._unclosed_reconnects == {id(candidate): (candidate, None)}
+        with pytest.raises(OSError, match="close still pending"):
+            await attach()
+        discover.assert_awaited_once()
+        if passive:
+            assert await attach() is None
+        else:
+            with pytest.raises(RuntimeError, match="attach refused"):
+                await attach()
+        assert close.await_count == 3 and discover.await_count == 2 and not actor._unclosed_reconnects
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
+    finally:
+        finish.set()
+        if attaching is not None:
+            await asyncio.gather(attaching, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_empty_restart_listing_cannot_prove_a_known_launch_absent(
     reopen_facade: Any, tmp_path: Path,
 ) -> None:
