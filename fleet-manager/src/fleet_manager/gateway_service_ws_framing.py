@@ -97,8 +97,8 @@ class ChannelWriter:
 
     def __init__(self, ws: Any) -> None:
         self._ws = ws
-        self._high: deque[tuple[str, asyncio.Future[None]]] = deque()
-        self._low: deque[tuple[str, asyncio.Future[None]]] = deque()
+        self._high: deque[tuple[str, asyncio.Future[None], Callable[[], None] | None]] = deque()
+        self._low: deque[tuple[str, asyncio.Future[None], Callable[[], None] | None]] = deque()
         self._wake = asyncio.Event()
         self._closed = False
         self._error: BaseException | None = None
@@ -114,11 +114,13 @@ class ChannelWriter:
         *,
         high_priority: bool = True,
         timeout: float | None = None,
+        on_dequeue: Callable[[], None] | None = None,
     ) -> None:
         await self.send_encoded(
             encode_frame(value),
             high_priority=high_priority,
             timeout=timeout,
+            on_dequeue=on_dequeue,
         )
 
     async def send_encoded(
@@ -127,19 +129,28 @@ class ChannelWriter:
         *,
         high_priority: bool = True,
         timeout: float | None = None,
+        on_dequeue: Callable[[], None] | None = None,
     ) -> None:
         if self._closed:
             raise TransportError("channel-disconnected", 502)
         self._ensure_started()
         fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        entry = (raw, fut)
+        entry = (raw, fut, on_dequeue)
         if high_priority:
             self._high.append(entry)
         else:
             self._low.append(entry)
         self._wake.set()
         if high_priority:
-            await fut
+            try:
+                await fut
+            except asyncio.CancelledError:
+                fut.cancel()
+                try:
+                    self._high.remove(entry)
+                except ValueError:
+                    pass
+                raise
             return
         effective = WS_STALL_TIMEOUT if timeout is None else timeout
         try:
@@ -163,22 +174,25 @@ class ChannelWriter:
         self._ensure_started()
         fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+        entry = (raw, fut, None)
         if high_priority:
-            self._high.append((raw, fut))
+            self._high.append(entry)
         else:
-            self._low.append((raw, fut))
+            self._low.append(entry)
         self._wake.set()
 
-    def _pop_next(self, high_streak: int) -> tuple[str, asyncio.Future[None], bool] | None:
+    def _pop_next(
+        self, high_streak: int,
+    ) -> tuple[str, asyncio.Future[None], Callable[[], None] | None, bool] | None:
         while self._high or self._low:
             take_low = bool(self._low) and (
                 not self._high or high_streak >= HIGH_BURST_BEFORE_LOW
             )
             queue = self._low if take_low else self._high
-            raw, fut = queue.popleft()
+            raw, fut, on_dequeue = queue.popleft()
             if fut.cancelled() or fut.done():
                 continue
-            return raw, fut, not take_low
+            return raw, fut, on_dequeue, not take_low
         return None
 
     async def _pump(self) -> None:
@@ -189,8 +203,10 @@ class ChannelWriter:
                     selected = self._pop_next(high_streak)
                     if selected is None:
                         break
-                    raw, fut, was_high = selected
+                    raw, fut, on_dequeue, was_high = selected
                     high_streak = high_streak + 1 if was_high else 0
+                    if on_dequeue is not None:
+                        on_dequeue()
                     try:
                         await asyncio.wait_for(self._ws.send_str(raw), SEND_TIMEOUT)
                     except BaseException as exc:  # noqa: BLE001
@@ -219,7 +235,7 @@ class ChannelWriter:
         self._error = exc
         for queue in (self._high, self._low):
             while queue:
-                _, fut = queue.popleft()
+                _, fut, _ = queue.popleft()
                 if not fut.done():
                     fut.set_exception(exc)
 

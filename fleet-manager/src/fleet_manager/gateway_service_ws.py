@@ -331,9 +331,16 @@ async def public_websocket(state: ServiceRuntime, request: web.Request) -> web.S
                 "expires_at": caller.expires_at,
             },
         }
-        open_dispatched = True
+        def _mark_open_dispatched() -> None:
+            nonlocal open_dispatched
+            open_dispatched = True
+
         await asyncio.wait_for(
-            channel.writer.send(open_frame, high_priority=True),
+            channel.writer.send(
+                open_frame,
+                high_priority=True,
+                on_dequeue=_mark_open_dispatched,
+            ),
             WS_OPEN_TIMEOUT,
         )
         try:
