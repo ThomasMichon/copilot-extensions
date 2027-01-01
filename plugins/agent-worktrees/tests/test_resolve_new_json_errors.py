@@ -148,6 +148,19 @@ def test_resolve_new_json_redacts_unterminated_quotes_and_multiline_env_assignme
     assert "unclosed-second" not in msg1
     assert "[REDACTED]" in msg1
 
+    for raw_bs in ('TOKEN="bs-first\nbs-second\\', "TOKEN='bs-first\nbs-second\\"):
+        trailing_bs = GitError(
+            ["git", "worktree", "add", str(tmp_path / "wt")],
+            128,
+            raw_bs,
+        )
+        args_bs = _stub_new_resolve(monkeypatch, tmp_path, trailing_bs)
+        assert resolve_cli.cmd_resolve(args_bs) == 1
+        msg_bs = json.loads(capfd.readouterr().out)["error"]
+        assert "bs-first" not in msg_bs
+        assert "bs-second" not in msg_bs
+        assert "[REDACTED]" in msg_bs
+
     assigned = GitError(
         ["git", "worktree", "add", str(tmp_path / "wt")],
         128,

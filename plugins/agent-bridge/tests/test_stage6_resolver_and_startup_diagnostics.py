@@ -96,6 +96,12 @@ def test_unterminated_quoted_credential_and_multiline_env_assignment_are_redacte
     assert "unclosed-second" not in unterminated_detail
     assert "[REDACTED]" in unterminated_detail
 
+    for trailing_bs in ('TOKEN="bs-first\nbs-second\\', "TOKEN='bs-first\nbs-second\\"):
+        trailing_bs_detail = resolver_failure_detail("", trailing_bs)
+        assert "bs-first" not in trailing_bs_detail
+        assert "bs-second" not in trailing_bs_detail
+        assert "[REDACTED]" in trailing_bs_detail
+
     assigned = "EXAMPLE_MULTILINE_TOKEN=alpha-line\nbeta-line\nfatal: failed"
     assigned_detail = resolver_failure_detail(
         "",

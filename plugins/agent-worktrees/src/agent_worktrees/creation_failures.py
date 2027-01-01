@@ -26,7 +26,7 @@ _BEARER_TOKEN = re.compile(r"(?i)\bBearer\s+([^\s,;\"']+)")
 _URL_CREDENTIALS = re.compile(r"://([^/\s@]+)@")
 _GITHUB_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b")
 _MULTILINE_SECRET_ASSIGNMENT = re.compile(
-    rf"""(?i)\b{_SECRET_KEY}["']?\s*[:=]\s*("(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\[\s\S]|[^'\\])*(?:'|$)|[^\r\n]+)"""
+    rf"""(?i)\b{_SECRET_KEY}["']?\s*[:=]\s*("(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|'(?:\\[\s\S]|[^'\\])*(?:'|\\?$)|[^\r\n]+)"""
 )
 _CAUSE_LIMIT = 300
 _VALUE_ERROR_LIMIT = 400
