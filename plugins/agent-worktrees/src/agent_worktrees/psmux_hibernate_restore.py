@@ -177,6 +177,7 @@ def evaluate_worktree_for_restore(
     checkout_blocker: Callable[[str], str | None] = dead_pane_recovery._default_checkout_blocker,
     allow_dead_pane_recovery: bool = False,
     fast_fenced: bool = False,
+    preflight_pids: frozenset[int] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed eligibility decision for restoring one worktree's PSMux session."""
     mux_session = sessions.mux_session_name(record.worktree_id)
@@ -241,7 +242,7 @@ def evaluate_worktree_for_restore(
         present_reason, dead_mux_info = dead_pane_recovery.evaluate_restore_present_mux(
             record, mux_obs, snapshot=snapshot, checkout_blocker=checkout_blocker,
             observe_with_pid=observe_with_pid, allow_dead_pane_recovery=allow_dead_pane_recovery,
-            fast_fenced=fast_fenced,
+            fast_fenced=fast_fenced, preflight_pids=preflight_pids,
         )
         if present_reason is not None:
             return {**base, "reason": present_reason}
@@ -463,6 +464,7 @@ def restore_worktree_mux(
             except FileNotFoundError:
                 return {"contract": CONTRACT, "ok": False, "restored": False, "dry_run": dry_run, "worktree_id": worktree_id, "reason": "missing_worktree_record"}
             effective_snapshot = snapshot if snapshot is not None else _load_durable_snapshot(worktree_id, project=effective_project or record.repo)
+            preflight_pids = dead_pane_recovery.snapshot_host_pids()
             decision = evaluate_worktree_for_restore(
                 record, yaml_path=yaml_path, snapshot=effective_snapshot,
                 managed_mux_live=managed_mux_live, observe_mux=observe_mux,
@@ -511,6 +513,7 @@ def restore_worktree_mux(
                             has_conversation=has_conversation, find_bound_copilots=find_bound_copilots,
                             find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
                             allow_dead_pane_recovery=allow_dead_pane_recovery, fast_fenced=True,
+                            preflight_pids=preflight_pids,
                         ),
                         observe_mux=observe_mux, kill_pane=kill_dead_pane,
                         expected_record=record if use_default_launcher else None,

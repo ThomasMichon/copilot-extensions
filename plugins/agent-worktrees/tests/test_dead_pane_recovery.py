@@ -353,7 +353,9 @@ def test_default_kill_pane_uses_direct_authenticated_tcp_without_spawning_psmux_
     assert len(sent) == 3
     assert sent[1][1] == "show-options -p -t %1 -v remain-on-exit"
     assert "if-shell -t %1 -F" in sent[2][1]
+    assert "session_name" in sent[2][1] and "session_windows" in sent[2][1] and "window_panes" in sent[2][1]
     assert "session_attached" in sent[2][1] and "pane_dead" in sent[2][1]
+    assert "wt-demo-1234|$0:100|1|1|0|1" in sent[2][1]
     assert "set-option -p -t %1 remain-on-exit off" in sent[2][1]
     assert 'respawn-pane -t %1 \\"cmd.exe /d /c exit 0\\"' in sent[2][1]
     assert all("set-option -w" not in cmd and "set-option remain-on-exit" not in cmd for _p, cmd in sent)
@@ -1080,18 +1082,10 @@ def test_embody_mux_occupancy_on_windows_ignores_patched_has_mux_session(
     assert occ.status == "all-dead"
 
 
-def test_retire_multi_pane_waits_for_each_dispatched_pane_to_disappear_and_refuses_live_peer() -> None:
-    # Multi-pane happy path: %1 runs exit helper briefly (dead=False on %1 while %2 stays dead), then disappears; then %2 retires.
-    seq = iter([
-        _dead_obs(panes=(Pane("%1", True, True, ""), Pane("%2", True, False, ""))),
-        Observation("present", incarnation="$1:100", clients=0, panes=(Pane("%1", False, True, ""), Pane("%2", True, False, ""))),
-        _dead_obs(panes=(Pane("%2", True, True, ""),)),
-        _dead_obs(panes=(Pane("%2", True, True, ""),)),
-        Observation("absent"),
-    ])
+def test_retire_refuses_multi_pane_sessions_before_sending_any_command() -> None:
     kills: list[str] = []
 
-    def _record_multi_kill(_s: str, pane: str) -> bool:
+    def _forbid_kill(_s: str, pane: str) -> bool:
         kills.append(pane)
         return True
 
@@ -1099,36 +1093,13 @@ def test_retire_multi_pane_waits_for_each_dispatched_pane_to_disappear_and_refus
         "demo-multi-1234",
         expected_incarnation="$1:100",
         expected_pane_ids=frozenset({"%1", "%2"}),
-        observe_mux=lambda _s: next(seq, Observation("absent")),
-        kill_pane=_record_multi_kill,
+        observe_mux=lambda _s: _dead_obs(panes=(Pane("%1", True, True, ""), Pane("%2", True, False, ""))),
+        kill_pane=_forbid_kill,
         confirm_timeout_s=1.0,
         poll_s=0.005,
     )
-    assert ok is True and reason == "retired"
-    assert kills == ["%1", "%2"]
-
-    # Abort immediately if the OTHER pane (%2) turns live while waiting for %1 to disappear!
-    seq_abort = iter([
-        _dead_obs(panes=(Pane("%1", True, True, ""), Pane("%2", True, False, ""))),
-        Observation("present", incarnation="$1:100", clients=0, panes=(Pane("%1", False, True, ""), Pane("%2", False, False, ""))),
-    ])
-    kills_abort: list[str] = []
-
-    def _record_abort_kill(_s: str, pane: str) -> bool:
-        kills_abort.append(pane)
-        return True
-
-    ok2, reason2 = dpr.retire_dead_psmux_session(
-        "demo-multi-1234",
-        expected_incarnation="$1:100",
-        expected_pane_ids=frozenset({"%1", "%2"}),
-        observe_mux=lambda _s: next(seq_abort, Observation("absent")),
-        kill_pane=_record_abort_kill,
-        confirm_timeout_s=1.0,
-        poll_s=0.005,
-    )
-    assert ok2 is False and reason2 == "pane-became-live"
-    assert kills_abort == ["%1"]
+    assert ok is False and reason == "multi-pane-session-unsupported"
+    assert kills == []
 
 
 def test_restore_mux_all_continues_batch_after_lifecycle_fence_timeout(
@@ -1502,6 +1473,67 @@ def test_round8_atomic_marker_generation_overlap_absent_cutoff_and_scoped_fenced
         observe_with_pid=lambda _s: _dead_pid_obs(), check_provenance=lambda _r, _o: None,
         check_creation_binary=lambda: None, fast_fenced=True,
     ) is None
+
+
+def test_round9_invalid_utf8_uncertain_marker_late_unregistered_bridge_detached_and_delta_pids(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from agent_worktrees import dead_pane_args, locks, procs
+
+    rec, yaml_path = _make_record(tmp_path, wt_id="wt-r9-1234")
+    marker = dead_pane_args.retirement_marker_path(yaml_path)
+
+    # 1. Invalid UTF-8 bytes in retirement marker fail closed without raising UnicodeDecodeError!
+    marker.write_bytes(b"\xff\xfe\xfd")
+    assert dpr.retirement_in_progress(yaml_path) is True
+    marker.unlink()
+
+    # 2. Uncertain retirement marker stays visible for matching (incarnation, pane) and clears once absent!
+    with dead_pane_args.retirement_marker(yaml_path, incarnation="$1:100", panes=["%0"]) as outcome:
+        outcome.resolved = False
+    still_there = dpr.observe_occupancy_with_retirement_guard(
+        rec.worktree_id, yaml_path=yaml_path,
+        probe_fn=lambda _w: dpr.PaneOccupancy(status="live", incarnation="$1:100", clients=0, panes=(Pane("%0", False, True, ""),)),
+    )
+    assert still_there.status == "unknown" and still_there.reason == "dead-pane-retirement-uncertain"
+    resolved_absent = dpr.observe_occupancy_with_retirement_guard(
+        rec.worktree_id, yaml_path=yaml_path,
+        probe_fn=lambda _w: dpr.PaneOccupancy(status="absent"),
+    )
+    assert resolved_absent.status == "absent"
+
+    # 3. Late UNREGISTERED Bridge lock carrying worktree_id is caught by production check_target_session_owners!
+    state_dir = tmp_path / "session-state-r9"
+    unreg_dir = state_dir / "99999999-9999-4999-8999-999999999999"
+    unreg_dir.mkdir(parents=True)
+    (unreg_dir / "bridge.lock").write_text(
+        json.dumps({"pid": os.getpid(), "worktree_id": rec.worktree_id}), encoding="utf-8",
+    )
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+    monkeypatch.setattr(locks, "lock_is_running", lambda data: data.get("pid") == os.getpid())
+    assert dead_pane_args.check_target_session_owners(
+        rec, HEAD_UUID, check_liveness=lambda _s: "dead",
+    ) == "active-bridge-owner"
+    (unreg_dir / "bridge.lock").unlink()
+
+    # 4. Detached non-head historical session is skipped for native session_liveness (no false 'unknown' refusal)!
+    detached_sid = "22222222-3333-4444-8555-666666666666"
+    rec.sessions.append(tracking.SessionEntry(session_id=detached_sid, started_at="2026-12-25T00:00:00Z", state="handed-off"))
+    monkeypatch.setattr(sessions, "_is_detached_session", lambda p: p.name == detached_sid)
+    assert dead_pane_args.check_target_session_owners(
+        rec, HEAD_UUID, check_liveness=lambda sid: "dead" if sid == HEAD_UUID else "unknown",
+    ) is None
+
+    # 5. Late non-Copilot Windows process spawned after preflight is caught by delta-PID check_new_checkout_processes!
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setattr(procs, "_win_kernel32", lambda: object())
+    monkeypatch.setattr(procs, "_win_enum_pids", lambda strict=True: [100, 200, 77777])
+    monkeypatch.setattr(procs, "_win_read_cwd", lambda _k, pid: (rec.worktree_path, "pwsh.exe") if pid == 77777 else ("", ""))
+    assert dead_pane_args.check_new_checkout_processes(
+        rec.worktree_path, worktree_id=rec.worktree_id, preflight_pids=frozenset({100, 200}),
+    ) == "active-checkout-process"
+
 
 
 

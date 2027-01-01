@@ -124,30 +124,35 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
         assert same_name_other.returncode == 0, same_name_other.stdout + same_name_other.stderr
         _record_owned(other_ns, dead_sess)
 
-        # 2. Start dead_sess with TWO panes and remain-on-exit on, both exiting non-zero.
+        # 2. Start dead_sess (single dead pane) AND a 2-pane session (1 dead, 1 live) + a renamed-after-probe dead session!
         dead_proc = _run_psmux(
             "new-session", "-d", "-s", dead_sess, "-P", "-F", "#{pane_id}",
             sys.executable, str(dead_script),
         )
         assert dead_proc.returncode == 0, dead_proc.stdout + dead_proc.stderr
         _record_owned(ns, dead_sess)
-        opt = _run_psmux("set-option", "-t", dead_sess, "remain-on-exit", "on")
-        assert opt.returncode == 0, opt.stdout + opt.stderr
-        split_proc = _run_psmux(
-            "split-window", "-t", dead_sess, "-P", "-F", "#{pane_id}",
-            sys.executable, str(dead_script),
-        )
-        assert split_proc.returncode == 0, split_proc.stdout + split_proc.stderr
+        assert _run_psmux("set-option", "-t", dead_sess, "remain-on-exit", "on").returncode == 0
 
-        # Wait until native observation confirms dead_sess in ns is positively all-dead (both panes).
+        two_sess = f"wt-two-{uuid4().hex[:6]}"
+        assert _run_psmux("new-session", "-d", "-s", two_sess, sys.executable, str(dead_script)).returncode == 0
+        _record_owned(ns, two_sess)
+        assert _run_psmux("set-option", "-t", two_sess, "remain-on-exit", "on").returncode == 0
+        assert _run_psmux("split-window", "-t", two_sess, sys.executable, str(live_script)).returncode == 0
+
+        rename_sess = f"wt-ren-{uuid4().hex[:6]}"
+        assert _run_psmux("new-session", "-d", "-s", rename_sess, sys.executable, str(dead_script)).returncode == 0
+        _record_owned(ns, rename_sess)
+        assert _run_psmux("set-option", "-t", rename_sess, "remain-on-exit", "on").returncode == 0
+
+        # Wait until native observation confirms dead_sess is single-pane all-dead.
         deadline = time.monotonic() + 15
         dead_occ = dpr.PaneOccupancy(status="unknown")
         while time.monotonic() < deadline:
             dead_occ = dpr.inspect_windows_psmux_occupancy(dead_id, observe_mux=_observe_private)
-            if dead_occ.status == "all-dead" and len(dead_occ.pane_ids) == 2:
+            if dead_occ.status == "all-dead" and len(dead_occ.pane_ids) == 1:
                 break
             time.sleep(0.15)
-        assert dead_occ.status == "all-dead" and len(dead_occ.pane_ids) == 2, f"Expected 2-pane all-dead; got {dead_occ}"
+        assert dead_occ.status == "all-dead" and len(dead_occ.pane_ids) == 1, f"Expected single-pane all-dead; got {dead_occ}"
 
         # Confirm live sibling AND same-name session in other_ns are live.
         live_occ = dpr.inspect_windows_psmux_occupancy(live_id, observe_mux=_observe_private)
@@ -155,8 +160,8 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
         other_occ = dpr.inspect_windows_psmux_occupancy(dead_id, observe_mux=_observe_other)
         assert other_occ.status == "live", f"Expected live same-name session in other_ns; got {other_occ}"
 
-        # Direct real server-side if-shell guard proof on a LIVE pane (bypassing Python observer):
-        # MUST return False, keep pane live, and leave remain-on-exit unchanged!
+        # Real server-side 6-invariant guard proofs:
+        # (a) LIVE pane: refused, pane stays live, remain-on-exit unchanged!
         live_pane_id = live_occ.pane_ids[0]
         assert dpr._default_kill_pane(
             live_sess, live_pane_id, expected_incarnation=live_occ.incarnation, namespace=ns,
@@ -166,6 +171,25 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
         live_port, live_key = owned_endpoints[0][2], owned_endpoints[0][3]
         assert (dpr._tcp_exchange(live_port, live_key, "show-options -v remain-on-exit") or "").strip() == "on"
         assert (dpr._tcp_exchange(live_port, live_key, f"show-options -p -t {live_pane_id} -v remain-on-exit") or "").strip() != "off"
+
+        # (b) 2-PANE session (%1 dead, %2 live): server-side window_panes==1 guard refuses without retiring %1!
+        two_obs = _observe_private(two_sess)
+        two_dead_pane = next(p.pane_id for p in two_obs.panes if p.dead)
+        assert dpr._default_kill_pane(
+            two_sess, two_dead_pane, expected_incarnation=two_obs.incarnation, namespace=ns,
+        ) is False
+        assert len(_observe_private(two_sess).panes) == 2
+
+        # (c) RENAMED session between probe and dispatch: server-side session_name guard refuses without retiring!
+        ren_obs = _observe_private(rename_sess)
+        ren_pane = ren_obs.panes[0].pane_id
+        ren_port, ren_key, ren_inc = owned_endpoints[-1][2], owned_endpoints[-1][3], owned_endpoints[-1][4]
+        dpr._tcp_exchange(ren_port, ren_key, f"rename-session {rename_sess}-moved", timeout=2.0)
+        owned_endpoints[-1] = (ns, f"{rename_sess}-moved", ren_port, ren_key, ren_inc)
+        assert dpr._default_kill_pane(
+            rename_sess, ren_pane, expected_incarnation=ren_inc, namespace=ns,
+        ) is False
+        assert (dpr._tcp_exchange(ren_port, ren_key, "display-message -p '#{session_name}'") or "").strip() == f"{rename_sess}-moved"
 
         refused_ok, refused_reason = dpr.retire_dead_psmux_session(
             live_id,

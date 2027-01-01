@@ -241,52 +241,74 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def retirement_state(yaml_path: Path | None, *, pid_running: Any = None) -> tuple[bool, int]:
-    """Return ``(active_or_unverified, generation)`` for overlapping retirement detection."""
+def retirement_state(
+    yaml_path: Path | None, *, pid_running: Any = None,
+) -> tuple[bool, int, str, tuple[str, ...]]:
+    """Return ``(active_or_unverified, generation, uncertain_incarnation, uncertain_panes)``."""
     if yaml_path is None:
-        return False, 0
+        return False, 0, "", ()
     marker = retirement_marker_path(yaml_path)
     try:
         raw = marker.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return False, 0
-    except OSError:
-        return True, -1
+        return False, 0, "", ()
+    except (OSError, UnicodeError):
+        return True, -1, "", ()
     try:
         data = json.loads(raw)
     except ValueError:
-        return True, -1
+        return True, -1, "", ()
     if not isinstance(data, dict):
-        return True, -1
+        return True, -1, "", ()
     gen = data.get("generation", 0)
     if type(gen) is not int or gen < 0:
-        return True, -1
+        return True, -1, "", ()
     if data.get("active") is False:
-        return False, gen
+        if data.get("uncertain") is True:
+            u_inc = str(data.get("incarnation") or "")
+            raw_panes = data.get("panes")
+            u_panes = tuple(str(p) for p in raw_panes) if isinstance(raw_panes, list) else ()
+            return False, gen, u_inc, u_panes
+        return False, gen, "", ()
     pid = data.get("pid")
     started = data.get("started_at")
     if type(pid) is not int or pid <= 0 or not isinstance(started, (int, float)):
-        return True, gen
+        return True, gen, "", ()
     if time.time() - float(started) > 60.0 or pid == os.getpid():
-        return False, gen
+        return False, gen, "", ()
     if pid_running is None:
         from . import dead_pane_recovery
 
         pid_running = dead_pane_recovery._pane_pid_running
-    return bool(pid_running(pid)), gen
+    return bool(pid_running(pid)), gen, "", ()
 
 
 def retirement_in_progress(yaml_path: Path | None, *, pid_running: Any = None) -> bool:
     """True while another live process is actively retiring a dead pane (or marker is unreadable)."""
-    active, _gen = retirement_state(yaml_path, pid_running=pid_running)
+    active, _gen, _u_inc, _u_panes = retirement_state(yaml_path, pid_running=pid_running)
     return active
 
 
+class RetirementOutcome:
+    """Mutable outcome handle inside ``retirement_marker`` controlling clear vs uncertain retention."""
+
+    def __init__(self, *, incarnation: str = "", panes: Sequence[str] = ()) -> None:
+        self.incarnation = incarnation
+        self.panes = [str(p) for p in panes]
+        self.resolved = False
+
+
 @contextmanager
-def retirement_marker(yaml_path: Path | None) -> Iterator[int]:
-    """Atomically advertise in-progress dead-pane retirement and bump its durable generation."""
+def retirement_marker(
+    yaml_path: Path | None,
+    *,
+    incarnation: str = "",
+    panes: Sequence[str] = (),
+) -> Iterator[RetirementOutcome]:
+    """Atomically advertise in-progress dead-pane retirement; retain uncertain state unless explicitly resolved."""
+    outcome = RetirementOutcome(incarnation=incarnation, panes=panes)
     if yaml_path is None:
-        yield 0
+        yield outcome
         return
     marker = retirement_marker_path(yaml_path)
     prev_gen = 0
@@ -294,7 +316,7 @@ def retirement_marker(yaml_path: Path | None) -> Iterator[int]:
         existing = json.loads(marker.read_text(encoding="utf-8"))
         if isinstance(existing, dict) and type(existing.get("generation")) is int and existing["generation"] >= 0:
             prev_gen = int(existing["generation"])
-    except (FileNotFoundError, OSError, ValueError):
+    except (FileNotFoundError, OSError, UnicodeError, ValueError):
         prev_gen = 0
     next_gen = prev_gen + 1
     _atomic_write_json(
@@ -302,13 +324,20 @@ def retirement_marker(yaml_path: Path | None) -> Iterator[int]:
         {"active": True, "generation": next_gen, "pid": os.getpid(), "started_at": time.time()},
     )
     try:
-        yield next_gen
+        yield outcome
     finally:
+        payload: dict[str, Any] = {
+            "active": False,
+            "uncertain": not outcome.resolved,
+            "generation": next_gen,
+            "pid": os.getpid(),
+            "ended_at": time.time(),
+        }
+        if not outcome.resolved:
+            payload["incarnation"] = outcome.incarnation
+            payload["panes"] = outcome.panes
         try:
-            _atomic_write_json(
-                marker,
-                {"active": False, "generation": next_gen, "pid": os.getpid(), "ended_at": time.time()},
-            )
+            _atomic_write_json(marker, payload)
         except RetirementMarkerError:
             pass
 
@@ -319,43 +348,77 @@ def check_target_session_owners(
     *,
     check_liveness: Any,
 ) -> str | None:
-    """Scoped O(1) target-session ownership check safe to run inside ``.finalize.lock``."""
-    from . import locks, sessions
+    """Scoped target-session native liveness + worktree-ID Bridge lock check safe inside ``.finalize.lock``."""
+    from . import reclaim, sessions
 
-    session_ids: list[str] = []
+    state_dir = sessions._session_state_dir()
     seen: set[str] = set()
     for candidate in (head_id, *(item.session_id for item in (getattr(record, "sessions", None) or ()) if item.session_id)):
-        if isinstance(candidate, str) and candidate and candidate not in seen:
-            seen.add(candidate)
-            session_ids.append(candidate)
-    state_dir = sessions._session_state_dir()
-    for sid in session_ids:
-        state = check_liveness(sid)
+        if not isinstance(candidate, str) or not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        if candidate != head_id and sessions._is_detached_session(state_dir / candidate):
+            continue
+        state = check_liveness(candidate)
         if state == "live":
             return "active-copilot-owner"
         if state != "dead":
             return "process-owner-unverified"
-        lock_path = state_dir / sid / "bridge.lock"
-        try:
-            raw = lock_path.read_text(encoding="utf-8")
-        except FileNotFoundError:
+    try:
+        bridge_live = reclaim.live_bridge_worktrees(strict=True)
+    except Exception:
+        return "bridge-owner-unverified"
+    if record.worktree_id in bridge_live:
+        return "active-bridge-owner"
+    return None
+
+
+def snapshot_host_pids() -> frozenset[int] | None:
+    """Cheap ~0.2ms Windows PID set snapshot for delta checkout-process revalidation at admission."""
+    import platform
+
+    if platform.system() != "Windows":
+        return None
+    from . import procs
+
+    try:
+        return frozenset(procs._win_enum_pids(strict=True))
+    except OSError:
+        return None
+
+
+def check_new_checkout_processes(
+    worktree_path: str,
+    *,
+    worktree_id: str,
+    preflight_pids: frozenset[int] | None,
+) -> str | None:
+    """Check ONLY Windows PIDs spawned since preflight so admission catches late checkout processes without a host scan."""
+    import platform
+
+    if platform.system() != "Windows" or preflight_pids is None:
+        return None
+    from . import dead_pane_recovery, procs, windows_process_census
+
+    norm_path = os.path.normcase(os.path.abspath(worktree_path))
+    wt_token = worktree_id.casefold()
+    self_pid = os.getpid()
+    try:
+        k32 = procs._win_kernel32()
+        current_pids = procs._win_enum_pids(strict=True)
+    except OSError:
+        return "checkout-process-unverified"
+    for pid in current_pids:
+        if pid == self_pid or pid in preflight_pids:
             continue
-        except OSError:
-            return "bridge-owner-unverified"
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            return "bridge-owner-unverified"
-        if (
-            not isinstance(data, dict)
-            or type(data.get("pid")) is not int
-            or data["pid"] <= 0
-            or not isinstance(data.get("worktree_id"), str)
-            or not data["worktree_id"]
-        ):
-            return "bridge-owner-unverified"
-        if locks.lock_is_running(data):
-            return "active-bridge-owner"
+        cwd, _exe = procs._win_read_cwd(k32, pid)
+        if cwd and procs._is_under(cwd, norm_path):
+            return "active-checkout-process"
+        if not cwd:
+            cmd = (windows_process_census.command_line(pid) or "").casefold()
+            if cmd and (wt_token in cmd or norm_path.casefold() in cmd):
+                if dead_pane_recovery._pane_pid_running(pid):
+                    return "checkout-process-unverified"
     return None
 
 
@@ -365,17 +428,65 @@ def observe_occupancy_with_retirement_guard(
     yaml_path: Path | None = None,
     probe_fn: Any = None,
 ) -> Any:
-    """Detect active OR overlapping dead-pane retirement around any mux occupancy probe."""
+    """Detect active, overlapping, OR unresolved uncertain dead-pane retirement around any mux probe."""
     from . import dead_pane_recovery
 
-    before_active, before_gen = retirement_state(yaml_path)
+    before_active, before_gen, u_inc, u_panes = retirement_state(yaml_path)
     if before_active:
         return dead_pane_recovery.PaneOccupancy(status="unknown", reason="dead-pane-retirement-in-progress")
     occ = probe_fn(wt_id) if probe_fn is not None else dead_pane_recovery.embody_mux_occupancy(wt_id)
-    after_active, after_gen = retirement_state(yaml_path)
+    after_active, after_gen, after_u_inc, after_u_panes = retirement_state(yaml_path)
     if after_active or after_gen != before_gen:
         return dead_pane_recovery.PaneOccupancy(status="unknown", reason="dead-pane-retirement-in-progress")
+    eff_inc = after_u_inc or u_inc
+    eff_panes = after_u_panes or u_panes
+    if eff_inc:
+        if occ.status == "present" or occ.status in {"live", "all-dead"}:
+            if occ.incarnation == eff_inc and (not eff_panes or bool(set(occ.pane_ids) & set(eff_panes))):
+                return dead_pane_recovery.PaneOccupancy(status="unknown", reason="dead-pane-retirement-uncertain")
+        if occ.status in {"absent", "live", "all-dead"} and yaml_path is not None:
+            try:
+                _atomic_write_json(
+                    retirement_marker_path(yaml_path),
+                    {"active": False, "uncertain": False, "generation": after_gen, "pid": os.getpid(), "ended_at": time.time()},
+                )
+            except RetirementMarkerError:
+                pass
     return occ
+
+
+def retire_for_embody(
+    worktree_id: str,
+    record_path: Path,
+    *,
+    incarnation: str,
+    pane_ids: Sequence[str],
+    retire_fn: Any,
+) -> tuple[bool, str]:
+    """Run ``embody`` dead-pane retirement inside an atomic generation-stamped marker."""
+    state: dict[str, bool] = {"sent": False, "refused": False}
+
+    def _on_before() -> bool:
+        state["sent"] = True
+        return True
+
+    def _on_refused() -> None:
+        state["refused"] = True
+
+    try:
+        with retirement_marker(record_path, incarnation=incarnation, panes=pane_ids) as outcome:
+            retired, reason = retire_fn(
+                worktree_id,
+                expected_incarnation=incarnation,
+                expected_pane_ids=frozenset(str(p) for p in pane_ids),
+                namespace_verified=True,
+                on_before_dispatch=_on_before,
+                on_confirmed_refused=_on_refused,
+            )
+            outcome.resolved = bool(retired or not state["sent"] or state["refused"])
+            return bool(retired), str(reason)
+    except RetirementMarkerError:
+        return False, "retirement-marker-unavailable"
 
 
 def supports_automatic_restore(
@@ -565,7 +676,11 @@ def prepare_restore_under_admission(
                 dispatch_state["confirmed_refused"] = True
 
             try:
-                with retirement_marker(yaml_path if isinstance(yaml_path, Path) else Path(yaml_path)):
+                with retirement_marker(
+                    yaml_path if isinstance(yaml_path, Path) else Path(yaml_path),
+                    incarnation=dead_incarnation,
+                    panes=[str(p) for p in dead_panes],
+                ) as marker_outcome:
                     retired, retire_reason = retire_fn(
                         worktree_id,
                         expected_incarnation=dead_incarnation,
@@ -575,6 +690,9 @@ def prepare_restore_under_admission(
                         namespace_verified=True,
                         on_before_dispatch=_on_before_dispatch,
                         on_confirmed_refused=_on_confirmed_refused,
+                    )
+                    marker_outcome.resolved = bool(
+                        retired or not dispatch_state["sent"] or dispatch_state["confirmed_refused"]
                     )
             except RetirementMarkerError:
                 store.release_if_detail(
