@@ -364,7 +364,7 @@ def _settle_uncertain_attempt(attempt: _UncertainAttempt) -> tuple[bool, str, st
     if (
         isinstance(outcome_doc, dict)
         and outcome_doc.get("attempt_id") == attempt.attempt_id
-        and outcome_doc.get("outcome") in ("deferred", "rolled_back", "failed")
+        and outcome_doc.get("outcome") in ("deferred", "degraded", "rolled_back", "failed")
     ):
         _cleanup_request()
         outcome_label = str(outcome_doc["outcome"])
@@ -506,7 +506,10 @@ async def run_auto_adopt_loop(
                     active_target_version = None
                     active_config_root = None
 
-                    if (
+                    if matched_outcome is not None and matched_outcome.get("outcome") == "degraded":
+                        outcome_label = "degraded"
+                        reason = str(matched_outcome.get("reason") or "credential_relay_unavailable")
+                    elif (
                         matched_outcome is not None
                         and matched_outcome.get("outcome") == "deferred"
                     ):

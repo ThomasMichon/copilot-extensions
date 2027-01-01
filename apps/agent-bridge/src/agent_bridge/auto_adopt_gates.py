@@ -50,6 +50,7 @@ _RUNTIME_IDENTITY_RE = re.compile(r"^[0-9a-f]{32}:[0-9a-f]{64}$")
 _ALLOWED_OUTCOME_REASONS = frozenset({
     "cutover_lock_held",
     "cutover_failed",
+    "credential_relay_unavailable",
     "drain_timeout",
     "footprint_migration_fence",
     "footprint_not_new",

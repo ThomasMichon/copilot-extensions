@@ -468,25 +468,31 @@ test("a completed CI workflow_run catches up stale heads without re-running clea
   await assert.rejects(gate.resolveHeads({ github, context: bogus, core }), /Unexpected triggering workflow/);
 });
 
-test("repository_dispatch catches up a webhook-signalled PR or all stale heads and rejects invalid payloads", async () => {
+test("repository_dispatch evaluates only a webhook-signalled PR or catches up all stale heads when broad", async () => {
   const STALE = "c".repeat(40);
   const { github } = fakeGithub({ prs: [{ number: 7, author: "alice", head: HEAD }] });
-  github.graphql = async () => ({ repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [{
-    headRefOid: STALE, authorAssociation: "OWNER",
-    reviews: { nodes: [{ submittedAt: "2026-12-11T05:00:00Z", databaseId: "6290000001" }] },
-    commits: { nodes: [{ commit: { oid: STALE, status: { context: { createdAt: "2026-12-11T04:55:00Z",
-      targetUrl: `${RUN}#reviews-through=none` } } } }] },
-  }] } } });
+  let graphqlCalls = 0;
+  github.graphql = async () => {
+    graphqlCalls += 1;
+    return { repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [{
+      headRefOid: STALE, authorAssociation: "OWNER",
+      reviews: { nodes: [{ submittedAt: "2026-12-11T05:00:00Z", databaseId: "6290000001" }] },
+      commits: { nodes: [{ commit: { oid: STALE, status: { context: { createdAt: "2026-12-11T04:55:00Z",
+        targetUrl: `${RUN}#reviews-through=none` } } } }] },
+    }] } } };
+  };
 
   const targeted = { ...context, eventName: "repository_dispatch", payload: {
     action: gate.REVIEW_DISPATCH_EVENT, client_payload: { pull_request_number: 7 },
   } };
-  assert.deepEqual(await gate.resolveHeads({ github, context: targeted, core }), [HEAD, STALE]);
+  assert.deepEqual(await gate.resolveHeads({ github, context: targeted, core }), [HEAD]);
+  assert.equal(graphqlCalls, 0);
 
   const broad = { ...context, eventName: "repository_dispatch", payload: {
     action: gate.REVIEW_DISPATCH_EVENT, client_payload: {},
   } };
   assert.deepEqual(await gate.resolveHeads({ github, context: broad, core }), [STALE]);
+  assert.equal(graphqlCalls, 1);
 
   const badAction = { ...context, eventName: "repository_dispatch", payload: { action: "other" } };
   await assert.rejects(gate.resolveHeads({ github, context: badAction, core }), /Unexpected repository_dispatch/);

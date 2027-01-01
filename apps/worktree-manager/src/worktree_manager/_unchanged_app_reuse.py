@@ -271,6 +271,25 @@ def _declared_python_project_dirs(
     return result
 
 
+_TOOLS_NON_RUNTIME_PREFIXES = (
+    "tools/promotion_unit_tests/",
+    "tools/on_demand_tests/",
+    "tools/tests/",
+)
+
+
+def _is_shared_runtime_change(rel: str) -> bool:
+    """True when *rel* affects shared runtime/build inputs (excluding tools/ test-only files)."""
+    if rel in _SHARED_CHANGE_FILES or rel.startswith("libs/"):
+        return True
+    if rel.startswith("tools/"):
+        if any(rel.startswith(prefix) for prefix in _TOOLS_NON_RUNTIME_PREFIXES):
+            return False
+        leaf = rel.rsplit("/", 1)[-1]
+        return not (leaf.startswith("test_") and leaf.endswith(".py"))
+    return False
+
+
 def _component_unchanged_across_commits(
     component: str,
     distributions: Mapping[str, Any],
@@ -296,7 +315,7 @@ def _component_unchanged_across_commits(
         deadline=deadline, environment=environment,
         cache=project_dirs_cache if project_dirs_cache is not None else {},
     )
-    affected_prefixes: list[str] = list(_SHARED_CHANGE_PREFIXES)
+    affected_prefixes: list[str] = []
     norm_comp = _normalize_dist(component)
     affected_prefixes.extend(_COMPONENT_EXTRA_PREFIXES.get(norm_comp, ()))
     if component == "worktree-manager":
@@ -327,7 +346,7 @@ def _component_unchanged_across_commits(
                 if norm in pdirs:
                     affected_prefixes.append(f"{pdirs[norm]}/")
     for rel in changed:
-        if rel in _SHARED_CHANGE_FILES or any(rel.startswith(prefix) for prefix in affected_prefixes):
+        if _is_shared_runtime_change(rel) or any(rel.startswith(prefix) for prefix in affected_prefixes):
             return False
     return True
 

@@ -6,18 +6,111 @@ import asyncio
 import functools
 import logging
 import os
+import sqlite3
+import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI
-from zdd import process_exit
+from zdd import process_exit, routing
 from zdd.routing import Endpoint
+
+from .relay_recovery import adopt_relay_after_exit, arm_pending_relay
 
 if TYPE_CHECKING:
     from .session_manager import SessionManager
     from .session_host.host_index import HostIndex
 
 log = logging.getLogger("agent-bridge")
+
+
+def self_retire_settings() -> tuple[bool, float, int]:
+    """Read the default-on retirement policy and its observation cadence."""
+    enabled = os.environ.get("AGENT_BRIDGE_SELF_RETIRE", "").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+    try:
+        poll = max(1.0, float(os.environ.get("AGENT_BRIDGE_SELF_RETIRE_POLL_S", "") or 30.0))
+    except ValueError:
+        poll = 30.0
+    try:
+        confirmations = max(1, int(os.environ.get("AGENT_BRIDGE_SELF_RETIRE_CONFIRMATIONS", "") or 3))
+    except ValueError:
+        confirmations = 3
+    return enabled, poll, confirmations
+
+
+def same_daemon(left: Endpoint | None, right: Endpoint | None) -> bool:
+    """Whether two routing endpoints identify the same daemon process."""
+    if left is None or right is None:
+        return False
+    if left.pid is not None and right.pid is not None:
+        return left.pid == right.pid and left.port == right.port
+    return left.bind == right.bind and left.port == right.port
+
+
+def owns_generation(endpoint: Endpoint | None, owner: Endpoint) -> bool:
+    """Whether *endpoint* is the exact active generation published by *owner*."""
+    return (
+        endpoint is not None and same_daemon(endpoint, owner)
+        and endpoint.generation == owner.generation
+    )
+
+
+async def recover_owned_cold(
+    app: FastAPI, successor: Endpoint | None = None, *, initial_recovery_task: asyncio.Task[None] | None = None,
+    predecessor_exited: bool = False, automatic: bool = False,
+) -> int:
+    """Use the existing active owner and heartbeat, never an unverified predecessor exit."""
+    from .config import config_dir
+    from . import cold_outages
+
+    if getattr(app.state, "shutting_down", False):
+        return 0
+    if initial_recovery_task is None:
+        initial_recovery_task = getattr(app.state, "cold_initial_recovery_task", None)
+    if initial_recovery_task is not None:
+        await asyncio.shield(initial_recovery_task)
+    server = getattr(app.state, "uvicorn_server", None)
+    if getattr(app.state, "shutting_down", False) or getattr(server, "should_exit", False):
+        return 0
+    deferred = getattr(app.state, "deferred_cold_start", None)
+    if deferred is not None and not (await deferred.ensure_loaded() and deferred.settled):
+        return 0
+    table = await asyncio.to_thread(routing.read_table, config_dir())
+    raw = table.get("active") if isinstance(table, dict) else None
+    active = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+    if active is None:
+        return 0
+    owned = owns_generation(active, successor) if successor is not None else (
+        active.pid == os.getpid() and active.port == getattr(app.state, "bound_port", 0)
+    )
+    if not owned:
+        return 0
+    if predecessor_exited:
+        app.state.cold_recovery_ready = True
+    if not getattr(app.state, "cold_recovery_ready", False):
+        expected = getattr(app.state, "cold_predecessor", None)
+        if expected is not None and process_exit.observe_original_exit(
+            expected.pid, expected.process_start_time,
+        ):
+            app.state.cold_recovery_ready = True
+    if not getattr(app.state, "ready", False):
+        return 0
+    manager = getattr(app.state, "session_manager", None)
+    if manager is None or manager.is_draining:
+        return 0
+    full_pass = bool(getattr(app.state, "cold_recovery_ready", False))
+    try:
+        recovered = await cold_outages.recover(
+            manager, automatic=automatic, confirmed_only=not full_pass,
+        )
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        log.exception("Owned cold recovery deferred; retained dispositions remain fenced")
+        return 0
+    if full_pass:
+        app.state.cold_recovery_full_pass_at = time.monotonic()
+    return recovered
 _SOURCE_RETIRE_DRAIN = "source-self-retire"
 
 
@@ -43,7 +136,7 @@ def _source_successor_ready(endpoint: Endpoint) -> bool:
     _check_selection(install_dir(), endpoint.version)
     return _healthy_selected(
         _core(), endpoint.version, pid=endpoint.pid, port=endpoint.port,
-    )
+    ) is not None
 
 
 async def source_self_retire_ready(
@@ -157,16 +250,9 @@ async def retire_previous_daemon(
             ):
                 return
             app.state.cold_recovery_ready = True
-            config = getattr(app.state, "config", None)
-            if (
-                getattr(app.state, "ready", False)
-                and getattr(config, "enable_credential_relay", False)
-                and not getattr(app.state, "credential_relay_ready", False)
-            ):
-                try:
-                    await app.state.adopt_relay()
-                except Exception:
-                    log.warning("Post-exit relay adoption deferred", exc_info=True)
+            if getattr(app.state, "ready", False):
+                await adopt_relay_after_exit(app)
+        arm_pending_relay(app)
         await recover_owned_cold(
             app, successor, initial_recovery_task=initial_recovery_task,
             predecessor_exited=True,
@@ -248,10 +334,7 @@ async def retire_previous_daemon(
                             return
             return
         if reference is not None and reference.wait(0):
-            await recover_owned_cold(
-                app, successor, initial_recovery_task=initial_recovery_task,
-                predecessor_exited=True,
-            )
+            await recover_after_exit()
             return
         await _retire_previous_daemon_control(
             app, previous, successor, make_client=make_client, drain_timeout=drain_timeout,
@@ -396,6 +479,7 @@ async def _retire_previous_daemon_control(
             if shutdown_failed:
                 await release_drain("Failed to release predecessor drain after unconfirmed shutdown")
             return
+        arm_pending_relay(app)
         await recover_owned_cold(
             app, successor, initial_recovery_task=initial_recovery_task,
             predecessor_exited=True,
@@ -406,6 +490,8 @@ async def _retire_previous_daemon_control(
         (previous_exit is None and not pending)
         or (previous_exit is not None and await asyncio.to_thread(previous_exit.wait, 0))
     ):
+        if previous_exit is not None:
+            arm_pending_relay(app)
         await recover_owned_cold(
             app, successor, initial_recovery_task=initial_recovery_task,
             predecessor_exited=True,

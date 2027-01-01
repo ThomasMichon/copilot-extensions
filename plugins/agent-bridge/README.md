@@ -113,7 +113,9 @@ footprint for session and provider state. A retained app slot or explicit
 `AGENT_BRIDGE_INSTALL_DIR` (or `AGENT_BRIDGE_HOME`) keeps its own scope;
 `AGENT_BRIDGE_CONFIG_DIR` still selects a separate config/state directory.
 Provider discovery and cache invalidation read the same selected Worktrees
-registry, including for a separate `AGENT_HOME` profile.
+registry, including for a separate `AGENT_HOME` profile. A relative Bridge
+install or home override that names `apps/agent-bridge` uses the sibling suite
+registry relative to the command's working directory, just like Bridge state.
 
 Native `uninstall` removes explicitly named runtime slots, snapshots, selectors,
 generated resolver files and deployment metadata, rather than treating the

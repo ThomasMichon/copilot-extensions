@@ -17,18 +17,23 @@ from . import telemetry
 from .app_agent_roster import start_agent_roster_cache, stop_agent_roster_cache
 from .app_lifecycle import lifespan, start_credential_relay as _start_credential_relay
 from .app_supersession import release_own_host_claims, retire_previous_daemon, source_self_retire_ready
+from .app_supersession import (
+    owns_generation as _owns_generation, recover_owned_cold as _recover_owned_cold,
+    same_daemon as _same_daemon, self_retire_settings as _self_retire_settings,
+)
 from .app_worktree_cache import start_worktree_cache, stop_worktree_cache
 from .config import load_config, load_or_create_auth_token
 from .db import Database
 from .heartbeat_loop import HeartbeatHooks, run_heartbeat_loop
 from .loop_governance import LoopGovernance
 from .owned_passes import cancel_all as cancel_owned_passes
+from .relay_activation import RelayOwnershipLost
+from .relay_recovery import arm_relay_recovery, stop_relay_recovery
 from .served_live_sessions import LiveSessionSource, served_view
 from .session_manager import session_manager_from_config
 from .transport import shutdown_ssh
 
 if TYPE_CHECKING:
-    from credential_relay import CredentialRelayServer
     from zdd.routing import Endpoint
 
     from .agent_registry_resolver import AgentResolver
@@ -143,68 +148,11 @@ async def _governance_backoff(
     return True
 
 
-# Generation self-retire tuning. Default-ON (opt-out): validated on real cutovers
-# (it arms for cutover-promoted daemons and self-retires a demoted generation
-# without disturbing in-flight work), so it is now the default. Set
-# ``AGENT_BRIDGE_SELF_RETIRE=0`` (or false/no/off) to disable it. Cadence and the
-# K-confirmation count are env-tunable.
-_SELF_RETIRE_DEFAULT_POLL_S = 30.0
-_SELF_RETIRE_DEFAULT_CONFIRMATIONS = 3
 _SUPERSESSION_DRAIN_TIMEOUT_S = 30.0
 _SUPERSESSION_DRAIN_POLL_S = 0.25
 _HEARTBEAT_INTERVAL_S = 15.0
 # Owned cold-recovery cadence while no session has heartbeat work.
 _HEARTBEAT_IDLE_INTERVAL_S = 60.0
-
-
-def _self_retire_settings() -> tuple[bool, float, int]:
-    """``(enabled, poll_seconds, confirmations)`` for generation self-retire.
-
-    ``enabled`` is True (default-ON / opt-out) unless ``AGENT_BRIDGE_SELF_RETIRE``
-    is explicitly falsy (``0``/``false``/``no``/``off``) -- when disabled, the loop
-    is never created, so no self-retire code runs at all. The poll cadence
-    (``AGENT_BRIDGE_SELF_RETIRE_POLL_S``) and confirmation count
-    (``AGENT_BRIDGE_SELF_RETIRE_CONFIRMATIONS``) are overridable.
-    """
-    import os
-
-    enabled = os.environ.get("AGENT_BRIDGE_SELF_RETIRE", "").strip().lower() not in (
-        "0", "false", "no", "off",
-    )
-    try:
-        poll = float(
-            os.environ.get("AGENT_BRIDGE_SELF_RETIRE_POLL_S", "")
-            or _SELF_RETIRE_DEFAULT_POLL_S
-        )
-        poll = max(1.0, poll)
-    except ValueError:
-        poll = _SELF_RETIRE_DEFAULT_POLL_S
-    try:
-        k = int(
-            os.environ.get("AGENT_BRIDGE_SELF_RETIRE_CONFIRMATIONS", "")
-            or _SELF_RETIRE_DEFAULT_CONFIRMATIONS
-        )
-        k = max(1, k)
-    except ValueError:
-        k = _SELF_RETIRE_DEFAULT_CONFIRMATIONS
-    return enabled, poll, k
-
-
-def _same_daemon(left: Endpoint | None, right: Endpoint | None) -> bool:
-    """Whether two routing endpoints identify the same daemon process."""
-    if left is None or right is None:
-        return False
-    if left.pid is not None and right.pid is not None:
-        return left.pid == right.pid and left.port == right.port
-    return left.bind == right.bind and left.port == right.port
-
-
-def _owns_generation(endpoint: Endpoint | None, owner: Endpoint) -> bool:
-    """Whether *endpoint* is the exact active generation published by *owner*."""
-    return (
-        endpoint is not None and _same_daemon(endpoint, owner)
-        and endpoint.generation == owner.generation
-    )
 
 
 async def _retire_previous_daemon(
@@ -226,66 +174,6 @@ async def _retire_previous_daemon(
         same_daemon=_same_daemon,
         self_retire_only=getattr(app.state, "independent_runtime_start", False),
     )
-
-
-async def _recover_owned_cold(
-    app: FastAPI, successor: Endpoint | None = None, *, initial_recovery_task: asyncio.Task[None] | None = None,
-    predecessor_exited: bool = False, automatic: bool = False,
-) -> int:
-    """Use the existing active owner and heartbeat, never an unverified predecessor exit."""
-    from .config import config_dir
-    from . import cold_outages
-    from zdd import routing
-    import os
-    import sqlite3
-
-    if getattr(app.state, "shutting_down", False):
-        return 0
-    if initial_recovery_task is None:
-        initial_recovery_task = getattr(app.state, "cold_initial_recovery_task", None)
-    if initial_recovery_task is not None:
-        await asyncio.shield(initial_recovery_task)
-    server = getattr(app.state, "uvicorn_server", None)
-    if getattr(app.state, "shutting_down", False) or getattr(server, "should_exit", False):
-        return 0
-    deferred = getattr(app.state, "deferred_cold_start", None)
-    if deferred is not None and not (await deferred.ensure_loaded() and deferred.settled):
-        return 0
-    table = await asyncio.to_thread(routing.read_table, config_dir())
-    raw = table.get("active") if isinstance(table, dict) else None
-    active = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
-    if active is None:
-        return 0
-    owned = _owns_generation(active, successor) if successor is not None else (
-        active.pid == os.getpid() and active.port == getattr(app.state, "bound_port", 0)
-    )
-    if not owned:
-        return 0
-    if predecessor_exited:
-        app.state.cold_recovery_ready = True
-    if not getattr(app.state, "cold_recovery_ready", False):
-        expected = getattr(app.state, "cold_predecessor", None)
-        if expected is not None:
-            from zdd import process_exit
-
-            if process_exit.observe_original_exit(expected.pid, expected.process_start_time):
-                app.state.cold_recovery_ready = True
-    if not getattr(app.state, "ready", False):
-        return 0
-    manager = getattr(app.state, "session_manager", None)
-    if manager is None or manager.is_draining:
-        return 0
-    full_pass = bool(getattr(app.state, "cold_recovery_ready", False))
-    try:
-        recovered = await cold_outages.recover(
-            manager, automatic=automatic, confirmed_only=not full_pass,
-        )
-    except (OSError, ValueError, RuntimeError, sqlite3.Error):
-        log.exception("Owned cold recovery deferred; retained dispositions remain fenced")
-        return 0
-    if full_pass:  # lets an idle heartbeat defer the next pass (heartbeat_loop)
-        app.state.cold_recovery_full_pass_at = time.monotonic()
-    return recovered
 
 
 @contextlib.asynccontextmanager
@@ -359,6 +247,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.readiness_exception = None
     app.state.topology_ready = False
     app.state.credential_relay_ready = False
+    app.state.configured_enable_credential_relay = getattr(
+        app.state, "configured_enable_credential_relay", bool(getattr(cfg, "enable_credential_relay", True)),
+    )
+    app.state.credential_relay_expected = False
+    app.state.credential_relay_error = None
+    app.state._prepared_relay_builder = None
+    app.state._relay_needs_probe = True
+    app.state._relay_recovery_task = None
 
     # The launch path reserved the serving socket before entering lifespan.
     # Publish that concrete endpoint before topology, relay, or remote recovery
@@ -394,6 +290,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             ) from exc
 
     app.state.cold_recovery_ready = previous_endpoint is None and not independent_source
+    app.state.relay_predecessor = previous_endpoint
     app.state.cold_predecessor = None
     # Reattach to any Session Hosts that survived a prior frontend restart
     # (goal 3), instead of leaving those sessions STOPPED. Best-effort and, per
@@ -436,17 +333,30 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     reattach_task = asyncio.create_task(_reattach_session_hosts_bg())
     app.state.cold_initial_recovery_task = reattach_task
 
-    relay_server: CredentialRelayServer | None = None
     relay_start_lock = asyncio.Lock()
 
-    async def _ensure_relay() -> None:
-        nonlocal relay_server
+    async def _ensure_relay(*, bind_retry_timeout: float | None = None) -> bool:
         async with relay_start_lock:
-            relay_server = await _start_credential_relay(app)
+            if bind_retry_timeout is None:
+                relay_server = await _start_credential_relay(app)
+            else:
+                relay_server = await _start_credential_relay(
+                    app, bind_retry_timeout=bind_retry_timeout,
+                )
             app.state.credential_relay_ready = bool(
                 relay_server is not None
                 and getattr(relay_server, "running", False)
             )
+            return bool(app.state.credential_relay_ready)
+
+    async def _adopt_relay(*, bind_retry_timeout: float | None = None) -> bool:
+        adopted = await _ensure_relay(bind_retry_timeout=bind_retry_timeout)
+        if not adopted and app.state.credential_relay_expected:
+            arm_relay_recovery(app)
+        return adopted
+
+    app.state.adopt_relay = _adopt_relay
+    app.state.arm_relay_recovery = lambda: arm_relay_recovery(app)
 
     async def _initialize_readiness() -> None:
         retry_delay = 0.25
@@ -465,14 +375,20 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await start_agent_roster_cache(app, resolver, cfg)
                 start_worktree_cache(app, resolver, cfg, governance)
 
-                if independent_source or not getattr(cfg, "enable_credential_relay", True):
+                if independent_source or defer_sessions or not cfg.enable_credential_relay:
                     await _start_credential_relay(app, start_listener=False)
                     log.info(
                         "TCP credential relay deferred or disabled for this daemon; "
                         "HTTP credential sources remain available"
                     )
                 else:
-                    await _ensure_relay()
+                    try:
+                        await _ensure_relay(bind_retry_timeout=0.0 if previous_endpoint else None)
+                    except RelayOwnershipLost:
+                        log.info("Prepared credential relay discarded after frontend reselection")
+                    else:
+                        if previous_endpoint is None and app.state.credential_relay_expected:
+                            arm_relay_recovery(app)
 
                 session_count = len(mgr.list_sessions())
                 app.state.readiness_error = None
@@ -530,15 +446,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 initial_recovery_task=reattach_task,
             )
         )
-
-    # Expose a relay-adoption hook so a passive cutover instance can bind the
-    # shared relay port *after* the retiring daemon releases it (the relay is a
-    # singleton on 9857). The /api/v1/relay/adopt endpoint calls this.
-    async def _adopt_relay() -> bool:
-        await _ensure_relay()
-        return relay_server is not None and relay_server.running
-
-    app.state.adopt_relay = _adopt_relay
 
     def _session_maintenance_ready() -> bool:
         return (
@@ -927,6 +834,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         await app.state.status_runtime.close()
 
     app.state.shutting_down = True
+    await stop_relay_recovery(app)
     # Shutdown: retract our routing-table claim so clients fall back (or follow
     # a successor that already flipped the table). Done first so no new client
     # is routed to us while we tear sessions down.
@@ -1016,6 +924,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         await log_rotation_task
 
     # Shutdown: stop credential relay
+    relay_server = getattr(app.state, "credential_relay", None)
     if relay_server and relay_server.running:
         await relay_server.stop()
         log.info("Credential relay stopped")

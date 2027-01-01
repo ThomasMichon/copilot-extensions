@@ -87,37 +87,26 @@ def _load_module(path: Path, name: str) -> ModuleType:
 def compose(
     repository: Path, commit: str, main_head: str | None, output: Path, *,
     finalized_main: bool = False, deadline: float | None = None,
-    source_descriptor: dict[str, Any] | None = None,
-    projects: tuple[str, ...] | None = None,
-    observer: Callable[[int, int, float], None] | None = None,
-    closed_wheel_source: bool = False,
-    published_applications: bool = False,
-    source_remote: str | None = "origin",
+    source_descriptor: dict[str, Any] | None = None, projects: tuple[str, ...] | None = None,
+    observer: Callable[[int, int, float], None] | None = None, closed_wheel_source: bool = False,
+    published_applications: bool = False, source_remote: str | None = "origin",
 ) -> dict[str, Any]:
-    """Materialize one Git object; only finalized Main selection needs ancestry."""
     started = time.monotonic()
     deadline = started + 600 if deadline is None else deadline
     preparation._remaining(deadline)
-    if type(closed_wheel_source) is not bool or closed_wheel_source and (
-        projects is None or (not finalized_main and main_head is not None)
-    ):
+    if type(closed_wheel_source) is not bool or (closed_wheel_source and (projects is None or (not finalized_main and main_head is not None))):
         raise ValueError("closed-wheel source requires explicit projects from one uncomposed Git source")
-    if type(published_applications) is not bool or published_applications and (
-        projects is None or main_head is None
-    ):
+    if type(published_applications) is not bool or (published_applications and (projects is None or main_head is None)):
         raise ValueError("published applications require explicit projects from one composed Git source")
     if observer is not None and not callable(observer):
         raise ValueError("source phase observer must be callable")
     repository = repository.resolve(strict=True)
     descriptor = repository_source(repository, source_descriptor, deadline=deadline, remote=source_remote)
     output = Path(native_retained_path(output))
-    selected = [("source", commit)]
-    if main_head is not None:
-        selected.append(("Main head", main_head))
-    for name, value in selected:
-        if preparation._OBJECT_ID.fullmatch(value) is None:
+    for name, val in [("source", commit), *([("Main head", main_head)] if main_head is not None else [])]:
+        if preparation._OBJECT_ID.fullmatch(val) is None:
             raise ValueError(f"{name} requires a full Git commit")
-        if preparation._git(repository, "rev-parse", f"{value}^{{commit}}", deadline=deadline) != value:
+        if preparation._git(repository, "rev-parse", f"{val}^{{commit}}", deadline=deadline) != val:
             raise ValueError(f"{name} does not name the requested Git commit")
     project_paths = selected_project_paths(repository, commit, projects, deadline)
     if project_paths is not None and len(project_paths) != len(projects or ()):
@@ -128,87 +117,58 @@ def compose(
         if main_head is None:
             raise ValueError("finalized Main selection requires --main-head")
         try:
-            preparation._git(
-                repository, "merge-base", "--is-ancestor", commit, main_head, deadline=deadline,
-            )
+            preparation._git(repository, "merge-base", "--is-ancestor", commit, main_head, deadline=deadline)
         except preparation.SourcePreparationError as error:
             raise ValueError("last-good source ancestry against selected Main could not be verified") from error
     composition = None
     if not finalized_main and main_head is not None:
         from local_runtime_promotion import compose as compose_runtime
-
         composition = compose_runtime(
             repository, source_commit=commit, main_seed=main_head, deadline=deadline,
-            **cast(_CompositionOptions, {"select_inputs": lambda source: _application_export_paths(
-                source, projects, published=published_applications,
-            )} if projects is not None else {}),
+            **cast(_CompositionOptions, {"select_inputs": lambda s: _application_export_paths(s, projects, published=published_applications)} if projects is not None else {}),
         )
         preparation._remaining(deadline)
     preparation._private_output_directory(output)
-    archive = output / "source.tar"
+    archive, source = output / "source.tar", output / "source"
     with _source_phase(observer, 1, started):
-        preparation._archive(
-            repository, composition.tree if composition is not None else commit,
-            archive, deadline=deadline,
-        )
-    source = output / "source"
+        preparation._archive(repository, composition.tree if composition is not None else commit, archive, deadline=deadline)
     source.mkdir()
-    file_pointer_candidates: list[Path] = []
+    fp_cands: list[Path] = []
     with _source_phase(observer, 2, started):
         if closed_wheel_source:
             assert projects is not None and project_paths is not None
-            extract_application(
-                archive, source, project_paths=project_paths, projects=projects,
-                deadline=deadline, select=_application_export_paths,
-            )
+            extract_application(archive, source, project_paths=project_paths, projects=projects, deadline=deadline, select=_application_export_paths)
         else:
             preparation._extract_archive(
-                archive, source, deadline=deadline,
-                file_pointer_candidates=file_pointer_candidates,
-                **cast(_ExtractionOptions, {"include_paths": composition.export_paths}
-                       if composition is not None and composition.export_paths is not None else {}),
+                archive, source, deadline=deadline, file_pointer_candidates=fp_cands,
+                **cast(_ExtractionOptions, {"include_paths": composition.export_paths} if composition is not None and composition.export_paths is not None else {}),
             )
     verify_project_declaration(repository, commit, source, deadline)
     if closed_wheel_source:
         from versioned_runtime_source import SOURCE_FILE
-
-        for relative in project_paths or ():
-            for name in (SOURCE_FILE, "snapshot-provenance.json"):
-                metadata = source / relative / name
-                if metadata.exists() or metadata.is_symlink():
+        for rel in project_paths or ():
+            for nm in (SOURCE_FILE, "snapshot-provenance.json"):
+                if (source / rel / nm).exists() or (source / rel / nm).is_symlink():
                     raise ValueError("Source payload already contains reserved deployment metadata")
     archive.unlink()
     source_tree = preparation._git(repository, "rev-parse", f"{commit}^{{tree}}", deadline=deadline)
     if published_applications:
         from materialize_source_applications import adopt_published
-
         assert project_paths is not None
         with _source_phase(observer, 3, started):
-            for key, relative in zip(projects or (), project_paths, strict=True):
-                if adopt_published(
-                    source, source / relative, source_commit=commit, source_tree=source_tree,
-                    bound=not finalized_main,
-                ) is None:
+            for key, rel in zip(projects or (), project_paths, strict=True):
+                if adopt_published(source, source / rel, source_commit=commit, source_tree=source_tree, bound=not finalized_main) is None:
                     raise ValueError(f"project {key} is not a declared application")
     if not finalized_main and composition is None and not closed_wheel_source:
         with _source_phase(observer, 3, started):
             if project_paths is None:
-                log = materialization.materialize(
-                    source, canonical_root=source,
-                    file_pointer_candidates=file_pointer_candidates,
-                )
-                refused = [line for line in log if line.startswith("SKIP")]
+                refused = [ln for ln in materialization.materialize(source, canonical_root=source, file_pointer_candidates=fp_cands) if ln.startswith("SKIP")]
                 if refused:
                     raise ValueError("source materialization refused:\n" + "\n".join(refused))
             else:
-                for relative in project_paths:
-                    consumer = source / relative
-                    preparation.materialize_consumer(
-                        source, consumer, consumer, deadline=deadline,
-                        file_pointer_candidates=[
-                            path for path in file_pointer_candidates if path.is_relative_to(consumer)
-                        ],
-                    )
+                for rel in project_paths:
+                    cons = source / rel
+                    preparation.materialize_consumer(source, cons, cons, deadline=deadline, file_pointer_candidates=[p for p in fp_cands if p.is_relative_to(cons)])
     preparation._remaining(deadline)
     return {
         "schema": SCHEMA, "version": 1,
@@ -320,47 +280,38 @@ def _application_export_paths(
 
 @contextmanager
 def _build_workspace(
-    source: Path, output: Path, selected: tuple[str, ...], builder: _Builder, *,
-    retain_toolchain: bool = False,
+    source: Path, output: Path, selected: tuple[str, ...], builder: _Builder, *, retain_toolchain: bool = False,
 ) -> Iterator[tuple[Path, Path, Callable[[], None]]]:
-    """Keep Windows backend and interpreter paths short while binding their inputs."""
-    declaration = source / "pyproject.toml"
-    original_declaration = declaration.read_bytes() if declaration.exists() else None
+    decl = source / "pyproject.toml"
+    orig_decl = decl.read_bytes() if decl.exists() else None
     if os.name != "nt":
         yield source, output / "build-tools", lambda: None
-        if (declaration.read_bytes() if declaration.exists() else None) != original_declaration:
+        if (decl.read_bytes() if decl.exists() else None) != orig_decl:
             raise ValueError("repository project declaration changed during artifact construction")
         return
-
-    with tempfile.TemporaryDirectory(
-        prefix="ce-source-", dir=native_retained_path(tempfile.gettempdir()),
-    ) as directory:
-        workspace = Path(directory) / "w"
-        staged = workspace / "source"
+    with tempfile.TemporaryDirectory(prefix="ce-source-", dir=native_retained_path(tempfile.gettempdir())) as directory:
+        ws = Path(directory) / "w"
+        staged = ws / "source"
         roots = _build_input_roots(source, selected, builder)
-        original_hash = _build_input_fingerprint(roots)
+        orig_h = _build_input_fingerprint(roots)
         for root in roots:
-            destination = staged / root.relative_to(source)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(root, destination, symlinks=True)
-        if original_declaration is not None:
-            (staged / "pyproject.toml").write_bytes(original_declaration)
-        staged_roots = tuple(staged / root.relative_to(source) for root in roots)
-        if _build_input_fingerprint(staged_roots) != original_hash:
+            dst = staged / root.relative_to(source)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(root, dst, symlinks=True)
+        if orig_decl is not None:
+            (staged / "pyproject.toml").write_bytes(orig_decl)
+        sroots = tuple(staged / r.relative_to(source) for r in roots)
+        if _build_input_fingerprint(sroots) != orig_h:
             raise ValueError("compact build source differs from the retained installation source")
         def verify() -> None:
-            if _build_input_fingerprint(staged_roots) != original_hash:
+            if _build_input_fingerprint(sroots) != orig_h:
                 raise ValueError("compact build source changed during artifact construction")
-            if _build_input_fingerprint(roots) != original_hash:
+            if _build_input_fingerprint(roots) != orig_h:
                 raise ValueError("retained installation source changed during artifact construction")
-            staged_declaration = staged / "pyproject.toml"
-            if (
-                (staged_declaration.read_bytes() if staged_declaration.exists() else None) != original_declaration
-                or (declaration.read_bytes() if declaration.exists() else None) != original_declaration
-            ):
+            sdecl = staged / "pyproject.toml"
+            if (sdecl.read_bytes() if sdecl.exists() else None) != orig_decl or (decl.read_bytes() if decl.exists() else None) != orig_decl:
                 raise ValueError("repository project declaration changed during artifact construction")
-
-        yield staged, output / "build-tools" if retain_toolchain else workspace / "build-tools", verify
+        yield staged, output / "build-tools" if retain_toolchain else ws / "build-tools", verify
         verify()
 
 
@@ -369,7 +320,6 @@ def _reuse_projects(
     identities: dict[str, SourceIdentity], roster: dict[str, str], *, source_policy: str, min_age_days: int | None,
     copy_wheels: bool = True, deadline: float | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Revalidate explicitly selected prior inputs without reconstructing them."""
     from local_install_profile import source_inputs
     from installer_wheel_snapshot import retain_wheel_inputs
     from packaging.tags import parse_tag, sys_tags
@@ -379,91 +329,69 @@ def _reuse_projects(
     if not snapshot.is_absolute() or snapshot.is_symlink():
         raise ValueError("reused installation source requires an absolute ordinary snapshot")
     previous = source_inputs._read(snapshot / MANIFEST)
-    binding = (
-        "schema", "version", "kind", "source_commit", "source_tree",
-        "main_head", "composition", "source_descriptor", "project_inventory",
-    )
-    if any(previous.get(key) != record.get(key) for key in binding):
+    binding = ("schema", "version", "kind", "source_commit", "source_tree", "main_head", "composition", "source_descriptor", "project_inventory")
+    if any(previous.get(k) != record.get(k) for k in binding):
         raise ValueError("reused installation source/composition differs from the selected source")
     manifests: dict[str, dict[str, Any]] = {}
-    shared_toolchain: dict[str, Any] | None = None
-    compatible_tags = frozenset(sys_tags())
+    shared_tc: dict[str, Any] | None = None
+    compat = frozenset(sys_tags())
     deadline = time.monotonic() + 600 if deadline is None else deadline
     for key in selected:
         preparation._remaining(deadline)
-        component = key.split(":", 1)[1] if key.startswith("standalone:") else key
+        comp = key.split(":", 1)[1] if key.startswith("standalone:") else key
         old_key = "worktree-manager" if key == "standalone:worktree-manager" else key
         if key != "composition:core":
-            observed = source_inputs.select_project(snapshot, component)
-            if observed.identity != identities[key]:
+            obs = source_inputs.select_project(snapshot, comp)
+            if obs.identity != identities[key]:
                 raise ValueError("reused project source differs from the selected source")
-            old_key = observed.project_key
-            project = observed.project
+            old_key, proj = obs.project_key, obs.project
         else:
-            project = previous["projects"].get(old_key)
-        if not isinstance(project, dict):
+            proj = previous["projects"].get(old_key)
+        if not isinstance(proj, dict):
             raise ValueError("reused installation source omits a selected project")
-        manifest = project.get("artifact")
-        if not isinstance(manifest, dict):
+        mf = proj.get("artifact")
+        if not isinstance(mf, dict):
             raise ValueError("reused installation source has no complete artifact manifest")
-        validate_manifest(manifest)
-        if project_key(manifest) != key or manifest["version"] != roster[key]:
+        validate_manifest(mf)
+        if project_key(mf) != key or mf["version"] != roster[key]:
             raise ValueError("reused artifact differs from the selected project/version")
-        toolchain = manifest["build_toolchain"]
-        provenance = toolchain["provenance"]
-        if provenance["source_policy"] != source_policy:
+        tc = mf["build_toolchain"]
+        prov = tc["provenance"]
+        if prov["source_policy"] != source_policy:
             raise ValueError("reused artifact build source policy differs from the selected policy")
         if source_policy == "seasoned-public":
             from seasoned_public_feed import DEFAULT_MIN_AGE_DAYS
-
-            if provenance["min_age_days"] != (
-                DEFAULT_MIN_AGE_DAYS if min_age_days is None else min_age_days
-            ):
+            if prov["min_age_days"] != (DEFAULT_MIN_AGE_DAYS if min_age_days is None else min_age_days):
                 raise ValueError("reused artifact build seasoning differs from the selected policy")
-        if shared_toolchain is not None and toolchain != shared_toolchain:
+        if shared_tc is not None and tc != shared_tc:
             raise ValueError("reused artifacts do not share one admitted build-toolchain closure")
-        shared_toolchain = toolchain
+        shared_tc = tc
         with declared_sources(record):
-            validate_source_binding(manifest, output / "source")
-        rows = manifest["wheels"]
-        archives = {
-            row["filename"]: source_inputs._member(
-                snapshot, project["wheels"] + "/" + row["filename"],
-            ) for row in rows
-        }
-        expected = {row["filename"]: row["sha256"] for row in rows}
-        wheel_dir = output / "wheels" / ("composition-core" if key == "composition:core" else component)
-        with retain_wheel_inputs(
-            archives, expected, max_wheels=256, max_archive_bytes=128 << 20,
-            max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
-        ) as retained:
-            for row in rows:
-                if not compatible_tags.intersection(parse_tag("-".join(
-                    row[field] for field in ("python_tag", "abi_tag", "platform_tag")
-                ))):
+            validate_source_binding(mf, output / "source")
+        rows = mf["wheels"]
+        archives = {r["filename"]: source_inputs._member(snapshot, proj["wheels"] + "/" + r["filename"]) for r in rows}
+        expected = {r["filename"]: r["sha256"] for r in rows}
+        wdir = output / "wheels" / ("composition-core" if key == "composition:core" else comp)
+        with retain_wheel_inputs(archives, expected, max_wheels=256, max_archive_bytes=128 << 20, max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline) as ret:
+            for r in rows:
+                if not compat.intersection(parse_tag("-".join(r[f] for f in ("python_tag", "abi_tag", "platform_tag")))):
                     raise ValueError("reused wheel is incompatible with the selected interpreter/platform")
-                archive = retained.archives[row["filename"]]
+                arch = ret.archives[r["filename"]]
                 validate_wheel(
-                    archive, row, source_dir=output / "source" / row["source"],
-                    component=(
-                        next((name for name, relative in COMPONENTS.items() if relative == row["source"]), None)
-                        if key == "composition:core" else component if row["role"] == "standalone" else None
-                    ),
+                    arch, r, source_dir=output / "source" / r["source"],
+                    component=(next((n for n, rel in COMPONENTS.items() if rel == r["source"]), None) if key == "composition:core" else comp if r["role"] == "standalone" else None),
                     candidate_root=output / "source",
                 )
                 if copy_wheels:
-                    wheel_dir.mkdir(parents=True, exist_ok=True)
-                    archive.seek(0)
-                    with (wheel_dir / row["filename"]).open("xb") as destination:
-                        shutil.copyfileobj(archive, destination, 1 << 20)
-            retained.verify()
-        current = source_inputs._read(snapshot / MANIFEST)
-        if (
-            any(current.get(field) != previous.get(field) for field in binding)
-            or current["projects"].get(old_key) != project
-        ):
+                    wdir.mkdir(parents=True, exist_ok=True)
+                    arch.seek(0)
+                    with (wdir / r["filename"]).open("xb") as dst:
+                        shutil.copyfileobj(arch, dst, 1 << 20)
+            ret.verify()
+        cur = source_inputs._read(snapshot / MANIFEST)
+        if any(cur.get(f) != previous.get(f) for f in binding) or cur["projects"].get(old_key) != proj:
             raise ValueError("reused installation source changed while wheel inputs were held")
-        manifests[key] = manifest
+        manifests[key] = mf
     return manifests
 
 
@@ -509,12 +437,9 @@ def _built_projects(
     source_policy: str = "governed", min_age_days: int | None = None, reuse_source: Path | None = None,
     uv: str | Path | None = None, deadline: float | None = None, retain_toolchain: bool = False,
 ) -> Iterator[tuple[dict[str, Any], ToolchainLock | None]]:
-    """Keep one existing builder/toolchain alive through complete profile readback."""
     import build_python_artifacts as builder_module
     from build_toolchain_lock import resolve_toolchain_lock
-    from local_install_wheel_cache import (
-        active_reuse_roots, install_builder_wheel_cache, resolve_shared_toolchain_dir, resolve_toolchain_with_fallback,
-    )
+    from local_install_wheel_cache import active_reuse_roots, install_builder_wheel_cache, resolve_shared_toolchain_dir, resolve_toolchain_with_fallback
     from promotion_python_artifacts import project_key
     from standalone_python_artifacts import build_standalone_artifacts
     from versioned_runtime_source import assembly_hash
@@ -523,10 +448,7 @@ def _built_projects(
     output = Path(native_retained_path(output))
     source = output / "source"
     roster, selected, payloads, identities = _source_projects(source, record, projects)
-    reused = _reuse_projects(
-        reuse_source, output, record, selected, identities, roster,
-        source_policy=source_policy, min_age_days=min_age_days, deadline=deadline,
-    ) if reuse_source is not None else None
+    reused = _reuse_projects(reuse_source, output, record, selected, identities, roster, source_policy=source_policy, min_age_days=min_age_days, deadline=deadline) if reuse_source is not None else None
     builder = cast("_Builder", _load_module(Path(builder_module.__file__), "_local_install_artifact_builder")) if reused is None else None
     execution: _Execution = {}
     if uv is not None:
@@ -534,7 +456,7 @@ def _built_projects(
     if deadline is not None:
         execution["deadline"] = deadline
     if execution and builder is not None:
-        build_wheel = builder.build_wheel
+        bw = builder.build_wheel
 
         def bounded_build_wheel(*args: Any, **kwargs: Any) -> Path:
             if uv is not None:
@@ -542,85 +464,54 @@ def _built_projects(
             if deadline is not None:
                 preparation._remaining(deadline)
                 kwargs["deadline"] = min(deadline, time.monotonic() + _wheel_build_timeout_s())
-            return build_wheel(*args, **kwargs)
+            return bw(*args, **kwargs)
 
         builder.build_wheel = bounded_build_wheel
-    workspace: AbstractContextManager[tuple[Path, Path, Callable[[], None]]] = nullcontext((source, output / "build-tools", lambda: None))
+    ws: AbstractContextManager[tuple[Path, Path, Callable[[], None]]] = nullcontext((source, output / "build-tools", lambda: None))
     if builder is not None:
         builder.REPO, builder.PLUGINS_DIR, builder.LIBS_DIR = source, source / "plugins", source / "libs"
-        workspace = _build_workspace(
-            source, output, selected, builder, retain_toolchain=retain_toolchain,
-        )
-    with declared_sources(record), workspace as (build_source, default_toolchain_dir, verify_workspace):
-        toolchain = None
+        ws = _build_workspace(source, output, selected, builder, retain_toolchain=retain_toolchain)
+    with declared_sources(record), ws as (bsrc, dtc, verify_ws):
+        tc = None
         if reused is None:
-            cast("_Builder", builder).REPO = build_source
-            cast("_Builder", builder).PLUGINS_DIR, cast("_Builder", builder).LIBS_DIR = build_source / "plugins", build_source / "libs"
-            wheel_cache_roots = active_reuse_roots()
-            shared_toolchain_dir = next((d for r in wheel_cache_roots if (d := resolve_shared_toolchain_dir(r)) is not None), None)
-            toolchain = resolve_toolchain_with_fallback(
-                default_toolchain_dir,
-                shared_toolchain_dir,
-                resolver=lambda target: resolve_toolchain_lock(
-                    target, python=getattr(sys, "_base_executable", sys.executable),
-                    source_policy=source_policy, min_age_days=min_age_days, **execution,
-                ),
-                deadline=deadline,
+            b = cast("_Builder", builder)
+            b.REPO, b.PLUGINS_DIR, b.LIBS_DIR = bsrc, bsrc / "plugins", bsrc / "libs"
+            wroots = active_reuse_roots()
+            sh_tc = next((d for r in wroots if (d := resolve_shared_toolchain_dir(r)) is not None), None)
+            tc = resolve_toolchain_with_fallback(
+                dtc, sh_tc, deadline=deadline,
+                resolver=lambda t: resolve_toolchain_lock(t, python=getattr(sys, "_base_executable", sys.executable), source_policy=source_policy, min_age_days=min_age_days, **execution),
             )
-            install_builder_wheel_cache(
-                builder, toolchain=toolchain, candidate_root=build_source,
-                adopter=record.get("project_inventory") == DECLARED_INVENTORY, search_roots=wheel_cache_roots, deadline=deadline,
-            )
+            install_builder_wheel_cache(builder, toolchain=tc, candidate_root=bsrc, adopter=record.get("project_inventory") == DECLARED_INVENTORY, search_roots=wroots, deadline=deadline)
         prepared = {}
         for key in selected:
             preparation._remaining(deadline)
             if key == "composition:core":
                 from core_python_artifacts import build_core_artifacts
-
-                manifest = reused[key] if reused is not None else build_core_artifacts(
-                    out_dir=output / "wheels" / "composition-core", toolchain=toolchain, builder=builder,
-                    **execution,
-                )
-                project = {"payload": "source", "wheels": "wheels/composition-core", "artifact": manifest}
+                mf = reused[key] if reused is not None else build_core_artifacts(out_dir=output / "wheels" / "composition-core", toolchain=tc, builder=builder, **execution)
+                proj = {"payload": "source", "wheels": "wheels/composition-core", "artifact": mf}
             else:
-                standalone = key.startswith("standalone:")
-                component = key.split(":", 1)[1] if standalone else key
-                relative = payloads[key].relative_to(source).as_posix()
-                identity = identities[key]
-                wheel_dir = output / "wheels" / component
-                manifest = reused[key] if reused is not None else (
-                    build_standalone_artifacts(
-                        component, out_dir=wheel_dir, toolchain=toolchain, builder=builder,
-                        **execution,
-                    ) if standalone else cast("_Builder", builder).build_plugin_artifacts(
-                        component, out_dir=wheel_dir, toolchain=toolchain,
-                        **execution,
-                    )
+                sa = key.startswith("standalone:")
+                comp = key.split(":", 1)[1] if sa else key
+                wdir = output / "wheels" / comp
+                mf = reused[key] if reused is not None else (
+                    build_standalone_artifacts(comp, out_dir=wdir, toolchain=tc, builder=builder, **execution)
+                    if sa else cast("_Builder", builder).build_plugin_artifacts(comp, out_dir=wdir, toolchain=tc, **execution)
                 )
-                project = {
-                    "payload": "source/" + relative, "wheels": "wheels/" + component,
-                    "source": identity.document(), "artifact": manifest,
-                }
-            if (
-                project_key(manifest) != key or manifest["version"] != roster[key]
-                or toolchain is not None and manifest["build_toolchain"] != toolchain.record
-            ):
+                proj = {"payload": "source/" + payloads[key].relative_to(source).as_posix(), "wheels": "wheels/" + comp, "source": identities[key].document(), "artifact": mf}
+            if project_key(mf) != key or mf["version"] != roster[key] or (tc is not None and mf["build_toolchain"] != tc.record):
                 raise ValueError("local artifact builder returned another project, version or toolchain")
-            prepared["worktree-manager" if key == "standalone:worktree-manager" else key] = project
+            prepared["worktree-manager" if key == "standalone:worktree-manager" else key] = proj
         if deadline is not None:
             preparation._remaining(deadline)
-        # On Windows, verify_workspace() already re-hashes every retained root (including all payloads).
-        if os.name != "nt" or builder is None:
-            if any(assembly_hash(payloads[key]) != identity.assembly_hash for key, identity in identities.items()):
-                raise ValueError("local artifact construction changed its associated source payload")
-        verify_workspace()
+        if (os.name != "nt" or builder is None) and any(assembly_hash(payloads[k]) != i.assembly_hash for k, i in identities.items()):
+            raise ValueError("local artifact construction changed its associated source payload")
+        verify_ws()
         preparation._remaining(deadline)
         record["projects"].update(prepared)
-        (output / MANIFEST).write_text(
-            json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8",
-        )
-        yield record, toolchain
-        if any(assembly_hash(payloads[key]) != identity.assembly_hash for key, identity in identities.items()):
+        (output / MANIFEST).write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        yield record, tc
+        if any(assembly_hash(payloads[k]) != i.assembly_hash for k, i in identities.items()):
             raise ValueError("local profile preparation changed its associated source payload")
     preparation._remaining(deadline)
 
@@ -706,83 +597,61 @@ def _reused_applications(
         permissions.check_ancestors(output.parent)
     except (ImportError, OSError):
         return None
+    bind = ("schema", "version", "kind", "source_commit", "source_tree", "main_head", "composition", "source_descriptor", "project_inventory")
     candidates = []
     with os.scandir(output.parent) as entries:
-        for index, entry in enumerate(entries):
+        for idx, e in enumerate(entries):
             preparation._remaining(deadline)
-            if index >= 4096:
+            if idx >= 4096:
                 break
-            if not entry.is_dir(follow_symlinks=False):
+            if not e.is_dir(follow_symlinks=False):
                 continue
-            previous = Path(entry.path)
+            prev = Path(e.path)
             try:
-                permissions.check(previous, private=True)
-                if previous.is_symlink() or getattr(previous.lstat(), "st_file_attributes", 0) & 0x400:
+                permissions.check(prev, private=True)
+                if prev.is_symlink() or getattr(prev.lstat(), "st_file_attributes", 0) & 0x400:
                     continue
-                completion = _read(_member(previous, "applications.json"))
-                if (
-                    completion.get("schema") != "copilot-extensions.prepared-applications"
-                    or type(completion.get("version")) is not int or completion["version"] != 1
-                    or not isinstance(completion.get("snapshots"), dict)
-                    or set(completion["snapshots"]) != set(components)
-                ):
+                comp = _read(_member(prev, "applications.json"))
+                if comp.get("schema") != "copilot-extensions.prepared-applications" or type(comp.get("version")) is not int or comp["version"] != 1 or not isinstance(comp.get("snapshots"), dict) or set(comp["snapshots"]) != set(components):
                     continue
-                old = _read(_member(previous, "inputs/" + MANIFEST))
-                if any(old.get(key) != record.get(key) for key in (
-                    "schema", "version", "kind", "source_commit", "source_tree",
-                    "main_head", "composition", "source_descriptor", "project_inventory",
-                )):
+                old = _read(_member(prev, "inputs/" + MANIFEST))
+                if any(old.get(k) != record.get(k) for k in bind):
                     continue
-                candidates.append((entry.stat(follow_symlinks=False).st_mtime_ns, previous, old))
+                candidates.append((e.stat(follow_symlinks=False).st_mtime_ns, prev, old))
             except (OSError, ValueError):
                 continue
-    for _modified, previous, old in sorted(candidates, reverse=True)[:32]:
+    for _mod, prev, old in sorted(candidates, reverse=True)[:32]:
         preparation._remaining(deadline)
         try:
             from local_install_wheel_cache import find_reusable_toolchain_dir
 
-            permissions.check(previous, private=True)
-            permissions.check_bytecode(previous, max_entries=100_000, seconds=preparation._remaining(deadline))
-            reusable_toolchain = find_reusable_toolchain_dir(previous, search_root=output.parent, deadline=deadline)
-            if reusable_toolchain is None:
+            permissions.check(prev, private=True)
+            permissions.check_bytecode(prev, max_entries=100_000, seconds=preparation._remaining(deadline))
+            rtc = find_reusable_toolchain_dir(prev, search_root=output.parent, deadline=deadline)
+            if rtc is None:
                 continue
-            toolchain = resolve_toolchain_lock(
-                reusable_toolchain, python=getattr(sys, "_base_executable", sys.executable),
-                uv=uv, deadline=deadline, reuse_only=True,
-            )
-            projects = old.get("projects")
-            if not isinstance(projects, dict) or not projects or any(
-                not isinstance(project, dict) or not isinstance(project.get("artifact"), dict)
-                or project["artifact"].get("build_toolchain") != toolchain.record
-                for project in projects.values()
+            tc = resolve_toolchain_lock(rtc, python=getattr(sys, "_base_executable", sys.executable), uv=uv, deadline=deadline, reuse_only=True)
+            projs = old.get("projects")
+            if not isinstance(projs, dict) or not projs or any(
+                not isinstance(p, dict) or not isinstance(p.get("artifact"), dict) or p["artifact"].get("build_toolchain") != tc.record
+                for p in projs.values()
             ):
                 continue
         except (OSError, ValueError, ArtifactBuildError):
             continue
         preparation._remaining(deadline)
-        (built / MANIFEST).write_text(
-            json.dumps(record, sort_keys=True) + "\n", encoding="utf-8",
-        )
-        snapshots = _prepare_profiles(
-            built, record, output, components, extras, toolchain,
-            uv=uv, deadline=deadline, reuse_source=previous,
-        )
-        if snapshots is not None:
-            return snapshots
+        (built / MANIFEST).write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+        if (snaps := _prepare_profiles(built, record, output, components, extras, tc, uv=uv, deadline=deadline, reuse_source=prev)) is not None:
+            return snaps
     return None
 
 
 def prepare_applications(
     repository: Path, commit: str, main_head: str | None, output: Path, *,
     components: tuple[str, ...], branch: str | None = None, uv: str, deadline: float,
-    extras: dict[str, tuple[str, ...]] | None = None,
-    source_descriptor: dict[str, Any] | None = None,
-    published_applications: bool = False,
-    adopter_ref: str | None = None,
-    reuse_root: Path | None = None,
+    extras: dict[str, tuple[str, ...]] | None = None, source_descriptor: dict[str, Any] | None = None,
+    published_applications: bool = False, adopter_ref: str | None = None, reuse_root: Path | None = None,
 ) -> dict[str, str]:
-    """Prepare applications from a fetched suite commit and Main seed, or declared adopter projects
-    from an exact commit merged into the adopter's fetched ref (no suite Main seed)."""
     from standalone_python_artifacts import COMPONENTS
 
     preparation._remaining(deadline)
@@ -800,15 +669,9 @@ def prepare_applications(
     ):
         raise ValueError("application preparation requires bounded unique components and a UV executable")
     extras = {} if extras is None else extras
-    if (
-        not isinstance(extras, dict) or set(extras) - set(components)
-        or any(
-            not isinstance(values, tuple) or len(values) > 64
-            or any(not isinstance(value, str) or not preparation._PLUGIN.fullmatch(value)
-                   for value in values)
-            or len(set(values)) != len(values)
-            for values in extras.values()
-        )
+    if not isinstance(extras, dict) or set(extras) - set(components) or any(
+        not isinstance(vs, tuple) or len(vs) > 64 or any(not isinstance(v, str) or not preparation._PLUGIN.fullmatch(v) for v in vs) or len(set(vs)) != len(vs)
+        for vs in extras.values()
     ):
         raise ValueError("application extras require bounded unique names for selected components")
     repository = repository.resolve(strict=True)
@@ -820,51 +683,32 @@ def prepare_applications(
     if output.exists() or output == repository or output.is_relative_to(repository):
         raise ValueError("application output must be new and outside the source checkout")
     output = Path(native_retained_path(output))
-    if adopter_ref is not None and any(name in COMPONENTS for name in components):
+    if adopter_ref is not None and any(n in COMPONENTS for n in components):
         raise ValueError("adopter application preparation cannot select a suite component")
-    projects = tuple(
-        name if adopter_ref is not None else "standalone:" + name if name in COMPONENTS else name
-        for name in components
-    )
-
+    projects = tuple(n if adopter_ref is not None else ("standalone:" + n if n in COMPONENTS else n) for n in components)
     def admit() -> tuple[str, str]:
-        if adopter_ref is not None:
-            return preparation.admit_adopter(repository, commit, adopter_ref, deadline=deadline)
-        return preparation._admit(repository, commit, cast(str, branch), deadline=deadline)
-
+        return preparation.admit_adopter(repository, commit, adopter_ref, deadline=deadline) if adopter_ref is not None else preparation._admit(repository, commit, cast(str, branch), deadline=deadline)
     admitted = admit()
-    owner = preparation_process.procutil_module("_daemon_instance_owner")
-    owner.mkdir_private(output)
+    preparation_process.procutil_module("_daemon_instance_owner").mkdir_private(output)
     built = output / "inputs"
     options: dict[str, Any] = {"published_applications": True} if published_applications else {}
     if adopter_ref is not None:
-        # Provenance names the remote the admitted ref tracks, never an assumed origin.
         options["source_remote"] = adopter_remote(repository, adopter_ref, deadline=deadline)
     from application_sources import adopter_sources, declared_projects
 
-    with preparation_process.discard_on_failure(output, enabled=published_applications), (
-        adopter_sources() if adopter_ref is not None else nullcontext()
-    ):
+    with preparation_process.discard_on_failure(output, enabled=published_applications), (adopter_sources() if adopter_ref is not None else nullcontext()):
         record = compose(
             repository, commit, main_head if adopter_ref is None else None, built,
             finalized_main=adopter_ref is None and branch == "main",
-            deadline=deadline, source_descriptor=source_descriptor, projects=projects,
-            **options,
+            deadline=deadline, source_descriptor=source_descriptor, projects=projects, **options,
         )
         if record["source_commit"] != commit or record["source_tree"] != admitted[1]:
             raise ValueError("application composition differs from the admitted source")
         if adopter_ref is not None:
-            # Adopters name projects only through their committed root declaration, never
-            # through the suite's implicit plugins/<name> layout.
             if set(components) - declared_projects(built / "source").keys():
                 raise ValueError("adopter application is not declared by the source repository")
-            # Construction, reuse and the profile worker read this persisted marker so they
-            # version only the selected declared projects instead of the suite-wide roster.
             record["project_inventory"] = DECLARED_INVENTORY
-        reused = _reused_applications(
-            built, record, output, components, extras, uv=uv, deadline=deadline,
-        )
-        if reused is not None:
+        if (reused := _reused_applications(built, record, output, components, extras, uv=uv, deadline=deadline)) is not None:
             if admit() != admitted:
                 raise ValueError("source checkout changed during application reuse")
             preparation._remaining(deadline)
@@ -872,114 +716,82 @@ def prepare_applications(
         from local_install_wheel_cache import reuse_roots_scope
 
         cache_roots = tuple(dict.fromkeys((*([] if reuse_root is None else [reuse_root]), output.parent)))
-        with reuse_roots_scope(cache_roots), _built_projects(
-            built, record, projects=projects, uv=uv, deadline=deadline, retain_toolchain=True,
-        ) as (_record, toolchain):
-            snapshots = _prepare_profiles(
-                built, record, output, components, extras, toolchain, uv=uv, deadline=deadline,
-            )
+        with reuse_roots_scope(cache_roots), _built_projects(built, record, projects=projects, uv=uv, deadline=deadline, retain_toolchain=True) as (_r, tc):
+            snapshots = _prepare_profiles(built, record, output, components, extras, tc, uv=uv, deadline=deadline)
         if admit() != admitted:
             raise ValueError("source checkout changed during application preparation")
         preparation._remaining(deadline)
         completion = _application_completion(cast(dict[str, str], snapshots), deadline=deadline)
         preparation._remaining(deadline)
-        (output / "applications.json").write_text(
-            json.dumps(completion, sort_keys=True) + "\n", encoding="utf-8",
-        )
+        (output / "applications.json").write_text(json.dumps(completion, sort_keys=True) + "\n", encoding="utf-8")
     return cast(dict[str, str], snapshots)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--source-checkout", type=Path, required=True)
-    parser.add_argument("--source-commit", required=True)
-    parser.add_argument("--source-descriptor", type=json.loads, help="Existing installation source descriptor")
-    parser.add_argument("--main-head", help="Fetched Main head; required only for --finalized-main")
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--reuse-install-source", type=Path, help="Reuse matching first-party wheels from this explicitly selected prior snapshot")
-    parser.add_argument("--reuse-root", type=Path, help="Optional private preparation directory to scan for verified wheel/toolchain reuse")
-    parser.add_argument("--finalized-main", action="store_true")
-    parser.add_argument("--prepare-applications", action="store_true")
-    parser.add_argument("--application-extras", type=json.loads)
-    parser.add_argument("--branch", choices=("dev", "main"))
-    parser.add_argument(
-        "--adopter-ref",
-        help="Admit an adopter repository commit merged into this fetched refs/remotes/ ref "
-             "(excludes --branch and --main-head)",
-    )
-    parser.add_argument("--uv")
-    budget = parser.add_mutually_exclusive_group()
-    budget.add_argument("--timeout", type=float)
-    budget.add_argument("--deadline", type=float)
-    parser.add_argument("--toolchain-source", choices=("governed", "seasoned-public"), default="governed")
-    parser.add_argument(
-        "--toolchain-min-age-days", type=int,
-        help="Minimum release age for an explicitly selected seasoned-public toolchain",
-    )
-    selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--suite", action="store_true", help="Build the repository-declared Python portfolio")
-    selection.add_argument(
-        "--project", action="append", dest="projects",
-        help="Build only this declared project; repeat for a bounded installation set",
-    )
-    args = parser.parse_args(argv)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p.add_argument("--source-checkout", type=Path, required=True)
+    p.add_argument("--source-commit", required=True)
+    p.add_argument("--source-descriptor", type=json.loads)
+    p.add_argument("--main-head")
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--reuse-install-source", type=Path)
+    p.add_argument("--reuse-root", type=Path)
+    p.add_argument("--finalized-main", action="store_true")
+    p.add_argument("--prepare-applications", action="store_true")
+    p.add_argument("--application-extras", type=json.loads)
+    p.add_argument("--branch", choices=("dev", "main"))
+    p.add_argument("--adopter-ref")
+    p.add_argument("--uv")
+    b = p.add_mutually_exclusive_group()
+    b.add_argument("--timeout", type=float)
+    b.add_argument("--deadline", type=float)
+    p.add_argument("--toolchain-source", choices=("governed", "seasoned-public"), default="governed")
+    p.add_argument("--toolchain-min-age-days", type=int)
+    sel = p.add_mutually_exclusive_group()
+    sel.add_argument("--suite", action="store_true")
+    sel.add_argument("--project", action="append", dest="projects")
+    args = p.parse_args(argv)
     if args.application_extras is not None and not args.prepare_applications:
-        parser.error("--application-extras requires --prepare-applications")
+        p.error("--application-extras requires --prepare-applications")
     if args.toolchain_source == "governed" and args.toolchain_min_age_days is not None:
-        parser.error("--toolchain-min-age-days requires --toolchain-source seasoned-public")
-    deadline = args.deadline
-    if args.timeout is not None:
-        deadline = time.monotonic() + args.timeout
-    if args.adopter_ref is not None and (
-        not args.prepare_applications or args.branch is not None or args.main_head is not None
-    ):
-        parser.error("--adopter-ref requires --prepare-applications and excludes --branch and --main-head")
+        p.error("--toolchain-min-age-days requires --toolchain-source seasoned-public")
+    dl = time.monotonic() + args.timeout if args.timeout is not None else args.deadline
+    if args.adopter_ref is not None and (not args.prepare_applications or args.branch is not None or args.main_head is not None):
+        p.error("--adopter-ref requires --prepare-applications and excludes --branch and --main-head")
     if args.prepare_applications:
         if (
             (args.adopter_ref is None and (args.branch is None or args.main_head is None))
-            or not args.projects or args.suite
-            or args.reuse_install_source is not None or args.finalized_main
+            or not args.projects or args.suite or args.reuse_install_source is not None or args.finalized_main
             or args.toolchain_source != "governed" or args.uv is None
         ):
-            parser.error(
-                "application preparation requires branch and Main head (or --adopter-ref) "
-                "and selected projects only",
-            )
-        if args.adopter_ref is not None and any(name.startswith("standalone:") for name in args.projects):
-            parser.error("--adopter-ref selects ordinary declared projects only")
-        components = tuple(name.removeprefix("standalone:") for name in args.projects)
-        extras = args.application_extras
-        if extras is not None:
-            if not isinstance(extras, dict) or any(
-                not isinstance(values, list) for values in extras.values()
-            ):
-                parser.error("--application-extras requires an object of component extra lists")
-            extras = {name: tuple(values) for name, values in extras.items()}
+            p.error("application preparation requires branch and Main head (or --adopter-ref) and selected projects only")
+        if args.adopter_ref is not None and any(n.startswith("standalone:") for n in args.projects):
+            p.error("--adopter-ref selects ordinary declared projects only")
+        comps = tuple(n.removeprefix("standalone:") for n in args.projects)
+        ex = args.application_extras
+        if ex is not None:
+            if not isinstance(ex, dict) or any(not isinstance(v, list) for v in ex.values()):
+                p.error("--application-extras requires an object of component extra lists")
+            ex = {k: tuple(v) for k, v in ex.items()}
         with redirect_stdout(sys.stderr):
-            snapshots = prepare_applications(
+            snaps = prepare_applications(
                 args.source_checkout, args.source_commit, args.main_head, args.output,
-                components=components, branch=args.branch, uv=args.uv,
-                deadline=time.monotonic() + 600 if deadline is None else deadline,
-                extras=extras, source_descriptor=args.source_descriptor,
-                adopter_ref=args.adopter_ref, reuse_root=args.reuse_root,
+                components=comps, branch=args.branch, uv=args.uv,
+                deadline=time.monotonic() + 600 if dl is None else dl,
+                extras=ex, source_descriptor=args.source_descriptor, adopter_ref=args.adopter_ref, reuse_root=args.reuse_root,
             )
-        print(json.dumps(snapshots, sort_keys=True))
+        print(json.dumps(snaps, sort_keys=True))
         return 0
-    projects = None if args.suite else tuple(args.projects or ("standalone:worktree-manager",))
-    record = compose(
+    projs = None if args.suite else tuple(args.projects or ("standalone:worktree-manager",))
+    rec = compose(
         args.source_checkout, args.source_commit, args.main_head, args.output,
-        finalized_main=args.finalized_main,
-        source_descriptor=args.source_descriptor,
-        projects=projects,
-        deadline=deadline,
+        finalized_main=args.finalized_main, source_descriptor=args.source_descriptor, projects=projs, deadline=dl,
     )
     build_projects(
-        args.output.absolute(), record, source_policy=args.toolchain_source,
-        min_age_days=args.toolchain_min_age_days,
-        projects=projects,
-        reuse_source=args.reuse_install_source, uv=args.uv, deadline=deadline,
+        args.output.absolute(), rec, source_policy=args.toolchain_source, min_age_days=args.toolchain_min_age_days,
+        projects=projs, reuse_source=args.reuse_install_source, uv=args.uv, deadline=dl,
     )
-    print(json.dumps(record, sort_keys=True))
+    print(json.dumps(rec, sort_keys=True))
     return 0
 
 

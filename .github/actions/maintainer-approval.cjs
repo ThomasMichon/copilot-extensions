@@ -296,11 +296,13 @@ async function staleHeads({ github, context, now = Date.now() }) {
 
 // Resolves the heads to (re-)evaluate. A push to the base branch can only be
 // a reviewed CODEOWNERS (roster) change and a scoped rollout dispatch can
-// affect every open base PR. Completed-CI runs, scheduled ticks (both coalesced
-// into one catch-up lane) and optional webhook dispatches catch up collaborator
-// heads with unread reviews or due incomplete retries via staleHeads().
-// Pull request signal runs evaluate only their own selected PR heads so bursts
-// of M concurrent signals do not fan out O(M x K) duplicate evaluate VMs.
+// affect every open base PR. Completed-CI runs, scheduled ticks and broad
+// webhook dispatches (all coalesced into one catch-up lane) catch up
+// collaborator heads with unread reviews or due incomplete retries via
+// staleHeads(). Pull request signal runs and targeted webhook dispatches
+// (carrying a pull_request_number) evaluate only their own selected PR heads
+// so bursts of M concurrent signals or webhooks do not fan out O(M x K)
+// duplicate evaluate VMs.
 async function resolveHeads({ github, context, core }) {
   const inputs = context.payload.inputs;
   const allOpen = context.eventName === "workflow_dispatch" &&
@@ -322,16 +324,8 @@ async function resolveHeads({ github, context, core }) {
     if (!/^[1-9][0-9]*$/.test(rawNumber)) {
       throw new Error(`Invalid pull request number: ${rawNumber}`);
     }
-    const stale = staleHeads({ github, context }).catch((error) => {
-      core?.warning?.(`Could not catch up heads with unread reviews: ${error.message}`);
-      return [];
-    });
     const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: Number(rawNumber) });
-    const heads = new Set(
-      pr.state === "open" && pr.base.ref === BASE && SHA.test(String(pr.head?.sha || "")) ? [pr.head.sha] : [],
-    );
-    for (const head of await stale) heads.add(head);
-    return [...heads].sort();
+    return pr.state === "open" && pr.base.ref === BASE && SHA.test(String(pr.head?.sha || "")) ? [pr.head.sha] : [];
   }
   let pulls;
   if (context.eventName === "push" || allOpen) {
