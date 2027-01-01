@@ -2,11 +2,73 @@
 
 from __future__ import annotations
 
+import re
+import subprocess
+from typing import Any
+
+from agent_procutil.diagnostics import _INPUT_LIMIT, safe_diagnostic_text
+from agent_procutil.owned_process import OwnedCleanupError
+
+from .git_errors import GitError
+
+_GIT_SUBCOMMAND = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+_GIT_OPTS_WITH_VALUE = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
+})
+_CAUSE_LIMIT = 300
+_VALUE_ERROR_LIMIT = 400
+
+
+def _git_subcommand(cmd: list[str]) -> str:
+    """Return only a validated git subcommand name, never raw argv."""
+    skip_next = False
+    for token in cmd[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in _GIT_OPTS_WITH_VALUE:
+            skip_next = True
+            continue
+        if token.startswith("-"):
+            continue
+        if _GIT_SUBCOMMAND.fullmatch(token):
+            return token
+        return "command"
+    return "command"
+
+
+def _bounded_diagnostic(raw: str, limit: int) -> str:
+    if not raw:
+        return ""
+    if len(raw) > _INPUT_LIMIT:
+        return "details omitted: oversized"
+    return safe_diagnostic_text(raw, limit)
+
+
+def format_creation_failure(exc: Exception) -> str:
+    """Render a credential-safe, bounded failure summary without raw argv."""
+    if isinstance(exc, GitError):
+        subcmd = _git_subcommand(exc.cmd)
+        detail = _bounded_diagnostic(exc.stderr, _CAUSE_LIMIT)
+        base = f"git {subcmd} failed (exit {exc.returncode})"
+        return f"{base}: {detail}" if detail else base
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "subprocess timed out"
+    if isinstance(exc, subprocess.CalledProcessError):
+        return f"subprocess failed (exit {exc.returncode})"
+    if isinstance(exc, subprocess.SubprocessError):
+        return f"subprocess failed ({type(exc).__name__})"
+    if isinstance(exc, OSError):
+        detail = _bounded_diagnostic(exc.strerror or str(exc), _CAUSE_LIMIT)
+        return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+    detail = _bounded_diagnostic(str(exc), _VALUE_ERROR_LIMIT)
+    return detail or type(exc).__name__
+
 
 class LaunchSeedStagingFailure(RuntimeError):
     """Creation succeeded, but launch preparation did not produce a confirmed result."""
 
-    def __init__(self, record, seed_id: str, cause: Exception):
+    def __init__(self, record: Any, seed_id: str, cause: Exception) -> None:
         from .tracking_write import AmbiguousWriteOutcome
 
         self.worktree = {
@@ -17,13 +79,18 @@ class LaunchSeedStagingFailure(RuntimeError):
         }
         self.seed_id = seed_id
         self.ambiguous = isinstance(cause, AmbiguousWriteOutcome)
+        detail = format_creation_failure(cause)
+        # Keep worktree ID and recovery instruction ahead of path and cause so
+        # downstream error truncation (800 chars) can never hide them.
+        bounded_path = _bounded_diagnostic(str(record.worktree_path), 200)
         super().__init__(
-            f"Worktree {record.worktree_id} was created at {record.worktree_path}, "
-            f"but launch preparation did not confirm: {cause}. "
-            f"Do not retry --new; recover this existing --worktree-id {record.worktree_id}."
+            f"Worktree {record.worktree_id} was created, "
+            f"but launch preparation did not confirm. "
+            f"Do not retry --new; recover this existing --worktree-id {record.worktree_id} "
+            f"(path: {bounded_path}). Cause: {detail}"
         )
 
-    def payload(self) -> dict:
+    def payload(self) -> dict[str, Any]:
         return {
             "error": str(self),
             "created": True,
@@ -47,3 +114,25 @@ class LaunchSeedStagingFailure(RuntimeError):
         else:
             output.err(str(self))
         return 3
+
+
+def handle_new_resolve_error(exc: Exception) -> int:
+    """Emit structured JSON errors for ``resolve --new --json`` failures.
+
+    Preserves ``LaunchSeedStagingFailure`` (exit 3 + recovery payload) and
+    re-raises ``OwnedCleanupError`` (which subclasses ``SubprocessError``) so
+    unconfirmed process/Job cleanup custody is never flattened to exit 1.
+    """
+    from . import output
+
+    if isinstance(exc, LaunchSeedStagingFailure):
+        return exc.emit(json_out=True)
+    if isinstance(exc, OwnedCleanupError):
+        raise exc
+    if isinstance(exc, (GitError, OSError, subprocess.SubprocessError)):
+        return output._json_error(
+            f"Worktree creation failed: {format_creation_failure(exc)}"
+        )
+    if isinstance(exc, (ValueError, RuntimeError)):
+        return output._json_error(format_creation_failure(exc))
+    raise exc

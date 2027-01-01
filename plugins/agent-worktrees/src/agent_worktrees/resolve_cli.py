@@ -21,8 +21,8 @@ from .resume_seed import (
     RETAINED_HANDOFF_WARNING, cold_start_error, plain_live_open,
     preserve_unconfirmed_seed, preserved_seed_selection_error, seed_for_attempt,
 )
+from .creation_failures import handle_new_resolve_error
 from .launch_seed_exec import deferred_command, native_resume_correlation
-from .worktree_creation import LaunchSeedStagingFailure
 from .launch_progress import preview_mode, step
 from .resolve_picker_cli import ResolvePickerContext, run_legacy_picker
 from .resolve_machine_cli import remote_selector_args as _remote_selector_args
@@ -758,10 +758,8 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
             )
         except getattr(_core(), "CoordinationReadinessFailure") as exc:
             return cast(int, _core()._emit_coordination_rejection(exc.readiness, json_out=True))
-        except LaunchSeedStagingFailure as exc:
-            return exc.emit(json_out=True)
-        except (ValueError, RuntimeError) as exc:
-            return output._json_error(str(exc))
+        except Exception as exc:
+            return handle_new_resolve_error(exc)
         output._json_output(result)
         return 0
 

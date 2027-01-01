@@ -1,0 +1,13 @@
+{
+  "comment": "Preserve head and tail of bounded resolver stderr diagnostics, emit structured JSON errors for pre-allocation worktree creation failures, and name required startup observation flags on exit 69",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
