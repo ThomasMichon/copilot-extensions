@@ -303,26 +303,32 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
     if refusal := agent_policy.json_refusal(work_dir):
         return refusal
 
-    # Resume: a live mux session already embodies this worktree -- don't
-    # duplicate (one live session per cwd). Report it and stop.
-    already = sessions.has_mux_session(wt_id)
-    if getattr(args, "deliver_pending_seed", False) and not already:
-        return output._json_error(
-            "--deliver-pending-seed requires an already-created live mux; nothing was started",
-            exit_code=3,
-        )
+    from . import dead_pane_recovery
+
     acquisition = getattr(args, "bridge_acquisition", None)
-    if acquisition and already:
-        return output._json_error("bridge acquisition target already has a live mux", exit_code=3)
+
+    def _occ(seed_val: object, extra_val: object, *, deadline: float | None = None) -> tuple[dead_pane_recovery.PaneOccupancy, str | None]:
+        return dead_pane_recovery.check_embody_occupancy_gate(
+            wt_id, make_new=make_new, anchor_mode=anchor_mode, fresh=bool(getattr(args, "fresh", False)),
+            seed=seed_val, acquisition=acquisition, extra=extra_val, yaml_path=cfg.tracking_dir() / f"{wt_id}.yaml", deadline=deadline,
+        )
+
+    initial_occupancy, occ_err = _occ(getattr(args, "seed", None), getattr(args, "bridge_seed_operation", None))
+    if occ_err:
+        return output._json_error(occ_err, exit_code=3)
+    dead_pane_present, already = initial_occupancy.status == "all-dead", initial_occupancy.status == "live"
+    if getattr(args, "deliver_pending_seed", False) and not already: return output._json_error("--deliver-pending-seed requires an already-created live mux; nothing was started", exit_code=3)
+    if acquisition and already: return output._json_error("bridge acquisition target already has a live mux", exit_code=3)
     seed = getattr(args, "seed", None)
     launch_preflight = None
     if getattr(args, "dry_run", False) or not already:
         launch_preflight = _preflight_launch(config, args, work_dir)
-        if launch_preflight.error:
-            return output._json_error(launch_preflight.error, exit_code=3)
+        if launch_preflight.error: return output._json_error(launch_preflight.error, exit_code=3)
 
     record = None
     profile_resume = None
+    dead_pane_preflight: dict[str, Any] = {}
+    dead_pane_deadline: float | None = None
     selection = profile_assignment.LaunchProfileSelection(profile=None)
     explicit_seed = bool(seed)
     if not already:
@@ -332,25 +338,17 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             if not make_new:
                 return output._json_error(f"Worktree record not found: {wt_id}")
         if record is not None:
-            # Peek only (no clear) -- the real claim happens right before
-            # delivery, so an early return (dry-run, a validation failure,
-            # a concurrent session) can never consume it undelivered.
-            if not seed and not acquisition:
+            if not seed and not acquisition and not dead_pane_present:
                 seed = launch_seed_state.creation_text(cfg.tracking_dir() / f"{wt_id}.yaml", record)
-            backend_error = _unsupported_hosted_launch(
-                record,
-                "embody",
-            )
-            if backend_error:
+            if backend_error := _unsupported_hosted_launch(record, "embody"):
                 return output._json_error(backend_error, exit_code=3)
             try:
                 profile_resume = embody_resume.resume_target(args, record, seed, make_new=make_new)
+                if dead_pane_present and (refusal_reason := dead_pane_recovery.check_dead_pane_recovery_safety(
+                    record, yaml_path=cfg.tracking_dir() / f"{wt_id}.yaml", resume_target=profile_resume, occupancy=initial_occupancy, preflight_state=dead_pane_preflight,
+                )): return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: {refusal_reason}", exit_code=3)
                 selection = _launch_profile_selection(
-                    config,
-                    args,
-                    record,
-                    lane="new",
-                    generation_key=f"new:{wt_id}",
+                    config, args, record, lane="new", generation_key=f"new:{wt_id}",
                     resume_session=profile_resume,
                     allocate_new=not profile_resume and not getattr(args, "dry_run", False),
                 )
@@ -361,37 +359,26 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
     if getattr(args, "dry_run", False):
         if acquisition and (error := bridge_acquisition_launch.refusal(args, record, wt_id)):
             return output._json_error(error, exit_code=3)
-        resume_target = (
-            None if already else embody_resume.resume_target(args, record, seed, make_new=make_new)
-        )
+        resume_target = None if already else embody_resume.resume_target(args, record, seed, make_new=make_new)
         from . import session_model_state
 
         persisted_model = session_model_state.record_selection(record, resume_target)
-        launch_cmd = _build_launch_cmd(
-            config,
-            args,
-            work_dir,
-            profile=selection.profile,
-            preflight=launch_preflight,
+        launch_cmd = embody_resume.with_resume(_build_launch_cmd(
+            config, args, work_dir, profile=selection.profile, preflight=launch_preflight,
             resume_session=resume_target,
             **({"session_model": persisted_model} if persisted_model is not None else {}),
-        )
-        launch_cmd = embody_resume.with_resume(launch_cmd, resume_target)
-        output._json_output(
-            {
-                "ok": True,
-                "dry_run": True,
-                "worktree_id": wt_id,
-                "session": sessions.mux_session_name(wt_id),
-                "work_dir": work_dir,
-                "would": "resume" if already else "create",
-                "resume_session": resume_target,
-                **({"native_admission_version": 1} if acquisition else {}),
-                **({"plugin_preparation_version": 1} if acquisition else {}),
-                "cmd": list(launch_cmd),
-                "seed_len": len(seed) if seed else 0,
-            }
-        )
+        ), resume_target)
+        if dead_pane_present and resume_target and (arg_err := dead_pane_recovery.check_prepared_native_arguments(launch_cmd, expected_head=resume_target)):
+            return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: {arg_err}", exit_code=3)
+        output._json_output({
+            "ok": True, "dry_run": True, "worktree_id": wt_id,
+            "session": sessions.mux_session_name(wt_id), "work_dir": work_dir,
+            "would": "resume" if already else ("recover-dead-pane" if dead_pane_present else "create"),
+            "resume_session": resume_target,
+            **({"dead_pane_recovery": True, "dead_panes": list(initial_occupancy.pane_ids)} if dead_pane_present else {}),
+            **({"native_admission_version": 1, "plugin_preparation_version": 1} if acquisition else {}),
+            "cmd": list(launch_cmd), "seed_len": len(seed) if seed else 0,
+        })
         return 0
 
     deferred: dict[str, Any] = {}
@@ -407,20 +394,14 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
 
     persisted_model = session_model_state.record_selection(record, profile_resume)
     launch_cmd = _build_launch_cmd(
-        config,
-        args,
-        work_dir,
-        profile=selection.profile,
-        preflight=launch_preflight,
+        config, args, work_dir, profile=selection.profile, preflight=launch_preflight,
         resume_session=profile_resume,
         **({"session_model": persisted_model} if persisted_model is not None else {}),
     )
+    if dead_pane_present and profile_resume and (arg_err := dead_pane_recovery.check_prepared_native_arguments(embody_resume.with_resume(launch_cmd, profile_resume), expected_head=profile_resume)):
+        return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: {arg_err}", exit_code=3)
     env = _apply_assignment_env(
-        _build_env(
-            selection.profile,
-            _repo_session_env(config, work_dir),
-            work_dir=work_dir,
-        ),
+        _build_env(selection.profile, _repo_session_env(config, work_dir), work_dir=work_dir),
         selection,
     )
     record_path = cfg.tracking_dir() / f"{wt_id}.yaml"
@@ -465,7 +446,12 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             return output._json_error(str(exc), exit_code=3)
         if acquisition and (error := bridge_acquisition_launch.refusal(args, launch_record, wt_id)):
             return output._json_error(error, exit_code=3)
-        if sessions.has_mux_session(wt_id):
+        if dead_pane_present:
+            dead_pane_deadline = time.monotonic() + 2.5
+        fenced_occupancy, occ_err = _occ(seed, getattr(args, "bridge_seed_operation", None), deadline=dead_pane_deadline)
+        if occ_err:
+            return output._json_error(occ_err, exit_code=3)
+        if fenced_occupancy.status == "live":
             return embody_completion.existing_launch(
                 args, wt_id=wt_id, work_dir=work_dir, deferred=deferred,
                 cfg=cfg, sessions=sessions, output=output, tracking_write=tracking_write,
@@ -521,30 +507,36 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
                 )
             except (ValueError, OSError, TimeoutError, tracking_write.AmbiguousWriteOutcome, tracking_write.ResidentRecoveryHeld) as exc:
                 return output._json_error(f"Could not prepare native startup prompt: {exc}", exit_code=3)
-        try:
-            admission.enter_context(launch_admission.guard(cfg.tracking_dir() / f"{wt_id}.yaml"))
-        except ValueError as exc:
-            return output._json_error(str(exc), exit_code=3)
-        try:
-            admitted_record = embody_resume.checked_launch_record(
-                cfg.tracking_dir() / f"{wt_id}.yaml", record, wt_id, work_dir,
-            )
-        except ValueError as exc:
-            return output._json_error(str(exc), exit_code=3)
-        if acquisition and (error := bridge_acquisition_launch.refusal(args, admitted_record, wt_id)):
-            return output._json_error(error, exit_code=3)
+        launch_guard = ExitStack()
+        try: launch_guard.enter_context(launch_admission.guard(cfg.tracking_dir() / f"{wt_id}.yaml"))
+        except ValueError as exc: return output._json_error(str(exc), exit_code=3)
+        admission.callback(launch_guard.close)
+        try: admitted_record = embody_resume.checked_launch_record(cfg.tracking_dir() / f"{wt_id}.yaml", record, wt_id, work_dir)
+        except ValueError as exc: return output._json_error(str(exc), exit_code=3)
+        if acquisition and (error := bridge_acquisition_launch.refusal(args, admitted_record, wt_id)): return output._json_error(error, exit_code=3)
         admitted_resume = embody_resume.resume_target(args, admitted_record, seed, make_new=make_new)
         if admitted_resume != resume_target:
             return output._json_error(
                 "Head changed during startup preparation; inspect staged text before retrying",
                 exit_code=3,
             )
-        if sessions.has_mux_session(wt_id):
+        admitted_occupancy, occ_err = _occ(seed, deferred, deadline=dead_pane_deadline)
+        if occ_err:
+            return output._json_error(occ_err, exit_code=3)
+        if admitted_occupancy.status == "live":
             return embody_completion.existing_launch(
                 args, wt_id=wt_id, work_dir=work_dir, deferred=deferred,
                 cfg=cfg, sessions=sessions, output=output, tracking_write=tracking_write,
                 native_seed_id=native_seed_id,
             )
+        retiring_dead_pane = admitted_occupancy.status == "all-dead"
+        if retiring_dead_pane and dead_pane_deadline is None:
+            dead_pane_deadline = time.monotonic() + 2.5
+        if retiring_dead_pane and (dead_pane_preflight.get("at") is None or (time.monotonic() - dead_pane_preflight["at"]) > 5.0 or not dead_pane_recovery.embody_dead_pane_target_matches(
+            dead_pane_present=dead_pane_present, record=record, admitted_record=admitted_record, profile_resume=profile_resume, admitted_resume=admitted_resume, initial_occupancy=initial_occupancy, admitted_occupancy=admitted_occupancy,
+        )): return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: dead-pane-target-changed-retry-preflight", exit_code=3)
+        if retiring_dead_pane and (refusal_reason := dead_pane_recovery.check_dead_pane_recovery_safety(admitted_record, yaml_path=record_path, resume_target=admitted_resume, occupancy=admitted_occupancy, fast_fenced=True, preflight_state=dead_pane_preflight, deadline=dead_pane_deadline)):
+            return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: {refusal_reason}", exit_code=3)
         if head_refusal := embody_resume.live_head_refusal(admitted_resume, wt_id):
             return output._json_error(head_refusal, exit_code=3)
         if refusal := agent_policy.json_refusal(work_dir):
@@ -558,25 +550,31 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
         except session_driver.DriverPersistenceError as exc:
             return output._json_error(str(exc), exit_code=3)
         try:
+            full_cmd = embody_resume.with_resume(launch_cmd, resume_target)
+            if retiring_dead_pane and admitted_resume and (arg_err := dead_pane_recovery.check_prepared_native_arguments(full_cmd, expected_head=admitted_resume)):
+                return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: {arg_err}", exit_code=3)
             mux_command = embody_completion.prepare_mux_command(
-                embody_resume.with_resume(launch_cmd, resume_target),
-                cfg.tracking_dir() / f"{wt_id}.yaml",
+                full_cmd, cfg.tracking_dir() / f"{wt_id}.yaml",
                 admission_only=not seed and not acquisition and not deferred, environment=env,
+                native_resume_session=admitted_resume if retiring_dead_pane else None,
             )
         except (OSError, ValueError) as exc:
             return output._json_error(f"Could not prepare launch-owned setup: {exc}", exit_code=3)
+        if retiring_dead_pane:
+            retired, retire_reason = dead_pane_recovery.retire_for_embody(
+                wt_id, record_path, incarnation=admitted_occupancy.incarnation, pane_ids=admitted_occupancy.pane_ids, deadline=dead_pane_deadline,
+            )
+            if not retired: return output._json_error(f"could not safely retire dead PSMux pane for wt-{wt_id}: {retire_reason}", exit_code=3)
+            target.update(dead_pane_recovered=True)
+            launch_guard.close()
         target.update(launch_attempted=True, resume_session=resume_target)
-        result = sessions.mux_new_session(
-            wt_id, work_dir, mux_command, embody_receipt.launch_environment(target, env))
-        if result.get("ok"):
+        result = sessions.mux_new_session(wt_id, work_dir, mux_command, embody_receipt.launch_environment(target, env))
+        if result.get("ok") and result.get("created") is not False:
             target.update(created=result.get("created", True), new_pane=result.get("new_pane"))
     finally:
         admission.close()
     if not result.get("ok"):
-        return output._json_error(
-            f"failed to create session wt-{wt_id}: {result.get('error')}",
-            exit_code=4,
-        )
+        return output._json_error(f"failed to create session wt-{wt_id}: {result.get('error')}", exit_code=4)
 
     return embody_completion.complete_launch(
         args, wt_id=wt_id, work_dir=work_dir, record=record, acquisition=acquisition,

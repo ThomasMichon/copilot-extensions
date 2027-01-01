@@ -35,13 +35,14 @@ from typing import Any
 from uuid import UUID
 
 from agent_remote_driver.mux_creation import is_psmux
-from agent_remote_driver.mux_observation import observe_psmux
+from agent_remote_driver.mux_observation import observe_psmux_many
 from agent_remote_driver.mux_observation_types import Observation
 
 from . import (
     activity,
     bridge_acquisition_launch,
     config as cfg,
+    dead_pane_recovery,
     embody_resume,
     launch_seed_exec,
     launch_seed_state,
@@ -140,8 +141,11 @@ def _canonical_uuid(value: str | None) -> bool:
         return False
 
 
-def _default_observe_mux(mux_session: str) -> Observation:
-    return observe_psmux(mux_session, timeout=1.5)
+def _default_observe_mux(mux_session: str, *, timeout: float = 1.5) -> Observation:
+    bounded = min(max(float(timeout), 0.05), 5.0)
+    return observe_psmux_many([mux_session], timeout=bounded).get(
+        mux_session, Observation("unknown", "mux-observation-unavailable"),
+    )
 
 
 def _default_bound_copilots(
@@ -164,11 +168,19 @@ def evaluate_worktree_for_restore(
     yaml_path: Path | None = None,
     snapshot: LiveMuxSnapshot | None = None,
     managed_mux_live: bool = False,
-    observe_mux: Callable[[str], Observation] = _default_observe_mux,
+    observe_mux: Callable[..., Observation] = _default_observe_mux,
+    observe_with_pid: Callable[[str], Observation] | None = None,
     check_liveness: Callable[[str], str] = session_liveness,
     has_conversation: Callable[[str], bool] = sessions.session_has_conversation_data,
     find_bound_copilots: Callable[..., list[dict[str, Any]]] = _default_bound_copilots,
     find_bridge_worktrees: Callable[[], set[str]] = _default_live_bridge_worktrees,
+    checkout_blocker: Callable[[str], str | None] = dead_pane_recovery._default_checkout_blocker,
+    allow_dead_pane_recovery: bool = False,
+    fast_fenced: bool = False,
+    preflight_session_dir_mtime_ns: int | None = None,
+    preflight_bridge_revision: int | None = None,
+    preflight_state: dict[str, Any] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Fail-closed eligibility decision for restoring one worktree's PSMux session."""
     mux_session = sessions.mux_session_name(record.worktree_id)
@@ -203,83 +215,129 @@ def evaluate_worktree_for_restore(
         return {**base, "reason": "non_native_execution"}
     if not record.worktree_path or not Path(record.worktree_path).is_dir():
         return {**base, "reason": "missing_worktree_path"}
-
     head_id = record.resolved_head_session
     if not _canonical_uuid(head_id):
         return {**base, "reason": "no_canonical_native_head"}
     assert head_id is not None
-
     if snapshot is not None:
         if snapshot.creation_nonce and record.creation_nonce != snapshot.creation_nonce:
             return {**base, "reason": "worktree_incarnation_changed"}
         if snapshot.head_session_id != head_id or snapshot.head_revision != record.head_revision:
             return {**base, "reason": "head_changed"}
-
-    if has_explicit_stop(record.worktree_id, project=record.repo):
+    if has_explicit_stop(record.worktree_id, project=record.repo) or (snapshot is None and record.mux_live is False):
         return {**base, "reason": "explicitly_stopped_mux"}
-
-    if snapshot is None and record.mux_live is False:
-        return {**base, "reason": "explicitly_stopped_mux"}
-
-    prior_live_proof = bool(
-        snapshot is not None or record.mux_live is True or managed_mux_live
-    )
-    if not prior_live_proof:
+    if not (snapshot is not None or record.mux_live is True or managed_mux_live):
         return {**base, "reason": "no_prior_live_mux_proof"}
-
     entry = record.session_entry(head_id)
     if entry is None or entry.state != "active" or entry.ended_at is not None:
         return {**base, "reason": "inactive_or_ended_head"}
     latest = max(entry.activations, key=lambda item: item.ordinal, default=None)
     if latest is not None and (latest.ended_at is not None or latest.end_reason is not None):
         return {**base, "reason": "ended_native_activation"}
-
     if not has_conversation(head_id):
         return {**base, "reason": "missing_native_conversation"}
-
     try:
-        mux_obs = observe_mux(mux_session)
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0: return {**base, "reason": "mux_observation_unverified"}
+            mux_obs = observe_psmux_many([mux_session], timeout=min(rem, 1.5)).get(mux_session, Observation("unknown", "mux-observation-unavailable")) if observe_mux is _default_observe_mux else observe_mux(mux_session)
+        else:
+            mux_obs = observe_mux(mux_session)
     except Exception:
         return {**base, "reason": "mux_observation_unverified"}
+    retire_active, _retire_gen, retire_u_inc, retire_u_panes = dead_pane_recovery.retirement_state(seed_yaml)
+    if retire_active: return {**base, "reason": "dead_pane_retirement_in_progress"}
+    if retire_u_inc and mux_obs.status == "present" and mux_obs.incarnation == retire_u_inc and (not retire_u_panes or bool({p.pane_id for p in mux_obs.panes} & set(retire_u_panes))):
+        return {**base, "reason": "dead_pane_retirement_uncertain"}
+    dead_mux_info: dict[str, Any] = {}
     if mux_obs.status == "present":
-        return {**base, "reason": "mux_already_live"}
-    if mux_obs.status != "absent":
-        return {**base, "reason": "mux_observation_unverified"}
-
+        present_reason, dead_mux_info = dead_pane_recovery.evaluate_restore_present_mux(
+            record, mux_obs, snapshot=snapshot, checkout_blocker=checkout_blocker,
+            observe_with_pid=observe_with_pid, allow_dead_pane_recovery=allow_dead_pane_recovery,
+            fast_fenced=fast_fenced, preflight_state=preflight_state, deadline=deadline,
+        )
+        if present_reason is not None: return {**base, "reason": present_reason}
+    elif mux_obs.status != "absent": return {**base, "reason": "mux_observation_unverified"}
     liveness = check_liveness(head_id)
-    if liveness == "live":
-        return {**base, "reason": "live_orphaned_cli_head"}
-    if liveness != "dead":
-        return {**base, "reason": "head_liveness_unverified"}
-
-    registered_sids = [
-        item.session_id for item in (record.sessions or ()) if item.session_id
-    ]
+    if liveness == "live": return {**base, "reason": "live_orphaned_cli_head"}
+    if liveness != "dead": return {**base, "reason": "head_liveness_unverified"}
+    if fast_fenced and mux_obs.status == "present" and find_bound_copilots is _default_bound_copilots and find_bridge_worktrees is _default_live_bridge_worktrees:
+        scoped_reason = dead_pane_recovery.check_target_session_owners(
+            record, head_id, check_liveness=check_liveness,
+            preflight_session_dir_mtime_ns=preflight_session_dir_mtime_ns, deadline=deadline,
+        )
+        if scoped_reason is not None:
+            reason_map = {"active-copilot-owner": "active_owner_present", "active-bridge-owner": "active_bridge_owner_present", "process-owner-unverified": "process_owner_unverified", "bridge-owner-unverified": "bridge_owner_unverified", "owner-evidence-stale-retry-preflight": "owner_evidence_stale_retry_preflight"}
+            return {**base, "reason": reason_map.get(scoped_reason, "process_owner_unverified")}
+        return {**base, "eligible": True, "reason": "qualified_for_same_head_restore", "head_session_id": head_id, **dead_mux_info}
+    registered_sids = [item.session_id for item in (record.sessions or ()) if item.session_id]
     try:
-        if find_bound_copilots is _default_bound_copilots:
-            bound = _default_bound_copilots(
-                record.worktree_id, record.worktree_path, session_ids=registered_sids or None,
-            )
-        else:
-            bound = find_bound_copilots(record.worktree_id, record.worktree_path)
+        bound = (
+            _default_bound_copilots(record.worktree_id, record.worktree_path, session_ids=registered_sids or None)
+            if find_bound_copilots is _default_bound_copilots
+            else find_bound_copilots(record.worktree_id, record.worktree_path)
+        )
     except Exception:
         return {**base, "reason": "process_owner_unverified"}
     if bound:
         return {**base, "reason": "active_owner_present"}
-
     try:
         bridge_live = find_bridge_worktrees()
     except Exception:
         return {**base, "reason": "bridge_owner_unverified"}
     if record.worktree_id in bridge_live:
         return {**base, "reason": "active_bridge_owner_present"}
+    return {**base, "eligible": True, "reason": "qualified_for_same_head_restore", "head_session_id": head_id, **dead_mux_info}
 
-    return {
-        **base,
-        "eligible": True,
-        "reason": "qualified_for_same_head_restore",
-        "head_session_id": head_id,
-    }
+
+def _prepare_same_head_restore(
+    config: cfg.Config,
+    record: tracking.WorktreeRecord,
+    head_session_id: str,
+    *,
+    materialize: bool = True,
+) -> tuple[tuple[list[str], dict[str, str]] | None, str | None]:
+    """Run read-only launch preflight + arg validation, materializing deferred scripts only on real restore."""
+    from . import handoff_cli as cli
+
+    args = argparse.Namespace(
+        worktree_id=record.worktree_id, recovery=False, driver=None, profile=None,
+        copilot_args=None, copilot_process_launcher=None, bridge_scope_id=None,
+    )
+    preflight = cli._preflight_launch(config, args, record.worktree_path)
+    if preflight.error:
+        return None, preflight.error
+    persisted_model = session_model_state.record_selection(record, head_session_id)
+    selection = profile_assignment.replay(
+        profile_assignment.assignment_for_session(record, head_session_id),
+        getattr(config, "copilot_profiles", []),
+        fallback_profile=None,
+    )
+    command = embody_resume.with_resume(cli._build_launch_cmd(
+        config, args, record.worktree_path, profile=selection.profile,
+        preflight=preflight, resume_session=head_session_id,
+        **({"session_model": persisted_model} if persisted_model is not None else {}),
+    ), head_session_id)
+    if arg_err := dead_pane_recovery.check_prepared_native_arguments(command, expected_head=head_session_id):
+        return None, arg_err
+    env = cli._apply_assignment_env(
+        cli._build_env(
+            selection.profile, cli._repo_session_env(config, record.worktree_path),
+            work_dir=record.worktree_path,
+        ),
+        selection,
+    )
+    session_driver.apply_saved(env, record)
+    yaml_path = cfg.tracking_dir(record.repo) / f"{record.worktree_id}.yaml"
+    if not materialize:
+        if not dead_pane_recovery.supports_automatic_restore(command, yaml_path, environment=env, mux=True):
+            return None, "automatic_restore_native_setup_unsupported"
+        return None, None
+    admitted_command = launch_seed_exec.deferred_command(
+        command, yaml_path, admission_only=True, native_resume_session=head_session_id,
+        automatic_restore=True, environment=env, mux=True,
+    )
+    return (admitted_command, env), None
 
 
 def _launch_same_head_restore(
@@ -287,55 +345,10 @@ def _launch_same_head_restore(
     record: tracking.WorktreeRecord,
     head_session_id: str,
 ) -> dict[str, Any]:
-    from . import handoff_cli as cli
-
-    args = argparse.Namespace(
-        worktree_id=record.worktree_id,
-        recovery=False,
-        driver=None,
-        profile=None,
-        copilot_args=None,
-        copilot_process_launcher=None,
-        bridge_scope_id=None,
-    )
-    preflight = cli._preflight_launch(config, args, record.worktree_path)
-    if preflight.error:
-        return {"ok": False, "created": False, "error": preflight.error}
-    persisted_model = session_model_state.record_selection(record, head_session_id)
-    selection = profile_assignment.replay(
-        profile_assignment.assignment_for_session(record, head_session_id),
-        getattr(config, "copilot_profiles", []),
-        fallback_profile=None,
-    )
-    command = cli._build_launch_cmd(
-        config,
-        args,
-        record.worktree_path,
-        profile=selection.profile,
-        preflight=preflight,
-        resume_session=head_session_id,
-        **({"session_model": persisted_model} if persisted_model is not None else {}),
-    )
-    command = embody_resume.with_resume(command, head_session_id)
-    env = cli._apply_assignment_env(
-        cli._build_env(
-            selection.profile,
-            cli._repo_session_env(config, record.worktree_path),
-            work_dir=record.worktree_path,
-        ),
-        selection,
-    )
-    session_driver.apply_saved(env, record)
-    yaml_path = cfg.tracking_dir(record.repo) / f"{record.worktree_id}.yaml"
-    admitted_command = launch_seed_exec.deferred_command(
-        command,
-        yaml_path,
-        admission_only=True,
-        native_resume_session=head_session_id,
-        automatic_restore=True,
-        environment=env,
-        mux=True,
-    )
+    prepared, error = _prepare_same_head_restore(config, record, head_session_id)
+    if error is not None or prepared is None:
+        return {"ok": False, "created": False, "error": error or "launch_preflight_failed"}
+    admitted_command, env = prepared
     return sessions.mux_new_session(
         record.worktree_id, record.worktree_path, admitted_command, env,
     )
@@ -426,11 +439,15 @@ def restore_worktree_mux(
     snapshot: LiveMuxSnapshot | None = None,
     managed_mux_live: bool = False,
     receipts: RestoreReceiptStore | None = None,
-    observe_mux: Callable[[str], Observation] = _default_observe_mux,
+    observe_mux: Callable[..., Observation] = _default_observe_mux,
+    observe_with_pid: Callable[[str], Observation] | None = None,
     check_liveness: Callable[[str], str] = session_liveness,
     has_conversation: Callable[[str], bool] = sessions.session_has_conversation_data,
     find_bound_copilots: Callable[..., list[dict[str, Any]]] = _default_bound_copilots,
     find_bridge_worktrees: Callable[[], set[str]] = _default_live_bridge_worktrees,
+    checkout_blocker: Callable[[str], str | None] = dead_pane_recovery._default_checkout_blocker,
+    kill_dead_pane: Callable[..., bool] | None = None,
+    allow_dead_pane_recovery: bool = False,
     launcher: Callable[[cfg.Config, tracking.WorktreeRecord, str], dict[str, Any]] = _launch_same_head_restore,
     confirm_native_start: Callable[[str, str], tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
@@ -445,116 +462,92 @@ def restore_worktree_mux(
                 "contract": CONTRACT, "ok": False, "restored": False, "dry_run": dry_run,
                 "worktree_id": worktree_id, "reason": "missing_worktree_record",
             }
-        record = tracking.load_record(yaml_path)
-        effective_snapshot = snapshot
-        if effective_snapshot is None:
-            effective_snapshot = _load_durable_snapshot(
-                worktree_id, project=effective_project or record.repo,
-            )
-        decision = evaluate_worktree_for_restore(
-            record,
-            yaml_path=yaml_path,
-            snapshot=effective_snapshot,
-            managed_mux_live=managed_mux_live,
-            observe_mux=observe_mux,
-            check_liveness=check_liveness,
-            has_conversation=has_conversation,
-            find_bound_copilots=find_bound_copilots,
-            find_bridge_worktrees=find_bridge_worktrees,
-        )
-        head_id = decision.get("head_session_id")
-        if not decision["eligible"] or not isinstance(head_id, str):
-            return {
-                **decision, "ok": False, "restored": False, "dry_run": dry_run,
-                "resume_epoch": resume_epoch,
-            }
-
-        try:
-            prior = store.get(worktree_id, head_id, resume_epoch)
-        except ReceiptStoreError:
-            return {
-                **decision, "ok": False, "restored": False, "dry_run": dry_run,
-                "resume_epoch": resume_epoch, "reason": "receipt_store_unavailable",
-            }
-        if prior is not None:
-            return {
-                **decision,
-                "ok": prior.get("state") == "restored",
-                "restored": prior.get("state") == "restored",
-                "already_attempted": True,
-                "prior_state": prior.get("state"),
-                "dry_run": dry_run,
-                "resume_epoch": resume_epoch,
-                "reason": "already_attempted",
-            }
-
-        if dry_run:
-            return {
-                **decision, "ok": True, "restored": False, "dry_run": True,
-                "resume_epoch": resume_epoch,
-            }
-
-        config = cfg.load_config(project=effective_project) if effective_project else cfg.load_config()
-        repo = tracking._repo_for_record(config, record)
-        if repo is None:
-            return {
-                **decision, "ok": False, "restored": False, "dry_run": False,
-                "resume_epoch": resume_epoch, "reason": "missing_repository_config",
-            }
-
-        with bridge_acquisition_launch.launch_fence(
-            repo, yaml_path, include_launch_admission=False,
-        ):
-            fresh = tracking.load_record(yaml_path)
-            recheck = evaluate_worktree_for_restore(
-                fresh,
-                yaml_path=yaml_path,
-                snapshot=effective_snapshot,
-                managed_mux_live=managed_mux_live,
-                observe_mux=observe_mux,
-                check_liveness=check_liveness,
-                has_conversation=has_conversation,
-                find_bound_copilots=find_bound_copilots,
-                find_bridge_worktrees=find_bridge_worktrees,
-            )
-            recheck_head = recheck.get("head_session_id")
-            if not recheck["eligible"] or recheck_head != head_id:
-                return {
-                    **recheck, "ok": False, "restored": False, "dry_run": False,
-                    "resume_epoch": resume_epoch,
-                }
-            # Reserve atomically as uncertain BEFORE spawning so concurrent callers
-            # or interrupted launches never dispatch a duplicate session.
+        for _attempt in range(2):
             try:
-                reserved, receipt_entry = store.reserve_uncertain(
-                    worktree_id, head_id, resume_epoch, detail="launch-dispatched",
-                )
+                record = tracking.load_record(yaml_path)
+            except FileNotFoundError:
+                return {"contract": CONTRACT, "ok": False, "restored": False, "dry_run": dry_run, "worktree_id": worktree_id, "reason": "missing_worktree_record"}
+            effective_snapshot = snapshot if snapshot is not None else _load_durable_snapshot(worktree_id, project=effective_project or record.repo)
+            preflight_mtime = dead_pane_recovery.snapshot_session_state_mtime_ns()
+            preflight_state: dict[str, Any] = {}
+            decision = evaluate_worktree_for_restore(
+                record, yaml_path=yaml_path, snapshot=effective_snapshot,
+                managed_mux_live=managed_mux_live, observe_mux=observe_mux,
+                observe_with_pid=observe_with_pid, check_liveness=check_liveness,
+                has_conversation=has_conversation, find_bound_copilots=find_bound_copilots,
+                find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
+                allow_dead_pane_recovery=allow_dead_pane_recovery, preflight_state=preflight_state,
+            )
+            preflight_at = time.monotonic()
+            head_id = decision.get("head_session_id")
+            if not decision["eligible"] or not isinstance(head_id, str):
+                return {**decision, "ok": False, "restored": False, "dry_run": dry_run, "resume_epoch": resume_epoch}
+            try:
+                prior = store.get(worktree_id, head_id, resume_epoch)
             except ReceiptStoreError:
-                return {
-                    **recheck, "ok": False, "restored": False, "dry_run": False,
-                    "resume_epoch": resume_epoch, "reason": "receipt_store_unavailable",
-                }
-            if not reserved:
-                return {
-                    **recheck,
-                    "ok": receipt_entry.get("state") == "restored",
-                    "restored": receipt_entry.get("state") == "restored",
-                    "already_attempted": True,
-                    "prior_state": receipt_entry.get("state"),
-                    "dry_run": False,
-                    "resume_epoch": resume_epoch,
-                    "reason": "already_attempted",
-                }
+                return {**decision, "ok": False, "restored": False, "dry_run": dry_run, "resume_epoch": resume_epoch, "reason": "receipt_store_unavailable"}
+            prior_reclaimable = (
+                not dry_run and prior is not None and prior.get("state") == "uncertain"
+                and (prior.get("detail") == "pre-retire-reserved" or (prior.get("detail") in {"retire-dispatched", "retire-uncertain"} and not decision.get("dead_mux_panes")))
+            )
+            if prior is not None and not prior_reclaimable:
+                return dead_pane_recovery.already_attempted_result(decision, prior.get("state"), dry_run=dry_run, resume_epoch=resume_epoch)
+            use_default_launcher = launcher is _launch_same_head_restore
+            config: cfg.Config | None = None
+            prepared: tuple[list[str], dict[str, str]] | None = None
+            if use_default_launcher and (not dry_run or decision.get("dead_mux_panes")):
+                config = cfg.load_config(project=effective_project) if effective_project else cfg.load_config()
+                try: prepared, prep_err = _prepare_same_head_restore(config, record, head_id, materialize=not dry_run)
+                except Exception as exc: return {**decision, "ok": False, "restored": False, "dry_run": dry_run, "resume_epoch": resume_epoch, "reason": f"launch_preflight_failed:{exc}"}
+                if prep_err is not None or (not dry_run and prepared is None):
+                    return {**decision, "ok": False, "restored": False, "dry_run": dry_run, "resume_epoch": resume_epoch, "reason": prep_err or "launch_preflight_failed"}
+            if dry_run: return {**decision, "ok": True, "restored": False, "dry_run": True, "resume_epoch": resume_epoch}
+            if config is None: config = cfg.load_config(project=effective_project) if effective_project else cfg.load_config()
+            repo = tracking._repo_for_record(config, record)
+            if repo is None: return {**decision, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": "missing_repository_config"}
             try:
-                launch_result = launcher(config, fresh, head_id)
-            except Exception as exc:
-                return {
-                    **recheck, "ok": False, "restored": False, "dry_run": False,
-                    "resume_epoch": resume_epoch, "reason": f"launch_uncertain:{exc}",
-                }
+                deadline_box: list[float | None] = [None]
+                with bridge_acquisition_launch.launch_fence(repo, yaml_path, include_launch_admission=False):
+                    fresh, recheck, prepared_out, early = dead_pane_recovery.prepare_restore_under_admission(
+                        worktree_id, yaml_path, head_id, resume_epoch,
+                        store=store, receipt_error_cls=ReceiptStoreError,
+                        evaluate=lambda rec: evaluate_worktree_for_restore(
+                            rec, yaml_path=yaml_path, snapshot=effective_snapshot,
+                            managed_mux_live=managed_mux_live, observe_mux=observe_mux,
+                            observe_with_pid=observe_with_pid, check_liveness=check_liveness,
+                            has_conversation=has_conversation, find_bound_copilots=find_bound_copilots,
+                            find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
+                            allow_dead_pane_recovery=allow_dead_pane_recovery, fast_fenced=True,
+                            preflight_session_dir_mtime_ns=preflight_mtime,
+                            preflight_state=preflight_state, deadline=deadline_box[0],
+                        ),
+                        observe_mux=observe_mux, kill_pane=kill_dead_pane,
+                        expected_record=record if use_default_launcher else None,
+                        expected_dead_incarnation=decision.get("dead_mux_incarnation"),
+                        expected_dead_panes=decision.get("dead_mux_panes"),
+                        preflight_monotonic=preflight_at, prepared=prepared, deadline_box=deadline_box,
+                    )
+                    if early is not None and early.get("reason") == "owner_evidence_stale_retry_preflight" and _attempt == 0:
+                        continue
+                    if early is not None or fresh is None:
+                        return {"contract": CONTRACT, **(early or {**recheck, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch})}
+                    try:
+                        if use_default_launcher and prepared_out is not None:
+                            admitted_command, env = prepared_out
+                            launch_result = sessions.mux_new_session(fresh.worktree_id, fresh.worktree_path, admitted_command, env)
+                        else:
+                            launch_result = launcher(config, fresh, head_id)
+                    except Exception as exc:
+                        return {**recheck, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": f"launch_uncertain:{exc}"}
+                break
+            except TimeoutError:
+                return {**decision, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": "lifecycle_fence_timeout"}
+            except ValueError as exc:
+                return {**decision, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": f"lifecycle_fence_refused:{exc}"}
         # Release parent launch_fence BEFORE confirming native startup so the
         # deferred setup/admission child inside the new pane can acquire
         # launch_admission.guard() without colliding with this caller.
+        assert isinstance(head_id, str)
         if launch_result.get("ok") is True and launch_result.get("created") is not False:
             if confirm_native_start is not None:
                 confirmed, confirm_reason = confirm_native_start(recheck["mux_session"], head_id)
@@ -661,6 +654,8 @@ class ResidentPsmuxResumeRestorer:
         self._pending_settle_until: float = 0.0
         self._pending_queue: list[LiveMuxSnapshot] = []
         self._post_resume_unresolved: set[str] = set()
+        self._busy_retries: dict[tuple[str, int], int] = {}
+        self._retry_not_before: dict[str, float] = {}
 
     def observe_live_mux(
         self,
@@ -825,6 +820,8 @@ class ResidentPsmuxResumeRestorer:
                 self._last_sleep_bias = bias
                 self._pending_epoch = bias
                 self._pending_settle_until = now + self._settle_delay_s
+                self._busy_retries.clear()
+                self._retry_not_before.clear()
                 self._pending_queue = [
                     snap for snap in self._tracked_live.values()
                     if max(0.0, (now - snap.observed_at) - sleep_delta_s) <= _MAX_SNAPSHOT_AGE_S
@@ -837,7 +834,14 @@ class ResidentPsmuxResumeRestorer:
             return None
         if now < self._pending_settle_until:
             return None
-        snapshot = self._pending_queue.pop(0)
+        ready_idx = next(
+            (i for i, snap in enumerate(self._pending_queue) if now >= self._retry_not_before.get(snap.worktree_id, 0.0)),
+            None,
+        )
+        if ready_idx is None:
+            return None
+        snapshot = self._pending_queue.pop(ready_idx)
+        self._retry_not_before.pop(snapshot.worktree_id, None)
         epoch = self._pending_epoch
         if not self._pending_queue:
             self._pending_epoch = None
@@ -852,13 +856,17 @@ class ResidentPsmuxResumeRestorer:
         """True while a post-resume recovery queue is settling or pending."""
         return bool(self._pending_epoch is not None and self._pending_queue)
 
-    def requeue_candidate(self, due: DueRestoreCandidate) -> None:
-        """Return a governance-deferred candidate to the front of the queue."""
+    def requeue_candidate(self, due: DueRestoreCandidate, *, delay_s: float = 0.0) -> None:
+        """Return a deferred/busy candidate with per-candidate backoff so ready peers proceed."""
         if not any(item.worktree_id == due.snapshot.worktree_id for item in self._pending_queue):
-            self._pending_queue.insert(0, due.snapshot)
+            self._pending_queue.append(due.snapshot) if delay_s > 0 else self._pending_queue.insert(0, due.snapshot)
         if self._pending_epoch is None or self._pending_epoch < due.resume_epoch:
             self._pending_epoch = due.resume_epoch
-        self._pending_settle_until = 0.0
+        if delay_s > 0:
+            self._retry_not_before[due.snapshot.worktree_id] = self._clock() + delay_s
+        else:
+            self._retry_not_before.pop(due.snapshot.worktree_id, None)
+            self._pending_settle_until = 0.0
 
     def execute_candidate(self, due: DueRestoreCandidate) -> dict[str, Any] | None:
         """Run probes, fencing, and launch OUTSIDE state_lock with explicit project context."""
@@ -871,9 +879,22 @@ class ResidentPsmuxResumeRestorer:
                 snapshot=due.snapshot,
                 managed_mux_live=due.managed_mux_live,
                 receipts=self._receipts,
+                allow_dead_pane_recovery=False,
             )
-            if isinstance(outcome, dict) and outcome.get("restored") is True:
-                self._post_resume_unresolved.discard(due.snapshot.worktree_id)
+            key = (due.snapshot.worktree_id, due.resume_epoch)
+            if isinstance(outcome, dict) and outcome.get("reason") == "launch_admission_busy":
+                attempts = self._busy_retries.get(key, 0) + 1
+                self._busy_retries[key] = attempts
+                if attempts <= 3:
+                    self.requeue_candidate(due, delay_s=2.0)
+                else:
+                    self._busy_retries.pop(key, None)
+                    self._retry_not_before.pop(due.snapshot.worktree_id, None)
+            else:
+                self._busy_retries.pop(key, None)
+                self._retry_not_before.pop(due.snapshot.worktree_id, None)
+                if isinstance(outcome, dict) and outcome.get("restored") is True:
+                    self._post_resume_unresolved.discard(due.snapshot.worktree_id)
             return outcome
         except Exception:
             return None
