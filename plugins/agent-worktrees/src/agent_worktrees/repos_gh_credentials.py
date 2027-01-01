@@ -18,7 +18,7 @@ def environment(target: str) -> dict[str, str]:
         raise ValueError("Repository-scoped GitHub access requires a configured account")
     selected = SelectedGitHubAccount(
         "github.com", selection.login, target,
-        budget=OwnedExecutionBudget.from_timeout(18, cleanup_reserve=2),
+        budget=OwnedExecutionBudget.from_timeout(45, cleanup_reserve=5),
         checkpoint=lambda: None,
     )
     return selected.verified_environment()

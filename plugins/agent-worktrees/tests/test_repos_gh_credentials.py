@@ -189,3 +189,55 @@ def test_provider_and_fork_adapters_translate_ambiguous_account_to_provider_erro
         fork_pr._resolve_fork_credential("example/repository", prcfg)
 
 
+def test_repos_gh_credentials_environment_honors_45s_budget_and_5s_cleanup_reserve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(shutil, "which", lambda _name: "fixture-gh")
+    monkeypatch.setattr(
+        repos_gh_credentials, "account_selection",
+        lambda _target: AccountSelection("account-x", True),
+    )
+
+    observed_timeouts: list[float] = []
+    observed_reserves: list[float] = []
+
+    def capture_slow(command: list[str], **options: Any) -> SimpleNamespace:
+        budget = options["budget"]
+        observed_timeouts.append(options["timeout"])
+        observed_reserves.append(round(budget.deadline - budget.execution_deadline, 6))
+        if command[1:3] == ["auth", "token"]:
+            # Exceeds former 18s budget (16s execution) but stays inside new 40s execution window.
+            now[0] += 22.0
+            return SimpleNamespace(returncode=0, stdout="tok-45s\n")
+        return SimpleNamespace(returncode=0, stdout="HTTP/2 200\n\n" + json.dumps({"login": "account-x"}))
+
+    monkeypatch.setattr(observation, "run_caller_owned", capture_slow)
+    env = repos_gh_credentials.environment("example/repository")
+    assert env["GH_TOKEN"] == "tok-45s"
+    assert observed_timeouts == [40.0, 18.0]
+    assert observed_reserves == [5.0, 5.0]
+
+    # Reaching the 40s execution deadline refuses identity capture while preserving the 5s reserve.
+    now[0] = 2000.0
+    identity_called = False
+
+    def capture_expired(command: list[str], **_options: Any) -> SimpleNamespace:
+        nonlocal identity_called
+        if command[1:3] == ["auth", "token"]:
+            now[0] += 40.0
+            return SimpleNamespace(returncode=0, stdout="tok-45s\n")
+        identity_called = True
+        return SimpleNamespace(returncode=0, stdout="HTTP/2 200\n\n" + json.dumps({"login": "account-x"}))
+
+    monkeypatch.setattr(observation, "run_caller_owned", capture_expired)
+    with pytest.raises(github_credentials.CredentialObservationError) as excinfo:
+        repos_gh_credentials.environment("example/repository")
+    assert excinfo.value.stage == "identity"
+    assert excinfo.value.code == "timeout"
+    assert not identity_called
+
+

@@ -560,14 +560,50 @@ def _prune_stale_target(
 
 
 def _sync_tree_in_place(
-    src: Path | tuple[set[Path], dict[Path, tuple[bytes, bool]]],
+    src: Path | tuple[set[Path], dict[Path, tuple[bytes, bool]]] | tuple[set[Path], dict[Path, tuple[bytes, bool]], list[Path]],
     dst: Path, *, deadline: float | None = None,
 ) -> None:
-    """Mirror ``src`` (directory or in-memory tar entries) over ``dst`` atomically and durably."""
+    """Mirror ``src`` (directory, full tar entries, or incremental diff) over ``dst``."""
     if isinstance(src, tuple):
-        src_dirs, files = src
+        src_dirs, files = src[0], src[1]
+        deleted = src[2] if len(src) == 3 else None
         _ensure_directory(dst, deadline=deadline)
         resolved_dst = dst.resolve()
+        if deleted is not None:
+            for rel_del in deleted:
+                if rel_del in files or rel_del in src_dirs:
+                    continue
+                out_del = resolved_dst / rel_del
+                if not Path(os.path.normpath(out_del)).is_relative_to(resolved_dst):
+                    raise ValueError(f"Diff path escapes main-marketplace target: {rel_del!r}")
+                anc = resolved_dst
+                skip_del = False
+                for part in rel_del.parts[:-1]:
+                    anc = anc / part
+                    try:
+                        ai = anc.lstat()
+                    except FileNotFoundError:
+                        skip_del = True; break
+                    if stat.S_ISLNK(ai.st_mode) or (getattr(ai, "st_file_attributes", 0) or 0) & 0x400:
+                        raise ValueError(f"main-marketplace deletion traverses linked path: {anc}")
+                    if not stat.S_ISDIR(ai.st_mode):
+                        skip_del = True; break
+                if skip_del:
+                    continue
+                _ordinary(out_del.parent)
+                if os.path.lexists(out_del):
+                    if out_del.is_dir() and not out_del.is_symlink():
+                        _rmtree_with_retry(out_del, deadline=deadline)
+                    else:
+                        _unlink_with_retry(out_del, deadline=deadline)
+                parent = out_del.parent
+                while parent != resolved_dst and parent.is_relative_to(resolved_dst):
+                    _ordinary(parent)
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
         for rel_dir in sorted(src_dirs, key=lambda p: len(p.parts)):
             out_dir = resolved_dst / rel_dir
             if not Path(os.path.normpath(out_dir)).is_relative_to(resolved_dst):
@@ -584,7 +620,8 @@ def _sync_tree_in_place(
             lambda item, cancel: _sync_one_bytes(item[0], item[1], item[2], deadline=deadline, cancel=cancel),
             deadline=deadline,
         )
-        _prune_stale_target(dst, src_dirs, set(files), deadline=deadline)
+        if deleted is None:
+            _prune_stale_target(dst, src_dirs, set(files), deadline=deadline)
         return
     src_files: set[Path] = set()
     src_dirs = set()
@@ -622,6 +659,101 @@ def _git_tree(checkout: Path, commit: str, *, deadline: float | None = None) -> 
     return tree
 
 
+_MAX_INCREMENTAL_FILES = 500
+
+
+def _try_incremental_diff(
+    checkout: Path, target: Path, state_path: Path, commit: str, *, deadline: float | None = None,
+) -> tuple[str, str, set[Path], dict[Path, tuple[bytes, bool]], list[Path]] | None:
+    if (
+        not target.is_dir() or target.is_symlink()
+        or os.path.lexists(target / IN_PROGRESS_MARKER_NAME) or os.path.lexists(target / ".changefiles")
+        or not (target / ".github/plugin/marketplace.json").is_file()
+        or not (target / promoted_footprint.PIPELINE_STATE_PATH).is_file()
+    ):
+        return None
+    prev = _read_state(state_path)
+    pc, pt = (prev.get("commit"), prev.get("tree")) if prev else (None, None)
+    if not isinstance(pc, str) or not _SHA40.fullmatch(pc) or not isinstance(pt, str) or not _SHA40.fullmatch(pt):
+        return None
+    try:
+        if _git_tree(checkout, pc, deadline=deadline) != pt:
+            return None
+    except (RuntimeError, ValueError):
+        return None
+    attr_diff = _run_git(checkout, ["diff", "--name-only", "-z", pc, commit, "--", ":(glob)**/.gitattributes"], cap=30.0, deadline=deadline)
+    attr_grep = _run_git(checkout, ["grep", "-q", "-E", "export-(ignore|subst)", commit, "--", ":(glob)**/.gitattributes"], cap=30.0, deadline=deadline)
+    if attr_diff.returncode or bytes(attr_diff.stdout) or attr_grep.returncode != 1:
+        return None
+    dr = _run_git(checkout, ["diff", "--name-status", "--no-renames", "-z", pc, commit, "--", *_ARCHIVE_PATHS], cap=60.0, deadline=deadline)
+    if dr.returncode:
+        return None
+    raw_d = bytes(dr.stdout)
+    toks = raw_d[:-1].split(b"\0") if raw_d.endswith(b"\0") else (raw_d.split(b"\0") if raw_d else [])
+    if len(toks) % 2:
+        return None
+    upd: list[str] = []
+    dels: list[Path] = []
+    for i in range(0, len(toks), 2):
+        st, rp = toks[i].decode("utf-8", "replace"), toks[i + 1].decode("utf-8", "replace")
+        px = PurePosixPath(rp)
+        if st not in {"A", "M", "D", "T"} or "\\" in rp or "\0" in rp or px.is_absolute() or any(p in {"", ".", ".."} or ":" in p for p in px.parts):
+            return None
+        (dels.append(Path(*px.parts)) if st == "D" else upd.append(rp))
+    if len(upd) > _MAX_INCREMENTAL_FILES or sum(len(p) + 3 for p in upd) > 20000:
+        return None
+    lr = _run_git(checkout, ["ls-tree", "-r", "--name-only", "-z", commit, "--", *_ARCHIVE_PATHS], cap=60.0, deadline=deadline)
+    mr = _run_git(checkout, ["show", f"{commit}:.github/plugin/marketplace.json"], cap=30.0, deadline=deadline)
+    if lr.returncode or mr.returncode:
+        return None
+    td: set[Path] = set()
+    tf: dict[Path, tuple[bytes, bool]] = {Path(".github/plugin/marketplace.json"): (bytes(mr.stdout), False)}
+    dk: set[str] = set()
+    fk: set[str] = set()
+    for raw in bytes(lr.stdout).split(b"\0"):
+        if not raw:
+            continue
+        rs = raw.decode("utf-8", "replace")
+        p = Path(*PurePosixPath(rs).parts)
+        for par in p.parents:
+            if par != Path("."):
+                pk = par.as_posix().casefold()
+                if pk in fk:
+                    raise ValueError(f"Conflicting path in main-marketplace tree: {rs!r}")
+                dk.add(pk); td.add(par)
+        k = p.as_posix().casefold()
+        if k in dk or k in fk:
+            raise ValueError(f"Conflicting path in main-marketplace tree: {rs!r}")
+        fk.add(k)
+        if p.name == "plugin.json":
+            tf[p] = (b"{}", False)
+    _validate_marketplace_entries(td, tf)
+    upd_set = set(upd)
+    for mp in tf:
+        if mp.as_posix() in upd_set:
+            continue
+        try:
+            mi = (target / mp).lstat()
+        except OSError:
+            return None
+        if not stat.S_ISREG(mi.st_mode) or (getattr(mi, "st_file_attributes", 0) or 0) & 0x400:
+            return None
+    if not upd:
+        return pc, pt, set(), {}, dels
+    try:
+        ar = _run_git(checkout, ["archive", "--format=tar", commit, "--", *upd], cap=120.0, deadline=deadline)
+    except OSError as exc:
+        if exc.errno == errno.E2BIG or getattr(exc, "winerror", None) == 206:
+            return None
+        raise
+    if ar.returncode:
+        return None
+    cd, cf = _parse_tar_entries(bytes(ar.stdout))
+    if any(Path(*PurePosixPath(rp).parts) not in cf for rp in upd):
+        return None
+    return pc, pt, cd, cf, dels
+
+
 def _sync_main_marketplace_commit(
     checkout: Path,
     commit: str,
@@ -653,57 +785,81 @@ def _sync_main_marketplace_commit(
     dev_head = provenance["pipeline_state"]["last_promotion"]["dev_head"]
 
     root.mkdir(parents=True, exist_ok=True)
-    archive = _git_archive(checkout, commit, deadline=deadline)
-    src_dirs, src_files = _parse_tar_entries(archive)
-    _validate_marketplace_entries(src_dirs, src_files)
+    inc_plan = _try_incremental_diff(checkout, target, state_path, commit, deadline=deadline)
+    archive: bytes | None = None
+    full_entries: tuple[set[Path], dict[Path, tuple[bytes, bool]]] | None = None
     staging: Path | None = None
     try:
-        with _exclusive_lock(root / MAIN_MARKETPLACE_LOCK_NAME, timeout=lock_timeout, deadline=deadline):
-            if _is_current(target, state_path, commit, tree):
-                return target
-            marker_path = target / IN_PROGRESS_MARKER_NAME
-            in_place = os.path.lexists(target)
-            if not in_place:
-                staging = root / f".main-marketplace-staging-{uuid.uuid4().hex}"
-                staging.mkdir(parents=True, exist_ok=False)
-                _safe_extract_tar(archive, staging)
-                promoted_footprint._validate_marketplace_directory(staging, content_root=staging)
-                staging.rename(target)
-            else:
-                if not target.is_dir() or target.is_symlink():
-                    raise ValueError(f"main-marketplace target is not an ordinary directory: {target}")
-                _ordinary(marker_path)
-                if os.path.lexists(marker_path) and marker_path.is_dir():
-                    _rmtree_with_retry(marker_path, deadline=deadline)
-                marker_doc = {
-                    "schema": MAIN_MARKETPLACE_SCHEMA,
-                    "version": MAIN_MARKETPLACE_VERSION,
-                    "commit": commit,
-                    "tree": tree,
-                    "started_at": datetime.now(timezone.utc).isoformat(),
-                }
-                _write_atomic(
-                    marker_path,
-                    (json.dumps(marker_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-                    deadline=deadline,
-                )
-                _sync_tree_in_place((src_dirs, src_files), target, deadline=deadline)
-            state_doc = {
-                "schema": MAIN_MARKETPLACE_SCHEMA,
-                "version": MAIN_MARKETPLACE_VERSION,
-                "commit": commit,
-                "tree": tree,
-                "dev_head": dev_head,
-                "path": str(target.resolve()),
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-            _write_atomic(
-                state_path,
-                (json.dumps(state_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-                deadline=deadline,
-            )
-            if in_place:
-                _unlink_with_retry(marker_path, deadline=deadline)
+        for _ in range(2):
+            if inc_plan is None and full_entries is None:
+                archive = _git_archive(checkout, commit, deadline=deadline)
+                full_entries = _parse_tar_entries(archive)
+                _validate_marketplace_entries(full_entries[0], full_entries[1])
+            retry_full = False
+            with _exclusive_lock(root / MAIN_MARKETPLACE_LOCK_NAME, timeout=lock_timeout, deadline=deadline):
+                if _is_current(target, state_path, commit, tree):
+                    return target
+                marker_path = target / IN_PROGRESS_MARKER_NAME
+                in_place = os.path.lexists(target)
+                if not in_place:
+                    if archive is None:
+                        inc_plan, retry_full = None, True
+                    else:
+                        staging = root / f".main-marketplace-staging-{uuid.uuid4().hex}"
+                        staging.mkdir(parents=True, exist_ok=False)
+                        _safe_extract_tar(archive, staging)
+                        promoted_footprint._validate_marketplace_directory(staging, content_root=staging)
+                        staging.rename(target)
+                else:
+                    if not target.is_dir() or target.is_symlink():
+                        raise ValueError(f"main-marketplace target is not an ordinary directory: {target}")
+                    _ordinary(marker_path)
+                    if inc_plan is not None:
+                        locked_state = _read_state(state_path)
+                        if (
+                            os.path.lexists(marker_path) or locked_state is None
+                            or locked_state.get("commit") != inc_plan[0]
+                            or locked_state.get("tree") != inc_plan[1]
+                        ):
+                            inc_plan, retry_full = None, True
+                    if not retry_full:
+                        if os.path.lexists(marker_path) and marker_path.is_dir():
+                            _rmtree_with_retry(marker_path, deadline=deadline)
+                        marker_doc = {
+                            "schema": MAIN_MARKETPLACE_SCHEMA,
+                            "version": MAIN_MARKETPLACE_VERSION,
+                            "commit": commit,
+                            "tree": tree,
+                            "started_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                        _write_atomic(
+                            marker_path,
+                            (json.dumps(marker_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                            deadline=deadline,
+                        )
+                        if inc_plan is not None:
+                            _sync_tree_in_place((inc_plan[2], inc_plan[3], inc_plan[4]), target, deadline=deadline)
+                        else:
+                            assert full_entries is not None
+                            _sync_tree_in_place(full_entries, target, deadline=deadline)
+                if not retry_full:
+                    state_doc = {
+                        "schema": MAIN_MARKETPLACE_SCHEMA,
+                        "version": MAIN_MARKETPLACE_VERSION,
+                        "commit": commit,
+                        "tree": tree,
+                        "dev_head": dev_head,
+                        "path": str(target.resolve()),
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                    _write_atomic(
+                        state_path,
+                        (json.dumps(state_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                        deadline=deadline,
+                    )
+                    if in_place:
+                        _unlink_with_retry(marker_path, deadline=deadline)
+                    return target
     finally:
         if staging is not None and staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
