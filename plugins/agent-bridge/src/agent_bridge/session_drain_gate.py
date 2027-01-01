@@ -15,6 +15,10 @@ if TYPE_CHECKING:
     from .session_manager import SessionManager
 
 
+def drain_gate_changed() -> dict[str, Any]:
+    return {"drained": False, "clean": False, "forced": False, "reason": "drain_gate_changed"}
+
+
 class _SessionDrainGateMixin:
     _draining: bool
     _draining_since: float | None
@@ -44,6 +48,9 @@ class _SessionDrainGateMixin:
     @property
     def drain_gate_revision(self) -> int:
         return getattr(self, "_drain_gate_revision", 0)
+
+    def ordinary_drain_gate_matches(self, revision: int) -> bool:
+        return self._draining and not self._drain_private and self.drain_gate_revision == revision
 
     def set_draining(
         self, value: bool, *, reason: str | None = None, source: str | None = None,

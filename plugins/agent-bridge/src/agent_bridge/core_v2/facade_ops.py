@@ -644,6 +644,8 @@ class _FacadeOpsMixin:
         exclude_session_id: str | None = None,
     ) -> dict[str, Any]:
         """Open the reversible drain gate across v2 and legacy without closing stores."""
+        from agent_bridge.session_drain_gate import drain_gate_changed
+
         facade = cast("CoreV2SessionFacade", self)
         if refusal := facade._graceful_retirement_refusal():
             return refusal
@@ -654,14 +656,14 @@ class _FacadeOpsMixin:
         deadline = time.monotonic() + max(0.0, float(timeout))
 
         set_draining = getattr(facade._legacy, "set_draining", None)
-        owned_gate = None
+        owned_gate = expected_gate = None
         if callable(set_draining):
             with contextlib.suppress(Exception):
                 prior = getattr(facade._legacy, "drain_gate_revision", None)
                 set_draining(True, reason=reason, source=source)
-                current = getattr(facade._legacy, "drain_gate_revision", None)
-                if current != prior:
-                    owned_gate = current
+                expected_gate = getattr(facade._legacy, "drain_gate_revision", None)
+                if expected_gate != prior:
+                    owned_gate = expected_gate
 
         v2_preserved: list[str] = []
         if cancel_mode:
@@ -692,6 +694,7 @@ class _FacadeOpsMixin:
             legacy_result, legacy_error = await refresh_legacy_drain_result(
                 legacy_drain, legacy_result, remaining_timeout=timeout,
                 poll=poll, force=force, reason=reason, source=source, exclude_session_id=exclude_session_id,
+                gate_revision=expected_gate,
             )
 
         sleep_step = max(0.01, min(float(poll), 0.25))
@@ -707,6 +710,7 @@ class _FacadeOpsMixin:
             legacy_result, refresh_err = await refresh_legacy_drain_result(
                 legacy_drain, legacy_result, remaining_timeout=deadline - time.monotonic(),
                 poll=poll, force=force, reason=reason, source=source, exclude_session_id=exclude_session_id,
+                gate_revision=expected_gate,
             )
             legacy_error = refresh_err if refresh_err is not None else legacy_error
         v2_still_busy = await facade._v2_running_session_ids_async(exclude_session_id=exclude_session_id) if cancel_mode else []
@@ -729,9 +733,11 @@ class _FacadeOpsMixin:
         if v2_error is not None:
             raise v2_error
         if refusal := facade._graceful_retirement_refusal():
-            if owned_gate is not None and getattr(facade._legacy, "drain_gate_revision", None) == owned_gate:
+            if owned_gate is not None and facade._legacy.ordinary_drain_gate_matches(owned_gate):
                 facade.set_draining(False, source="exact-end-retirement-refusal")
             return refusal
+        if expected_gate is not None and not facade._legacy.ordinary_drain_gate_matches(expected_gate):
+            return drain_gate_changed()
         return legacy_result
 
     def has_v2_sessions(self) -> bool:

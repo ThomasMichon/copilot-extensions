@@ -385,9 +385,14 @@ async def refresh_legacy_drain_result(
     reason: str | None,
     source: str,
     exclude_session_id: str | None,
+    gate_revision: int | None = None,
 ) -> tuple[dict[str, Any], Exception | None]:
     """Re-run legacy ``drain`` after an in-flight legacy start settles during the wait."""
     try:
+        gate = (
+            {"gate_revision": gate_revision}
+            if gate_revision is not None and "gate_revision" in inspect.signature(legacy_drain).parameters else {}
+        )
         raw_res = await legacy_drain(
             timeout=max(0.0, remaining_timeout),
             poll=poll,
@@ -395,6 +400,7 @@ async def refresh_legacy_drain_result(
             reason=reason,
             source=source,
             exclude_session_id=exclude_session_id,
+            **gate,
         )
         if isinstance(raw_res, dict):
             return dict(raw_res), None

@@ -161,6 +161,83 @@ async def test_late_drain_refusal_restores_only_the_gate_opened_by_that_request(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prior_gate", [False, True])
+async def test_real_legacy_drain_does_not_reopen_gate_after_release_in_v2_wait(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    monkeypatch: pytest.MonkeyPatch, prior_gate: bool,
+) -> None:
+    facade, db = reopen_facade(_FakeTransport())
+    legacy = facade.legacy_manager
+    blocks = False
+
+    async def release_during_v2(**_kwargs: Any) -> list[str]:
+        nonlocal blocks
+        assert legacy.is_draining
+        legacy.set_draining(False, source="watchdog-auto-release")
+        blocks = True
+        return []
+
+    monkeypatch.setattr(facade, "exact_end_cutover_blocked", lambda: blocks)
+    monkeypatch.setattr(facade, "_v2_running_session_ids_async", release_during_v2)
+    monkeypatch.setattr(legacy, "graceful_cancel_for_redeploy", AsyncMock())
+    try:
+        if prior_gate:
+            legacy.set_draining(True, source="earlier-request")
+        result = await facade.drain(timeout=0)
+        assert result["reason"] == "exact_end_retirement_pending"
+        assert not legacy.is_draining
+    finally:
+        legacy.set_draining(False)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_drain_refuses_success_after_gate_owner_rolls_back(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    facade, db = reopen_facade(_FakeTransport())
+    legacy = facade.legacy_manager
+    entered, other_entered, leave_owner, leave_other = (asyncio.Event() for _ in range(4))
+    owner: asyncio.Task[Any] | None = None
+    other: asyncio.Task[Any] | None = None
+    blocked = False
+
+    async def graceful(**_kwargs: Any) -> dict[str, Any]:
+        if asyncio.current_task() is owner:
+            entered.set()
+            await leave_owner.wait()
+        else:
+            other_entered.set()
+            await leave_other.wait()
+        return {}
+
+    monkeypatch.setattr(legacy, "graceful_cancel_for_redeploy", graceful)
+    monkeypatch.setattr(facade, "exact_end_cutover_blocked", lambda: blocked and asyncio.current_task() is owner)
+    try:
+        owner = asyncio.create_task(facade.drain(timeout=0))
+        await asyncio.wait_for(entered.wait(), 2)
+        other = asyncio.create_task(facade.drain(timeout=0))
+        await asyncio.wait_for(other_entered.wait(), 2)
+        blocked = True
+        leave_owner.set()
+        assert (await asyncio.wait_for(owner, 2))["reason"] == "exact_end_retirement_pending"
+        assert not legacy.is_draining
+        leave_other.set()
+        result = await asyncio.wait_for(other, 2)
+        assert result["drained"] is False and result["reason"] == "drain_gate_changed"
+        assert not legacy.is_draining
+    finally:
+        leave_owner.set()
+        leave_other.set()
+        await asyncio.gather(*(task for task in (owner, other) if task is not None), return_exceptions=True)
+        legacy.set_draining(False)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_child_exit_keeps_pending_exact_end_and_queue_until_receipt_settles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

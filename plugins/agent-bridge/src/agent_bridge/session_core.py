@@ -33,7 +33,7 @@ from .session_manager import (
 )
 from .transport import SpawnTarget
 from .turn_admission import drop_unsent_turn
-from .session_drain_gate import _SessionDrainGateMixin
+from .session_drain_gate import _SessionDrainGateMixin, drain_gate_changed
 
 if TYPE_CHECKING:
     from .session_manager import SessionManager
@@ -529,27 +529,14 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         reason: str | None = None,
         source: str = "drain-endpoint",
         exclude_session_id: str | None = None,
+        gate_revision: int | None = None,
     ) -> dict[str, Any]:
-        """Open the drain gate and wait for in-flight work to settle.
+        """Refuse new work and await busy sessions while the same drain gate remains active.
 
-        Refuses new sessions/turns immediately, then blocks until no session is
-        busy (see busy_sessions) or ``timeout`` seconds elapse. The OS service
-        manager (systemd ExecStop / the Windows pre-stop hook) and the cutover
-        orchestrator call this *before* the process exits so an active turn is
-        never hard-killed. Returns a summary; ``drained`` is False on timeout
-        unless ``force`` is set (the caller accepts interrupting the laggards).
-
-        In **Session-Host mode** the drain is *assertive*: it first
-        graceful-cancels in-flight turns (ACP ``session/cancel`` + a
-        ``resume_on_reattach`` flag), bounded by ``graceful_cancel_settle_seconds``,
-        so a redeploy never blocks the full ``timeout`` on a long turn and a
-        session updating its own bridge (``exclude_session_id``) is spared.
-
-        ``source``/``reason`` are recorded for observability (#1757). Note the
-        gate stays open after this returns (the successor retires this daemon);
-        the watchdog armed here auto-releases it if that handoff never lands.
-        Teardown (stop/end) stays permitted throughout -- it is what lets the
-        busy sessions this loop waits on settle (#1755).
+        A supplied ``gate_revision`` joins the facade's transition without reopening it.
+        Default redeploy preserves Host-backed turns; opt-in cancellation is bounded.
+        Teardown remains available, and ``force`` permits busy work, not a released gate.
+        The gate remains set on success until retirement or the ordinary watchdog.
         """
         self = cast("SessionManager", self)
         import asyncio as _asyncio
@@ -558,7 +545,11 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             from .session_cold_drain import refuse_graceful
 
             return refuse_graceful(self, timeout)
-        self.set_draining(True, reason=reason, source=source)
+        if gate_revision is None:
+            self.set_draining(True, reason=reason, source=source)
+            gate_revision = self.drain_gate_revision
+        if not self.ordinary_drain_gate_matches(gate_revision):
+            return drain_gate_changed()
         await self.graceful_cancel_for_redeploy(
             exclude_session_id=exclude_session_id,
         )
@@ -583,11 +574,20 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             if preserved else "",
             timeout, " (force)" if force else "",
         )
-        while (bool(busy) or bool(getattr(self, "_active_acquisitions", 0))) and time.monotonic() < deadline:
+        while (
+            (bool(busy) or bool(getattr(self, "_active_acquisitions", 0))) and time.monotonic() < deadline
+            and self.ordinary_drain_gate_matches(gate_revision)
+        ):
             await _asyncio.sleep(poll)
             busy = [s for s in self.busy_sessions()
                     if s != exclude_session_id and s not in preserved]
 
+        if getattr(self, "_cold_drain_entered", False):
+            from .session_cold_drain import refuse_graceful
+
+            return refuse_graceful(self, timeout)
+        if not self.ordinary_drain_gate_matches(gate_revision):
+            return drain_gate_changed()
         drained = not busy and not getattr(self, "_active_acquisitions", 0)
         if drained:
             log.info(
@@ -605,10 +605,6 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                 "Drain timed out after %.0fs; %d session(s) still busy: %s",
                 timeout, len(busy), ", ".join(busy),
             )
-        if getattr(self, "_cold_drain_entered", False):
-            from .session_cold_drain import refuse_graceful
-
-            return refuse_graceful(self, timeout)
         return {
             "drained": drained or force,
             "clean": drained,
