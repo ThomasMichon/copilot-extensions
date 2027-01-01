@@ -125,7 +125,10 @@ class _FacadePromptsMixin:
             if isinstance(result, dict) and result.get("stop_reason")
             else "end_turn"
         )
-        if not any(evt.event == "turn_complete" for evt in emitted_during_turn):
+        if not any(
+            evt.event == "turn_complete" and not evt.data.get("untracked")
+            for evt in emitted_during_turn
+        ):
             event_log.append(
                 "turn_complete",
                 {"turn_index": turn_index, "stop_reason": stop_reason},
@@ -349,6 +352,11 @@ class _FacadePromptsMixin:
             from agent_bridge.session_manager import DaemonDrainingError
 
             raise DaemonDrainingError("turn")
+        driver = getattr(actor, "driver", None)
+        driver_client = getattr(driver, "acp_client", None) if driver is not None else None
+        cancel_ooo = getattr(driver_client, "_cancel_out_of_turn", None)
+        if callable(cancel_ooo):
+            cancel_ooo()
         p_hash = canonical_payload_hash({"prompt": prompt})
         turn_index, is_new = facade._registry.allocate_turn_index(
             session_id,

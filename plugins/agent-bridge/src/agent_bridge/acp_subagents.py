@@ -194,10 +194,12 @@ class SubagentAttribution:
         emit: Callable[[str, dict[str, Any]], None],
         accepting: Callable[[], bool],
         session_id: Callable[[], str | None],
+        on_root_idle: Callable[[], None] | None = None,
     ) -> None:
         self._emit = emit
         self._accepting = accepting
         self._session_id = session_id
+        self._on_root_idle = on_root_idle
         # agent_id -> launching ``task`` tool_call_id.
         self.subagents: dict[str, str | None] = {}
         # sub-agent tool_call_id -> (agent_id, parent_tool_call_id).
@@ -369,9 +371,12 @@ class SubagentAttribution:
                 self.native_turn_active = True
                 self._emit("native_turn_started", {})
         elif event_type in {"assistant.turn_end", "session.idle"}:
-            if agent_id is None and parent is None and self.native_turn_active:
-                self.native_turn_active = False
-                self._emit("native_turn_ended", {"reason": event_type})
+            if agent_id is None and parent is None:
+                if self.native_turn_active:
+                    self.native_turn_active = False
+                    self._emit("native_turn_ended", {"reason": event_type})
+                if event_type == "session.idle" and self._on_root_idle is not None:
+                    self._on_root_idle()
         elif event_type == "assistant.message":
             self._close_text_run("message", data.get("content"), agent_id, parent)
         elif event_type == "assistant.reasoning":

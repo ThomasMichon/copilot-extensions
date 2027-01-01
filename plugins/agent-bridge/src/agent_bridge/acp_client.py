@@ -60,6 +60,10 @@ from .acp_preferences import (
 from .acp_continuation import IdleAcpTransport, idle_operation
 from .acp_host_streams import AcpHostStreamsMixin
 from .acp_prompts import AcpPromptMixin
+from .acp_turn_continuity import (
+    AcpTurnContinuityMixin, OutOfTurnTracker, UntrackedTurnRecord,
+    apply_initial_request_id, install_unmatched_response_observer,
+)
 from .privileged_plugins import lifecycle_rpc
 from .runtime_custody import RuntimeCustodyError
 
@@ -264,7 +268,7 @@ def resolve_acp_model_config(*, repo_root: str | os.PathLike[str] | None = None)
     return cfg
 
 
-class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, AcpPromptMixin):  # type: ignore[misc]
+class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, AcpPromptMixin, AcpTurnContinuityMixin):  # type: ignore[misc]
     """Wraps a single Copilot CLI subprocess running in ACP mode."""
 
     def _resolve_caller_preferences(self) -> dict[str, str]:
@@ -339,6 +343,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         self._subagent_attr = SubagentAttribution(
             self._emit, lambda: not (self._loading_session and self._suppress_replay),
             lambda: self._acp_session_id,
+            on_root_idle=self._on_root_native_idle,
         )
         self._prompt_error: str | None = None
         self._stop_reason: str | None = None
@@ -368,22 +373,11 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         # True only while awaiting a prompt turn result. Distinguishes a
         # real mid-turn crash from an idle/just-resumed process exit.
         self._prompt_in_flight = False
-        # Out-of-turn content bracketing (#2835). A copilot child can stream a
-        # second `agent_message` burst AFTER a turn's `prompt()` already
-        # returned (and the session-host wrote the terminal `idle`), leaving the
-        # durable event log ending on a bare content event with no closing
-        # boundary -- which wedges every consumer on "Responding..." forever.
-        # When content arrives while no turn is in flight, we re-bracket it:
-        # emit a synthetic `session_state_changed: running` before the first
-        # such event and, once the out-of-turn burst goes quiescent, a closing
-        # `session_state_changed: idle` -- so the log always settles while the
-        # (real) content is preserved rather than dropped.
-        self._out_of_turn_open = False
-        self._out_of_turn_settle_handle: asyncio.TimerHandle | None = None
-        self._out_of_turn_settle_delay = 2.0
-        # True while load_session replays conversation history. The replayed
-        # session/update notifications are already persisted, so suppress
-        # re-emitting them as fresh events.
+        # Out-of-turn content bracketing & untracked-run tracking (#2835).
+        self._out_of_turn = OutOfTurnTracker()
+        self._initial_request_id: int | None = None
+        self._on_untracked_turn: Callable[[UntrackedTurnRecord], int | None] | None = None
+        # True while load_session replays conversation history.
         self._loading_session = False
         # When False during a load, the replayed history is emitted as normal
         # events (resync rebuilds the log from the agent's authoritative
@@ -526,6 +520,13 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         client_impl = _BridgeClientImpl(self)
         if self._idle_transport is None:
             self._connection = ClientSideConnection(client_impl, input_stream, output_stream)
+            apply_initial_request_id(self._connection, self._initial_request_id)
+            self._initial_request_id = None
+            install_unmatched_response_observer(
+                self._connection,
+                is_loading=lambda: self._loading_session,
+                on_stale_response=self._on_stale_prompt_response,
+            )
         else:
             self._connection = ClientSideConnection(client_impl, self._idle_transport)
         self._subagent_attr.install_route(self._connection)
@@ -644,7 +645,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         if self._remote_transport is not None and not self._remote_can_load:
             raise PermissionError("Remote agent does not advertise session/load")
         self.current_requests.session_changed(None)
-        self._cancel_out_of_turn()
+        self._cancel_out_of_turn(reason="load")
         self._activity.complete_waiter_history = False
         self._subagent_attr.reset()
         self._loading_session = True
@@ -719,7 +720,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
 
         # Drop any pending out-of-turn settle timer so it can't fire after
         # teardown (it would touch a closed session's event log).
-        self._cancel_out_of_turn()
+        self._cancel_out_of_turn(reason="disconnect")
 
         # Cancel any parked ask_user elicitations so the agent's blocked
         # `elicitation/create` calls unwind instead of hanging on teardown.
@@ -761,69 +762,13 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             self._activity.native_turn_active = True
         elif event_type == "native_turn_ended":
             self._activity.native_turn_active = False
+        elif event_type in {"subagent_message", "subagent_thought"}:
+            self._on_subagent_text_attributed(event_type, data)
         if self._on_event:
             try:
                 self._on_event(event_type, data)
             except Exception:
                 log.warning("Event callback error for %s", event_type, exc_info=True)
-
-    # -- Out-of-turn content bracketing (#2835) ------------------------------
-
-    def _maybe_open_out_of_turn(self) -> None:
-        """Bracket content that arrives outside a prompt turn.
-
-        Content emitted while no turn is in flight (and not during a load
-        replay) is out-of-turn: the copilot child streamed more after
-        ``prompt()`` already returned. Left bare, the durable log ends on a
-        content event and every consumer stays wedged on "Responding...".
-        Open a synthetic ``running`` boundary before the first such event and
-        (re)arm a quiescence timer that closes it with a terminal ``idle`` once
-        the burst settles, so the log always reaches a terminal state.
-
-        A running event loop is required to schedule the deferred close; in
-        production ``_handle_session_update`` is always driven from the ACP
-        connection's async handler, so the loop is always present. (Without one
-        -- a synchronous unit-test driver -- bracketing is skipped: there is no
-        way to defer the close, and an immediate per-chunk open/close would be
-        noise.)
-        """
-        if self._prompt_in_flight or self._loading_session:
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        if not self._out_of_turn_open:
-            self._out_of_turn_open = True
-            self._emit("session_state_changed", {"status": "running"})
-        self._arm_out_of_turn_settle(loop)
-
-    def _arm_out_of_turn_settle(self, loop: asyncio.AbstractEventLoop) -> None:
-        """(Re)start the quiescence timer that closes an out-of-turn bracket."""
-        if self._out_of_turn_settle_handle is not None:
-            self._out_of_turn_settle_handle.cancel()
-        self._out_of_turn_settle_handle = loop.call_later(
-            self._out_of_turn_settle_delay, self._settle_out_of_turn,
-        )
-
-    def _settle_out_of_turn(self) -> None:
-        """Emit the closing terminal ``idle`` for an out-of-turn burst."""
-        self._out_of_turn_settle_handle = None
-        if self._out_of_turn_open:
-            self._out_of_turn_open = False
-            self._emit("session_state_changed", {"status": "idle"})
-
-    def _cancel_out_of_turn(self) -> None:
-        """Drop any pending out-of-turn bracket without emitting a boundary.
-
-        Used when a real turn starts: the new turn's own ``running``/terminal
-        events supersede a lingering out-of-turn bracket, so its closing
-        ``idle`` must not fire mid-turn.
-        """
-        if self._out_of_turn_settle_handle is not None:
-            self._out_of_turn_settle_handle.cancel()
-            self._out_of_turn_settle_handle = None
-        self._out_of_turn_open = False
 
     # -- Session update handling ---------------------------------------------
 
@@ -848,7 +793,11 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         elif isinstance(update, AgentMessageChunk):
             content = update.content
             if isinstance(content, TextContentBlock):
-                self._maybe_open_out_of_turn()
+                if not self._prompt_in_flight and not self._loading_session:
+                    self._out_of_turn.note_content(
+                        "message", content.text, emit=self._emit,
+                        on_fire=self._on_out_of_turn_timer,
+                    )
                 self._response_chunks.append(content.text)
                 self._subagent_attr.track_text("message", content.text)
                 self._emit("agent_message", {"text": content.text})
@@ -869,7 +818,11 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         elif isinstance(update, AgentThoughtChunk):
             content = update.content
             if isinstance(content, TextContentBlock):
-                self._maybe_open_out_of_turn()
+                if not self._prompt_in_flight and not self._loading_session:
+                    self._out_of_turn.note_content(
+                        "thought", content.text, emit=self._emit,
+                        on_fire=self._on_out_of_turn_timer,
+                    )
                 self._thought_chunks.append(content.text)
                 self._subagent_attr.track_text("thought", content.text)
                 self._emit("agent_thought", {"text": content.text})
@@ -896,12 +849,21 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             )
             self._tool_calls[update.tool_call_id] = tc
             self._activity.pending_tool_starts[tc.tool_call_id] = (tc.title, raw_input)
+            sub_fields = self._subagent_attr.tool_call_fields(update)
+            if (
+                not self._prompt_in_flight and not self._loading_session and not sub_fields
+                and (self._out_of_turn.open or self._subagent_attr.native_turn_active)
+            ):
+                self._out_of_turn.note_tool_start(
+                    tc.tool_call_id, title=tc.title, kind=tc.kind, status=tc.status,
+                    raw_input=raw_input, emit=self._emit, on_fire=self._on_out_of_turn_timer,
+                )
             self._emit("tool_call_start", {
                 "tool_call_id": tc.tool_call_id,
                 "title": tc.title,
                 "kind": tc.kind,
                 "raw_input": raw_input,
-                **self._subagent_attr.tool_call_fields(update),
+                **sub_fields,
             })
 
         elif isinstance(update, ToolCallProgress):
@@ -947,12 +909,24 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
                     progress_raw_input if progress_raw_input is not None else prev_in,
                 )
             raw_output = getattr(update, "raw_output", None) if terminal else None
+            sub_fields = self._subagent_attr.tool_call_fields(update, settled=terminal)
+            if (
+                not self._prompt_in_flight and not self._loading_session and not sub_fields
+                and (self._out_of_turn.open or self._subagent_attr.native_turn_active)
+            ):
+                self._out_of_turn.note_tool_progress(
+                    update.tool_call_id, status=status, terminal=terminal,
+                    title=progress_title if isinstance(progress_title, str) else None,
+                    raw_input=progress_raw_input,
+                    content=list(existing.content) if (terminal and existing) else None,
+                    emit=self._emit, on_fire=self._on_out_of_turn_timer,
+                )
             update_payload: dict[str, Any] = {
                 "tool_call_id": update.tool_call_id,
                 "status": status,
                 "content": list(existing.content) if (terminal and existing) else [],
                 "raw_output": raw_output,
-                **self._subagent_attr.tool_call_fields(update, settled=terminal),
+                **sub_fields,
             }
             if isinstance(progress_title, str) and progress_title:
                 update_payload["title"] = progress_title

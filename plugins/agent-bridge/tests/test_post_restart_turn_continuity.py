@@ -1,0 +1,709 @@
+"""Regression tests for post-restart resumed-session false cancellation and untracked activity."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from acp.schema import (
+    AgentMessageChunk,
+    ContentToolCallContent,
+    TextContentBlock,
+    ToolCallProgress,
+    ToolCallStart,
+)
+
+from agent_bridge.acp_agent import BridgeAgent
+from agent_bridge.acp_client import AcpClient
+from agent_bridge.acp_turn_continuity import (
+    MAX_SAFE_JS_INT,
+    OutOfTurnTracker,
+    UntrackedTurnRecord,
+    allocate_reattach_request_id,
+    persist_untracked_turn_legacy,
+    persist_untracked_turn_v2,
+    probe_host_next_request_id,
+)
+from agent_bridge.attention_wait import evaluate_owned_attention
+from agent_bridge.core_v2.actor_types import SessionState
+from agent_bridge.core_v2.session_view import SessionRegistryStore
+from agent_bridge.db import Database
+from agent_bridge.events import EventLog
+from agent_bridge.models import AttentionReason
+from agent_bridge.render import StreamRenderer
+from agent_bridge.result_snapshot import _latest_result, _TextBudget
+from agent_bridge.session_host.acp_adapter import open_acp_streams
+from agent_bridge.session_observations import _KINDS as OBSERVATION_KINDS
+from agent_remote_driver.session_host.client import SessionHostClient
+from agent_remote_driver.session_host.host import SessionHost
+
+
+def _msg(text: str) -> AgentMessageChunk:
+    return AgentMessageChunk(
+        session_update="agent_message_chunk",
+        content=TextContentBlock(type="text", text=text),
+    )
+
+
+class _ScriptedStdin:
+    """Minimal asyncio.StreamWriter-compatible stdin feeding JSON-RPC lines to _ScriptedChild."""
+
+    def __init__(self, on_line: Any) -> None:
+        self._buf = b""
+        self._on_line = on_line
+
+    def write(self, data: bytes) -> None:
+        self._buf += data
+        while b"\n" in self._buf:
+            line, self._buf = self._buf.split(b"\n", 1)
+            if line.strip():
+                self._on_line(line)
+
+    async def drain(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+class _ScriptedChild:
+    """In-memory ACP child process speaking NDJSON JSON-RPC over asyncio streams."""
+
+    def __init__(self) -> None:
+        self.pid: int | None = 42424
+        self._returncode: int | None = None
+        self._stdout_reader = asyncio.StreamReader(limit=1024 * 1024)
+        self.stdout: asyncio.StreamReader | None = self._stdout_reader
+        self.received: list[dict[str, Any]] = []
+        self._received_event = asyncio.Event()
+        self._done = asyncio.Event()
+        self.stdin: asyncio.StreamWriter | None = _ScriptedStdin(self._on_stdin_line)  # type: ignore[assignment]
+
+    async def start(self) -> None:
+        return None
+
+    def _on_stdin_line(self, line: bytes) -> None:
+        try:
+            msg = json.loads(line.decode("utf-8"))
+        except ValueError:
+            return
+        self.received.append(msg)
+        self._received_event.set()
+        if isinstance(msg, dict) and msg.get("method") == "initialize" and "id" in msg:
+            self.send_json({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"loadSession": True},
+                    "agentInfo": {"name": "scripted-copilot", "version": "1.0.0"},
+                },
+            })
+
+    def send_json(self, obj: dict[str, Any]) -> None:
+        self._stdout_reader.feed_data((json.dumps(obj) + "\n").encode("utf-8"))
+
+    async def wait_for_method(self, method: str, *, count: int = 1, timeout: float = 5.0) -> dict[str, Any]:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            matches = [m for m in self.received if isinstance(m, dict) and m.get("method") == method]
+            if len(matches) >= count:
+                return matches[count - 1]
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise TimeoutError(f"Did not observe {count}x {method!r}; got {self.received!r}")
+            self._received_event.clear()
+            await asyncio.wait_for(self._received_event.wait(), timeout=remaining)
+
+    @property
+    def returncode(self) -> int | None:
+        return self._returncode
+
+    def kill(self) -> None:
+        self._returncode = -9
+        self._done.set()
+        self._stdout_reader.feed_eof()
+
+    async def wait(self) -> int:
+        await self._done.wait()
+        return self._returncode or 0
+
+    async def aclose(self) -> None:
+        self._returncode = 0
+        self._done.set()
+        self._stdout_reader.feed_eof()
+
+
+@pytest.mark.asyncio
+async def test_reattach_seeds_host_request_id_and_isolates_stale_cancel_response() -> None:
+    """Real SessionHost + ClientSideConnection: stale id=1 cancel never cancels post-reattach turn."""
+    child = _ScriptedChild()
+    await child.start()
+    host = SessionHost(child, nonce="abc123", unexpected_reap_seconds=0.0)
+    port = await host.serve("127.0.0.1", 0)
+    try:
+        # Frontend 1 attaches, initializes (id=0), and sends prompt (id=1), then disconnects
+        # before the child answers id=1 (simulating a daemon restart mid-turn).
+        sock1 = await SessionHostClient.connect(port=port)
+        await sock1.attach(0, nonce=b"abc123")
+        streams1 = await open_acp_streams(sock1)
+        client1 = AcpClient()
+        await client1.start_streams(streams1.reader, streams1.writer, child_pid=child.pid)
+        client1.adopt_session("native-s1")
+        async def _send1() -> dict[str, Any]:
+            return await client1.send_prompt("interrupted turn")
+
+        turn1_task = asyncio.create_task(_send1())
+        prompt1 = await child.wait_for_method("session/prompt", count=1)
+        assert prompt1["id"] == 1
+
+        # Frontend 1 disconnects (daemon restart); child stays alive in SessionHost.
+        await streams1.aclose()
+        await sock1.close()
+        turn1_task.cancel()
+        try:
+            await turn1_task
+        except BaseException:
+            pass
+        await client1.shutdown()
+
+        # Host tracked the high-water request ID (>= 2) and exposes it via inspect().
+        sock2 = await SessionHostClient.connect(port=port)
+        hello2 = await sock2.attach(0, nonce=b"abc123")
+        host_next_id = await probe_host_next_request_id(sock2)
+        assert host_next_id is not None and host_next_id >= 2
+
+        events2: list[tuple[str, dict[str, Any]]] = []
+        streams2 = await open_acp_streams(sock2)
+        client2 = AcpClient(on_event=lambda et, d: events2.append((et, dict(d))))
+        client2.seed_reattach_request_id(
+            allocate_reattach_request_id(host_next_id, floor=hello2.max_seq + 1)
+        )
+        client2.adopt_session("native-s1")
+        await client2.start_streams(streams2.reader, streams2.writer, child_pid=child.pid)
+        client2.adopt_session("native-s1")
+
+        async def _send2() -> dict[str, Any]:
+            return await client2.send_prompt("continuation prompt")
+
+        # Frontend 2 submits the continuation prompt; its JSON-RPC id does NOT collide with id=1.
+        turn2_task = asyncio.create_task(_send2())
+        prompt2 = await child.wait_for_method("session/prompt", count=2)
+        assert prompt2["id"] != prompt1["id"]
+        assert prompt2["id"] >= host_next_id
+
+        # Now the stale cancel response for Frontend 1's id=1 drains from the child!
+        child.send_json({
+            "jsonrpc": "2.0",
+            "id": prompt1["id"],
+            "result": {"stopReason": "cancelled"},
+        })
+        await asyncio.sleep(0.05)
+        # Turn 2 MUST still be running (NOT falsely cancelled!).
+        assert not turn2_task.done()
+        stale_events = [
+            d for et, d in events2
+            if et == "untracked_activity" and d.get("status") == "stale_response"
+        ]
+        assert len(stale_events) == 1
+        assert stale_events[0]["stop_reason"] == "cancelled"
+        assert stale_events[0]["attributed"] is False
+
+        # Child streams Turn 2's real output and completes with end_turn.
+        child.send_json({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "native-s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Finished continuation work."},
+                },
+            },
+        })
+        child.send_json({
+            "jsonrpc": "2.0",
+            "id": prompt2["id"],
+            "result": {"stopReason": "end_turn"},
+        })
+        result2 = await asyncio.wait_for(turn2_task, timeout=5.0)
+        assert result2["stop_reason"] == "end_turn"
+        assert "Finished continuation work." in result2["response_text"]
+
+        await client2.shutdown()
+        await streams2.aclose()
+        await sock2.close()
+    finally:
+        await child.aclose()
+        await host.close()
+
+
+@pytest.mark.asyncio
+async def test_session_host_latches_unreliable_on_duplicate_inflight_request_id() -> None:
+    """If a pre-upgrade frontend collides with an in-flight prompt ID, Host fails closed."""
+    child = _ScriptedChild()
+    await child.start()
+    host = SessionHost(child, nonce="dup123", unexpected_reap_seconds=0.0)
+    port = await host.serve("127.0.0.1", 0)
+    try:
+        host._observe_frame(
+            b'{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{}}\n',
+            to_child=True,
+        )
+        assert host._turn_in_flight is True
+        assert host._turn_tracking_reliable is True
+        assert host._next_client_request_id == 2
+
+        # Any collided request (even non-prompt initialize with id=1) must fail closed.
+        host._observe_frame(
+            b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n',
+            to_child=True,
+        )
+        assert host._turn_tracking_reliable is False
+        # Even after a response for id=1 arrives, Host still refuses to guess idle.
+        host._observe_frame(
+            b'{"jsonrpc":"2.0","id":1,"result":{"stopReason":"cancelled"}}\n',
+            to_child=False,
+        )
+        assert host._turn_in_flight is True
+
+        # v1 PONG includes next_client_request_id; _inspection_snapshot (shared with v2) keeps exact keys.
+        assert "next_client_request_id" not in host._inspection_snapshot()
+        sock = await SessionHostClient.connect(port=port)
+        await sock.attach(0, nonce=b"dup123")
+        observed = await sock.inspect(timeout=2.0)
+        assert observed["state"] == "responsive"
+        assert observed["snapshot"]["next_client_request_id"] == 2
+        assert observed["snapshot"]["turn_tracking_reliable"] is False
+        await sock.close()
+    finally:
+        await child.aclose()
+        await host.close()
+
+
+def test_allocate_reattach_request_id_fallback_is_monotonic_and_js_safe() -> None:
+    """Fallback seeding without Host high-water mark stays monotonic and JS-safe."""
+    # Host-authoritative path takes precedence deterministically.
+    assert allocate_reattach_request_id(42, floor=10) == 42
+    assert allocate_reattach_request_id(42, floor=100) == 100
+
+    # Pre-upgrade Host fallback produces strictly increasing JS-safe positive ints.
+    first = allocate_reattach_request_id(None, floor=5)
+    second = allocate_reattach_request_id(None, floor=5)
+    assert 100_000_000 <= first < second < MAX_SAFE_JS_INT
+
+
+@pytest.mark.asyncio
+async def test_coalesced_stale_cancel_never_closes_active_out_of_turn_run() -> None:
+    """Real ClientSideConnection: stale cancel during out-of-turn output never aborts or mislabels it."""
+    child = _ScriptedChild()
+    await child.start()
+    host = SessionHost(child, nonce="oot123", unexpected_reap_seconds=0.0)
+    port = await host.serve("127.0.0.1", 0)
+    try:
+        sock = await SessionHostClient.connect(port=port)
+        await sock.attach(0, nonce=b"oot123")
+        streams = await open_acp_streams(sock)
+        events: list[tuple[str, dict[str, Any]]] = []
+        persisted: list[UntrackedTurnRecord] = []
+
+        def _record(rec: UntrackedTurnRecord) -> int:
+            persisted.append(rec)
+            return 6
+
+        client = AcpClient(on_event=lambda et, d: events.append((et, dict(d))))
+        client._out_of_turn_settle_delay = 0.08
+        client.set_untracked_turn_recorder(_record)
+        client.adopt_session("native-oot")
+        await client.start_streams(streams.reader, streams.writer, child_pid=child.pid)
+        client.adopt_session("native-oot")
+
+        # Coalesced: native message chunk + uncorrelated stale cancel response + continuation chunk.
+        child.send_json({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "native-oot",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Info: Operation cancelled by user\n"},
+                },
+            },
+        })
+        child.send_json({
+            "jsonrpc": "2.0",
+            "id": 99999,
+            "result": {"stopReason": "cancelled"},
+        })
+        child.send_json({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "native-oot",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "I'm checking how... Final answer."},
+                },
+            },
+        })
+        await asyncio.sleep(0.22)
+
+        assert len(persisted) == 1
+        assert "Final answer." in persisted[0].response_text
+        assert persisted[0].stop_reason == "unknown"
+
+        # Event sequence ends with untracked_activity -> turn_complete(untracked=True, unknown) -> idle.
+        completed_evt = [
+            d for et, d in events
+            if et == "untracked_activity" and d.get("status") == "completed"
+        ]
+        assert len(completed_evt) == 1
+        assert completed_evt[0]["turn_index"] == 6
+        assert completed_evt[0]["persisted"] is True
+        tc_events = [d for et, d in events if et == "turn_complete"]
+        assert len(tc_events) == 1
+        assert tc_events[0]["stop_reason"] == "unknown"
+        assert tc_events[0]["untracked"] is True
+        assert tc_events[0]["turn_index"] == 6
+        assert events[-1] == ("session_state_changed", {"status": "idle"})
+
+        await client.shutdown()
+        await streams.aclose()
+        await sock.close()
+    finally:
+        await child.aclose()
+        await host.close()
+
+
+@pytest.mark.asyncio
+async def test_out_of_turn_holds_across_root_tool_call_and_ignores_subagent_tools() -> None:
+    """Out-of-turn bracket stays open while a root tool call runs and settles once complete."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    client = AcpClient(on_event=lambda et, d: events.append((et, dict(d))))
+    client._host_mode = True
+    client._connection = SimpleNamespace()  # type: ignore[assignment]
+    client._host_transport_alive = True
+    client._out_of_turn_settle_delay = 0.05
+
+    client._handle_session_update(_msg("I'm checking how ..."))
+    client._handle_session_update(ToolCallStart(
+        session_update="tool_call",
+        tool_call_id="tc-root-1",
+        title="bash",
+        kind="execute",
+        status="pending",
+        raw_input={"command": "echo hi"},
+    ))
+    # Even past settle_delay, the active root tool call prevents premature idle!
+    await asyncio.sleep(0.12)
+    assert client._out_of_turn_open is True
+    assert not any(et == "session_state_changed" and d.get("status") == "idle" for et, d in events)
+
+    # Complete the root tool call and emit final answer.
+    client._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update",
+        tool_call_id="tc-root-1",
+        status="completed",
+        content=[ContentToolCallContent(type="content", content=TextContentBlock(type="text", text="hi"))],
+    ))
+    client._handle_session_update(_msg("Done."))
+    await asyncio.sleep(0.12)
+
+    assert client._out_of_turn_open is False
+    assert events[-1] == ("session_state_changed", {"status": "idle"})
+    assert any(et == "untracked_activity" and d.get("tool_calls") == 1 for et, d in events)
+    assert any(et == "turn_complete" and d.get("untracked") is True for et, d in events)
+
+
+@pytest.mark.asyncio
+async def test_out_of_turn_generation_prevents_old_timer_from_closing_new_bracket() -> None:
+    """A stale timer callback for generation N never closes generation N+1."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    tracker = OutOfTurnTracker(settle_delay=1.0)
+    tracker.note_content("message", "first", emit=lambda et, d: events.append((et, d)), on_fire=lambda _g: None)
+    gen1 = tracker._generation
+    tracker.cancel(reason="superseded_by_turn", emit=lambda et, d: events.append((et, d)), persist_record=None)
+    tracker.note_content("message", "second", emit=lambda et, d: events.append((et, d)), on_fire=lambda _g: None)
+    assert tracker._generation > gen1
+
+    # Firing stale gen1 timer must be ignored completely.
+    tracker.on_settle_timer(
+        gen1,
+        is_busy=lambda: False,
+        is_running=lambda: True,
+        emit=lambda et, d: events.append((et, d)),
+        on_fire=lambda _g: None,
+        persist_record=None,
+    )
+    assert tracker.open is True
+    assert not any(et == "session_state_changed" and d.get("status") == "idle" for et, d in events)
+    tracker.cancel(reason="load")
+
+
+@pytest.mark.asyncio
+async def test_persist_untracked_turn_legacy_and_v2_and_result_snapshot_and_attention_wait(
+    tmp_path: Path,
+) -> None:
+    """Persist-before-publish records untracked run cleanly in both legacy and v2, replacing cancelled as latest."""
+    db = Database(tmp_path / "sessions.db")
+    try:
+        sid = "sess-reattach-legacy"
+        db.create_session(sid, "container-worker", "container:w1", "/workspaces/app", "local", "idle", 100.0)
+        # Turn 0 ended cancelled with empty response; gap to turn 5 mirrors restarted session history.
+        db.create_turn(sid, 5, "continuation prompt", 101.0)
+        db.update_turn(sid, 5, response_text="", stop_reason="cancelled", completed_at=101.1)
+
+        event_log = EventLog(session_id=sid, db=db)
+        event_log.append("turn_complete", {"turn_index": 5, "stop_reason": "cancelled"})
+        event_log.append("session_state_changed", {"status": "idle"})
+
+        # Simulate stale in-memory turn_count lagging behind DB max(turn_index)=5.
+        fake_session = SimpleNamespace(session_id=sid, turn_count=2, event_log=event_log, client=None)
+        record = UntrackedTurnRecord(
+            started_at=102.0,
+            completed_at=820.0,
+            response_text="Complete 12-minute final answer.",
+            thought_text="checked state",
+            tool_calls=[{"tool_call_id": "t1", "title": "bash", "status": "completed"}],
+            stop_reason="unknown",
+            stop_reason_source="quiescence",
+            message_chunks=2,
+            thought_chunks=1,
+            tool_call_count=1,
+        )
+        idx = persist_untracked_turn_legacy(db, fake_session, record)
+        assert idx == 6
+        assert fake_session.turn_count == 7
+
+        # Latest completed turn in result_snapshot now reflects the untracked run (partial, unknown, real text),
+        # NOT the empty cancelled turn 5!
+        field, _ = _latest_result(db, sid, _TextBudget(limit=8000))
+        assert field.availability == "partial"
+        assert field.value is not None
+        assert field.value["turn_index"] == 6
+        assert field.value["stop_reason"] == "unknown"
+        assert "Complete 12-minute final answer." in field.value["text"]
+
+        # Read-only database refuses writes cleanly without claiming persistence.
+        ro_db = SimpleNamespace(read_only=True)
+        assert persist_untracked_turn_legacy(ro_db, fake_session, record) is None
+
+        # Advancing cursor past the initial cancel wakes attention_wait on the untracked turn_complete!
+        event_log.append("untracked_activity", {"status": "completed", "stop_reason": "unknown", "turn_index": 6})
+        event_log.append("turn_complete", {"stop_reason": "unknown", "untracked": True, "turn_index": 6})
+        event_log.append("session_state_changed", {"status": "idle"})
+        db.flush()
+
+        session_stub = SimpleNamespace(
+            session_id=sid,
+            name="container-worker",
+            status=SimpleNamespace(value="idle"),
+            event_log=event_log,
+            client=None,
+            turn_count=7,
+            target=SimpleNamespace(worktree_id=None, project=None, agent_name=None, type="local"),
+            successor_id=None,
+        )
+        first_wait = evaluate_owned_attention(
+            db=db,
+            session=session_stub,  # type: ignore[arg-type]
+            requested_ref=sid,
+            reasons=[AttentionReason.TURN_CANCELLED, AttentionReason.TURN_COMPLETE],
+            position=None,
+        )
+        assert first_wait.settled is True
+        assert first_wait.reason == AttentionReason.TURN_CANCELLED
+
+        second_wait = evaluate_owned_attention(
+            db=db,
+            session=session_stub,  # type: ignore[arg-type]
+            requested_ref=sid,
+            reasons=[AttentionReason.TURN_CANCELLED, AttentionReason.TURN_COMPLETE],
+            position=first_wait.position,
+        )
+        assert second_wait.settled is True
+        assert second_wait.reason == AttentionReason.TURN_COMPLETE
+
+        # Core v2 path: allocates through SessionRegistryStore and persists into shared turns.
+        reg = SessionRegistryStore(tmp_path / "v2.db")
+        try:
+            sid_v2 = "sess-reattach-v2"
+            db.create_session(sid_v2, "v2-worker", "container:w2", "/workspaces/app", "local", "idle", 200.0)
+            reg.upsert(
+                session_id=sid_v2,
+                venue_id="local",
+                secret_hex="ab" * 32,
+                cwd="/workspaces/app",
+                state=SessionState.IDLE,
+                metadata={"name": "v2-worker"},
+            )
+            t0, _ = reg.allocate_turn_index(sid_v2, prompt="first")
+            assert t0 == 0
+            v2_idx = persist_untracked_turn_v2(reg, db, sid_v2, record)
+            assert v2_idx == 1
+            # Next explicit v2 turn gets index 2 (never collides with persisted untracked turn 1!).
+            t2, _ = reg.allocate_turn_index(sid_v2, prompt="next")
+            assert t2 == 2
+            row_v2 = db.get_turn(sid_v2, 1)
+            assert row_v2 is not None
+            assert row_v2["stop_reason"] == "unknown"
+            assert "Complete 12-minute final answer." in row_v2["response_text"]
+        finally:
+            reg.close()
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_prompt_scoped_forwarder_ignores_synthetic_untracked_turn_complete() -> None:
+    """BridgeAgent._forward_events ignores untracked turn_complete and waits for its own turn."""
+    log = EventLog(session_id="s-fwd")
+    start_cursor = log.latest_id
+    log.append("turn_complete", {"stop_reason": "unknown", "untracked": True})
+    log.append("agent_message", {"text": "real turn reply"})
+    log.append("turn_complete", {"stop_reason": "end_turn"})
+
+    agent_cls: Any = BridgeAgent
+    agent: Any = agent_cls(session_manager=SimpleNamespace())
+    session = SimpleNamespace(event_log=log, _prompt_task=None)
+    stop = await agent._forward_events(session, "s-fwd", start_cursor)
+    assert stop == "end_turn"
+
+
+@pytest.mark.asyncio
+async def test_host_latches_unreliable_when_prompt_reuses_inflight_non_prompt_id() -> None:
+    """Host detects collision when session/prompt reuses an in-flight non-prompt request ID."""
+    child = _ScriptedChild()
+    await child.start()
+    host = SessionHost(child, nonce="nonp123", unexpected_reap_seconds=0.0)
+    await host.serve("127.0.0.1", 0)
+    try:
+        host._observe_frame(
+            b'{"jsonrpc":"2.0","id":1,"method":"session/load","params":{}}\n',
+            to_child=True,
+        )
+        host._observe_frame(
+            b'{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{}}\n',
+            to_child=True,
+        )
+        assert host._turn_tracking_reliable is False
+        # Response for session/load(id=1) must NOT clear turn_in_flight!
+        host._observe_frame(
+            b'{"jsonrpc":"2.0","id":1,"result":{}}\n',
+            to_child=False,
+        )
+        assert host._turn_in_flight is True
+    finally:
+        await child.aclose()
+        await host.close()
+
+
+@pytest.mark.asyncio
+async def test_back_to_back_turn_end_then_session_idle_settles_two_separate_untracked_runs() -> None:
+    """Explicit root session.idle settles an open bracket even after assistant.turn_end cleared active flag."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    persisted: list[UntrackedTurnRecord] = []
+    client = AcpClient(on_event=lambda et, d: events.append((et, dict(d))))
+    client._acp_session_id = "native-sep"
+    client._out_of_turn_settle_delay = 5.0
+    def _record_sep(rec: UntrackedTurnRecord) -> int:
+        persisted.append(rec)
+        return len(persisted) - 1
+
+    client.set_untracked_turn_recorder(_record_sep)
+
+    for text in ("first", "second"):
+        client._subagent_attr.handle_raw_event({"sessionId": "native-sep", "type": "assistant.turn_start", "data": {}})
+        client._handle_session_update(_msg(text))
+        client._subagent_attr.handle_raw_event({"sessionId": "native-sep", "type": "assistant.turn_end", "data": {}})
+        client._subagent_attr.handle_raw_event({"sessionId": "native-sep", "type": "session.idle", "data": {}})
+
+    assert [rec.response_text for rec in persisted] == ["first", "second"]
+    assert all(rec.stop_reason_source == "native_idle" for rec in persisted)
+
+
+@pytest.mark.asyncio
+async def test_retroactive_subagent_text_stripped_from_root_untracked_turn() -> None:
+    """Sub-agent-only out-of-turn output is stripped so it never persists as a root turn."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    persisted: list[UntrackedTurnRecord] = []
+    client = AcpClient(on_event=lambda et, d: events.append((et, dict(d))))
+    client._acp_session_id = "native-sub"
+    client._out_of_turn_settle_delay = 0.05
+    def _record_sub(rec: UntrackedTurnRecord) -> int:
+        persisted.append(rec)
+        return 0
+
+    client.set_untracked_turn_recorder(_record_sub)
+
+    client._handle_session_update(_msg("subagent hello"))
+    client._subagent_attr.handle_raw_event({
+        "sessionId": "native-sub",
+        "type": "assistant.message",
+        "agentId": "child-1",
+        "data": {"content": "subagent hello"},
+    })
+    await asyncio.sleep(0.12)
+
+    assert persisted == []
+    assert not any(et == "untracked_activity" for et, _ in events)
+    assert not any(et == "turn_complete" for et, _ in events)
+    assert events[-1] == ("session_state_changed", {"status": "idle"})
+
+
+@pytest.mark.asyncio
+async def test_superseded_out_of_turn_flushes_at_lower_index_than_next_explicit_turn(
+    tmp_path: Path,
+) -> None:
+    """Flushing superseded out-of-turn work before turn reservation keeps latest result truthful."""
+    db = Database(tmp_path / "superseded.db")
+    try:
+        sid = "sess-superseded"
+        db.create_session(sid, "w", "container:w", "/workspaces/app", "local", "idle", 100.0)
+        fake_session = SimpleNamespace(session_id=sid, turn_count=0)
+        events: list[tuple[str, dict[str, Any]]] = []
+        client = AcpClient(on_event=lambda et, d: events.append((et, dict(d))))
+        client._out_of_turn_settle_delay = 5.0
+        client.set_untracked_turn_recorder(
+            lambda rec: persist_untracked_turn_legacy(db, fake_session, rec)
+        )
+
+        # Out-of-turn output streams before next explicit prompt is admitted.
+        client._handle_session_update(_msg("stale out-of-turn answer"))
+        # Legacy/v2 admission flushes BEFORE reserving the explicit prompt's index.
+        client._cancel_out_of_turn()
+        explicit_idx = fake_session.turn_count
+        fake_session.turn_count += 1
+        assert explicit_idx == 1
+
+        # Explicit turn completes with end_turn -> result_snapshot MUST show explicit turn 1, not 0!
+        db.create_turn(sid, explicit_idx, "new explicit prompt", 105.0)
+        db.update_turn(sid, explicit_idx, response_text="fresh explicit answer", stop_reason="end_turn", completed_at=106.0)
+        field, _ = _latest_result(db, sid, _TextBudget(limit=8000))
+        assert field.availability == "available"
+        assert field.value is not None
+        assert field.value["turn_index"] == 1
+        assert field.value["stop_reason"] == "end_turn"
+        assert field.value["text"] == "fresh explicit answer"
+    finally:
+        db.close()
+
+
+def test_render_and_observations_handle_untracked_activity() -> None:
+    """StreamRenderer and session_observations recognize untracked_activity cleanly."""
+    renderer = StreamRenderer()
+    rendered_act = renderer.render_event(
+        "untracked_activity",
+        {"status": "completed", "stop_reason": "unknown"},
+    )
+    rendered_tc = renderer.render_event(
+        "turn_complete",
+        {"stop_reason": "unknown", "untracked": True},
+    )
+    assert "Untracked native activity" in rendered_act
+    assert "Untracked turn complete (unknown)" in rendered_tc
+    assert OBSERVATION_KINDS["untracked_activity"] == "reported-lifecycle"

@@ -65,6 +65,7 @@ class AcpDriverConfig:
     on_acp_event: Callable[[str, dict[str, Any]], None] | None = None
     on_acp_session_id: Callable[[str], None] | None = None
     on_before_adopt_streams: Callable[[Any], None] | None = None
+    on_untracked_turn: Callable[[Any], int | None] | None = None
     permission_callback: Any | None = None
     auto_approve: bool = True
     model_override: str | None = None
@@ -310,14 +311,32 @@ class AcpSessionDriver:
                     **acp_options,
                 )
                 self._connecting_client = client
+                if self._config.on_untracked_turn is not None:
+                    set_rec = getattr(client, "set_untracked_turn_recorder", None)
+                    if callable(set_rec):
+                        set_rec(self._config.on_untracked_turn)
+                hello = getattr(self._connected.attachment, "hello", None)
                 if adopt and self._acp_session_id is not None:
+                    from agent_bridge.acp_turn_continuity import (
+                        allocate_reattach_request_id,
+                        probe_host_next_request_id,
+                    )
+
                     adopt_fn = getattr(client, "adopt_session", None)
                     if callable(adopt_fn):
                         adopt_fn(self._acp_session_id)
                     if self._config.on_before_adopt_streams is not None:
                         self._config.on_before_adopt_streams(client)
                         setattr(client, "_activity_restored_pre_stream", True)
-                hello = getattr(self._connected.attachment, "hello", None)
+                    seed_fn = getattr(client, "seed_reattach_request_id", None)
+                    if callable(seed_fn):
+                        att_client = getattr(
+                            self._connected.attachment, "client", self._connected.attachment,
+                        )
+                        host_next_id = await probe_host_next_request_id(att_client)
+                        raw_max_seq = getattr(hello, "max_seq", 0)
+                        floor = (int(raw_max_seq) + 1) if type(raw_max_seq) is int and raw_max_seq >= 0 else 0
+                        seed_fn(allocate_reattach_request_id(host_next_id, floor=floor))
                 child_pid = getattr(hello, "child_pid", None)
                 await client.start_streams(
                     streams.reader,
