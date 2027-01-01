@@ -921,11 +921,13 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
     ]
     assert exported_snaps == []
 
-    # 4b. Manager timeout that exhausts the initial batch deadline still gives the managed-only
-    #     retry a fresh live finite deadline rather than failing immediately on expiry.
+    # 4b. Manager timeout that exhausts the enlarged batch's reserved slice still leaves live
+    #     finite budget for the managed-only retry without exceeding the outer suite deadline.
     prepared_calls.clear()
+    enlarged_deadlines: list[float] = []
     retry_deadlines: list[tuple[float, float]] = []
     clock = [1000.0]
+    expected_outer_deadline = clock[0] + runtime_source_update._preparation_budget_seconds(3)
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
 
     def _timeout_manager_batch(
@@ -934,10 +936,12 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
     ) -> dict[str, Path]:
         prepared_calls.append(names)
         if "worktree-manager" in names:
-            clock[0] = deadline + 30.0
+            enlarged_deadlines.append(deadline)
+            assert deadline < expected_outer_deadline
+            clock[0] = deadline + 1.0
             raise subprocess.TimeoutExpired(["prepare"], 60.0)
         retry_deadlines.append((clock[0], deadline))
-        assert deadline > clock[0]
+        assert clock[0] < deadline <= expected_outer_deadline
         return {name: output / name / "snapshot" for name in names}
 
     monkeypatch.setattr(runtime_source_update, "prepare_applications", _timeout_manager_batch)
@@ -950,7 +954,8 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
         ("agent-bridge", "agent-worktrees", "worktree-manager"),
         ("agent-bridge", "agent-worktrees"),
     ]
-    assert len(retry_deadlines) == 1 and retry_deadlines[0][1] > retry_deadlines[0][0]
+    assert len(enlarged_deadlines) == 1 and enlarged_deadlines[0] < expected_outer_deadline
+    assert len(retry_deadlines) == 1 and retry_deadlines[0][0] < retry_deadlines[0][1] <= expected_outer_deadline
 
 
 def test_reconcile_reused_bridge_invokes_slot_source_start_with_install_dir(

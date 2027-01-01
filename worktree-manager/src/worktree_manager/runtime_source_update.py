@@ -757,23 +757,24 @@ def prepare_suite(
                 if prepare_manager_in_suite and not manager_already_current and "worktree-manager" not in to_prepare
                 else tuple(to_prepare)
             )
+            enlarged_batch = "worktree-manager" in batch_names and "worktree-manager" not in to_prepare
+            now = time.monotonic()
+            # Reserve half of the remaining preparation window for a managed-only retry so
+            # enlarged + fallback attempts never exceed the outer SUITE_PREPARATION_MAX_S budget.
+            batch_deadline = now + max(0.0, deadline - now) * 0.5 if enlarged_batch else deadline
             try:
                 snapshots = prepare_applications(
-                    tool, resolved, batch_names, output, deadline=deadline,
+                    tool, resolved, batch_names, output, deadline=batch_deadline,
                     environment=environment,
                     extras=prepare_extras,
                 )
             except (ValueError, RuntimeError, subprocess.SubprocessError, TimeoutError) as error:
-                if "worktree-manager" in batch_names and "worktree-manager" not in to_prepare:
+                if enlarged_batch:
                     retry_output = output.parent / uuid.uuid4().hex
-                    retry_deadline = max(
-                        deadline,
-                        time.monotonic() + _preparation_budget_seconds(len(to_prepare)),
-                    )
                     try:
                         snapshots = prepare_applications(
                             tool, resolved, tuple(to_prepare), retry_output,
-                            deadline=retry_deadline,
+                            deadline=deadline,
                             environment=environment,
                             extras=prepare_extras,
                         )
