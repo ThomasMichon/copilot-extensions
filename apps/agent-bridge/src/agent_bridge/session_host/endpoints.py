@@ -18,6 +18,7 @@ import asyncio
 import dataclasses
 import functools
 import logging
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
@@ -239,28 +240,84 @@ async def prewarm_codespace_endpoint_env(
     return gh_env
 
 
-async def refresh_forward_endpoint_env(forward: Any, endpoint: dict[str, Any]) -> None:
-    """Refresh an existing CodeSpace forward's ``SSHConfig.process_env`` before relaunch."""
-    if endpoint.get("kind") != "codespace":
-        return
+async def _refresh_container_endpoint_config(
+    config: SSHConfig, endpoint: dict[str, Any],
+) -> SSHConfig:
+    if endpoint.get("kind") != "container":
+        return config
+    name = endpoint.get("container")
+    if not isinstance(name, str) or not name.strip():
+        return config
+    from .container_ssh_refresh import refresh_container_ssh_config
+
+    raw_state = endpoint.get("state_command")
+    state_cmd = [str(item) for item in raw_state] if isinstance(raw_state, list) else None
+    raw_provider = endpoint.get("provider_command")
+    provider_cmd = [str(item) for item in raw_provider] if isinstance(raw_provider, list) else None
+    expected = endpoint.get("expected_instance")
+    expected_instance = str(expected).strip() if isinstance(expected, str) and expected.strip() else None
+    return await refresh_container_ssh_config(
+        name.strip(),
+        config,
+        state_command=state_cmd,
+        provider_command=provider_cmd,
+        expected_instance=expected_instance,
+    )
+
+
+async def prepare_endpoint_for_connect(endpoint: dict[str, Any]) -> dict[str, Any]:
+    """Prewarm CodeSpace credentials or refresh a container SSH broker endpoint."""
+    kind = endpoint.get("kind")
+    if kind == "codespace":
+        await prewarm_codespace_endpoint_env(endpoint)
+        return endpoint
+    if kind == "container":
+        base = ssh_config_from_endpoint(endpoint)
+        refreshed = await _refresh_container_endpoint_config(base, endpoint)
+        if refreshed != base:
+            from .container_ssh_refresh import ssh_config_to_dict
+
+            return {**endpoint, "ssh": ssh_config_to_dict(refreshed)}
+    return endpoint
+
+
+async def refresh_forward_endpoint_env(forward: Any, endpoint: dict[str, Any]) -> dict[str, Any]:
+    """Refresh an existing forward's CodeSpace env or container SSH broker before relaunch."""
+    kind = endpoint.get("kind")
+    if kind == "container":
+        cfg = getattr(forward, "_config", None)
+        base = cfg if isinstance(cfg, SSHConfig) else ssh_config_from_endpoint(endpoint)
+        refreshed = await _refresh_container_endpoint_config(base, endpoint)
+        if isinstance(cfg, SSHConfig):
+            forward._config = refreshed
+        if refreshed != ssh_config_from_endpoint(endpoint):
+            from .container_ssh_refresh import ssh_config_to_dict
+
+            return {**endpoint, "ssh": ssh_config_to_dict(refreshed)}
+        return endpoint
+    if kind != "codespace":
+        return endpoint
     gh_env = await prewarm_codespace_endpoint_env(endpoint, force_refresh=True)
     if gh_env is None:
-        return
+        return endpoint
     cfg = getattr(forward, "_config", None)
     if not isinstance(cfg, SSHConfig):
-        return
+        return endpoint
     if isinstance(cfg.process_env, dict):
         cfg.process_env.clear()
         cfg.process_env.update(gh_env)
     else:
         forward._config = dataclasses.replace(cfg, process_env=dict(gh_env))
+    return endpoint
 
 
 async def enrich_endpoint_ssh_config(
     config: SSHConfig, endpoint: dict[str, Any],
     *, require_verified_access: bool = False,
 ) -> SSHConfig:
-    """Return *config* with its CodeSpace-bound ``process_env`` resolved off-thread."""
+    """Return *config* with CodeSpace env or container SSH broker coordinates refreshed."""
+    if endpoint.get("kind") == "container":
+        return await _refresh_container_endpoint_config(config, endpoint)
     if config.process_env is not None or endpoint.get("kind") != "codespace":
         return config
     gh_env = await prewarm_codespace_endpoint_env(
@@ -317,6 +374,7 @@ def relay_forwards_from_ssh_config(
     | None = None,
     host_port_resolver: Callable[[], int] | None = None,
     reconnect_gate: Callable[[], Awaitable[bool]] | None = None,
+    config_provider: Callable[[], SSHConfig] | None = None,
     redact_diagnostics: bool = False,
 ) -> list[SupervisedRelayForward]:
     """Build dedicated credential-relay supervisors from persisted ``-R`` specs.
@@ -325,10 +383,27 @@ def relay_forwards_from_ssh_config(
     host-side ``-R`` target follows a relay that rebinds a new port across a
     daemon restart, while the CodeSpace-listen port stays stable (#855).
     ``reconnect_gate`` (when given) stops a supervisor from reconnecting --
-    and so re-waking -- a venue that has been stopped. ``redact_diagnostics``
-    keeps every supervisor's logs and errors value-free (mesh SSH).
+    and so re-waking -- a venue that has been stopped. ``config_provider``
+    (when given alongside ``reconnect_gate``) refreshes each supervisor's
+    captured :class:`SSHConfig` after an allowed gate check.
+    ``redact_diagnostics`` keeps every supervisor's logs and errors value-free
+    (mesh SSH).
     """
     relays: list[SupervisedRelayForward] = []
+    effective_gate = reconnect_gate
+    if reconnect_gate is not None and config_provider is not None:
+        orig_gate = reconnect_gate
+
+        async def _syncing_gate() -> bool:
+            allowed = await orig_gate()
+            if allowed:
+                latest = config_provider()
+                for item in relays:
+                    item._config = latest
+            return allowed
+
+        effective_gate = _syncing_gate
+
     for relay_port in relay_ports_from_reverse_forwards(reverse_forwards):
         serving_probe = (
             serving_probe_for_port(relay_port) if serving_probe_for_port else None
@@ -339,7 +414,7 @@ def relay_forwards_from_ssh_config(
                 relay_port,
                 serving_probe=serving_probe,
                 host_port_resolver=host_port_resolver,
-                reconnect_gate=reconnect_gate,
+                reconnect_gate=effective_gate,
                 redact_diagnostics=True,
             )
         else:
@@ -348,7 +423,7 @@ def relay_forwards_from_ssh_config(
                 relay_port,
                 serving_probe=serving_probe,
                 host_port_resolver=host_port_resolver,
-                reconnect_gate=reconnect_gate,
+                reconnect_gate=effective_gate,
             )
         relays.append(relay)
     return relays
@@ -390,6 +465,54 @@ def codespace_reconnect_gate(
     return _gate
 
 
+def container_reconnect_gate(
+    endpoint: dict[str, Any],
+    *,
+    config_box: list[SSHConfig],
+) -> Callable[[], Awaitable[bool]] | None:
+    """Return a non-waking relay reconnect gate for a container ``endpoint``.
+
+    Verifies the pinned container is still running (returning ``False`` to
+    retire the supervisor on confirmed stop/replacement, or raising on an
+    inconclusive state query), then refreshes the Windows SSH broker endpoint
+    and updates ``config_box[0]`` before allowing the reconnect dial.
+    """
+    name = endpoint.get("container")
+    raw_state = endpoint.get("state_command")
+    if (
+        endpoint.get("kind") != "container"
+        or not isinstance(name, str)
+        or not name.strip()
+        or not isinstance(raw_state, list)
+        or not raw_state
+    ):
+        return None
+    from .container_ssh_refresh import host_alias_id_prefix, query_container_running
+
+    state_cmd = [str(item) for item in raw_state]
+    expected = endpoint.get("expected_instance")
+    expected_prefix = (
+        expected[:12].lower()
+        if isinstance(expected, str) and len(expected) >= 12
+        else host_alias_id_prefix(config_box[0].host_alias)
+    )
+
+    async def _gate() -> bool:
+        running = await query_container_running(
+            name.strip(),
+            state_command=state_cmd,
+            expected_prefix=expected_prefix,
+        )
+        if not running:
+            return False
+        config_box[0] = await _refresh_container_endpoint_config(
+            config_box[0], endpoint,
+        )
+        return True
+
+    return _gate
+
+
 def relay_forwards_from_endpoint(
     endpoint: dict[str, Any],
     *,
@@ -400,14 +523,24 @@ def relay_forwards_from_endpoint(
     """Build credential-relay supervisors from an endpoint descriptor."""
     config = with_cached_codespace_process_env(ssh_config_from_endpoint(endpoint), endpoint)
     shared_env = config.process_env if isinstance(config.process_env, dict) else None
+    config_box = [config]
+    gate = (
+        container_reconnect_gate(endpoint, config_box=config_box)
+        if endpoint.get("kind") == "container"
+        else codespace_reconnect_gate(endpoint, shared_env=shared_env)
+    )
     return relay_forwards_from_ssh_config(
         config,
         list(endpoint.get("reverse_forwards") or []),
         serving_probe_for_port=serving_probe_for_port,
         host_port_resolver=host_port_resolver,
-        reconnect_gate=codespace_reconnect_gate(endpoint, shared_env=shared_env),
+        reconnect_gate=gate,
+        config_provider=(lambda: config_box[0]) if endpoint.get("kind") == "container" else None,
         redact_diagnostics=endpoint.get("kind") == "ssh",
     )
+
+
+_CONTAINER_PROBE_FRESH_TTL = 60.0
 
 
 def endpoint_serving_probe_factory(
@@ -446,14 +579,15 @@ def endpoint_serving_probe_factory(
     # through the TTL-aware helper and picks up rotated tokens dynamically.
     base_config = ssh_config_from_endpoint(endpoint)
     redact = endpoint.get("kind") == "ssh"
+    container_cache: list[tuple[float, SSHConfig]] = []
 
     def _for_port(relay_port: int) -> Callable[[], Awaitable[bool]]:
         probe = build_relay_ping_probe_command(relay_port)
+        is_container = endpoint.get("kind") == "container"
 
-        async def _round_trip() -> bool:
+        async def _exec_probe(probe_config: SSHConfig) -> tuple[int | None, bytes]:
             proc = None
             try:
-                probe_config = await enrich_endpoint_ssh_config(base_config, endpoint)
                 argv = build_remote_exec_args(
                     probe_config, wrap_login_shell(probe), connect_timeout=timeout,
                 )
@@ -466,7 +600,8 @@ def endpoint_serving_probe_factory(
                     **redaction_kwargs(redact),
                 )
                 out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            except BaseException as exc:
+                return proc.returncode, out or b""
+            except BaseException:
                 if proc is not None:
                     # Under the policy the cleanup task's body leaves value-free,
                     # so what it stores (and asyncio may report at shutdown) is
@@ -485,10 +620,62 @@ def endpoint_serving_probe_factory(
                             log.warning("SSH probe cleanup failed (%s)", describe(cleanup_exc))
                         else:
                             log.warning("SSH probe cleanup failed", exc_info=True)
-                if fail_open and isinstance(exc, Exception):
+                raise
+
+        async def _round_trip() -> bool:
+            used_warm_cache = False
+            try:
+                if is_container:
+                    now = time.monotonic()
+                    if container_cache and (now - container_cache[0][0]) < _CONTAINER_PROBE_FRESH_TTL:
+                        probe_config = container_cache[0][1]
+                        used_warm_cache = True
+                    else:
+                        probe_config = await enrich_endpoint_ssh_config(
+                            container_cache[0][1] if container_cache else base_config,
+                            endpoint,
+                        )
+                        container_cache[:] = [(time.monotonic(), probe_config)]
+                else:
+                    probe_config = await enrich_endpoint_ssh_config(base_config, endpoint)
+                rc, out = await _exec_probe(probe_config)
+                if is_container:
+                    if rc == SSH_TRANSPORT_FAILURE_EXIT:
+                        container_cache.clear()
+                        if used_warm_cache:
+                            used_warm_cache = False
+                            probe_config = await enrich_endpoint_ssh_config(base_config, endpoint)
+                            container_cache[:] = [(time.monotonic(), probe_config)]
+                            rc, out = await _exec_probe(probe_config)
+                            if rc == SSH_TRANSPORT_FAILURE_EXIT:
+                                container_cache.clear()
+                            else:
+                                container_cache[:] = [(time.monotonic(), probe_config)]
+                    else:
+                        # Successful SSH traffic keeps the Windows broker alive.
+                        container_cache[:] = [(time.monotonic(), probe_config)]
+            except Exception:
+                if is_container:
+                    container_cache.clear()
+                    if used_warm_cache:
+                        try:
+                            probe_config = await enrich_endpoint_ssh_config(base_config, endpoint)
+                            container_cache[:] = [(time.monotonic(), probe_config)]
+                            rc, out = await _exec_probe(probe_config)
+                            if rc == SSH_TRANSPORT_FAILURE_EXIT:
+                                container_cache.clear()
+                            else:
+                                container_cache[:] = [(time.monotonic(), probe_config)]
+                            return _probe_result(rc, out, fail_open=fail_open)
+                        except Exception:
+                            container_cache.clear()
+                            if fail_open:
+                                return True
+                            raise
+                if fail_open:
                     return True
                 raise
-            return _probe_result(proc.returncode, out or b"", fail_open=fail_open)
+            return _probe_result(rc, out, fail_open=fail_open)
 
         async def _probe() -> bool:
             return await redacted_call(redact, "relay probe", _round_trip())

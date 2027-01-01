@@ -15,12 +15,19 @@ import os
 import posixpath
 import re
 import shlex
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from agent_procutil import no_window_flags
 from ssh_manager import ConnectionManager, SSHConfig
 
+from .container_ssh_refresh import (
+    host_alias_id_prefix,
+    needs_container_ssh_refresh,
+    query_container_running,
+    refresh_container_ssh_config,
+)
 from .runtime_state import (
     RuntimeState,
     classify_container,
@@ -339,6 +346,10 @@ async def cleanup_container_session_host(
     return True
 
 
+_CONTAINER_ROUTE_FRESH_TTL = 60.0
+_SSH_TRANSPORT_FAILURE_EXIT = 255
+
+
 class ContainerTransport:
     """OpenSSH transport into one trusted local dev container."""
 
@@ -352,6 +363,11 @@ class ContainerTransport:
         state_command: list[str],
         reverse_forwards: list[str] | None = None,
         manager: ConnectionManager | None = None,
+        provider_command: list[str] | None = None,
+        expected_instance: str | None = None,
+        refresh_ssh: bool = False,
+        initially_fresh: bool = False,
+        route_fresh_ttl: float = _CONTAINER_ROUTE_FRESH_TTL,
     ) -> None:
         self._name = name
         self._config = _ssh_config(ssh)
@@ -362,13 +378,67 @@ class ContainerTransport:
         self._state_command = _reresolve_stale_interpreter(
             list(state_command)
         )
+        self._provider_command = (
+            _reresolve_stale_interpreter(list(provider_command))
+            if provider_command
+            else None
+        )
+        self._expected_instance = (
+            str(expected_instance).strip()
+            if isinstance(expected_instance, str) and expected_instance.strip()
+            else None
+        )
+        self._refresh_ssh = refresh_ssh
+        self._route_fresh_ttl = max(0.0, float(route_fresh_ttl))
+        self._route_verified_at: float | None = (
+            time.monotonic() if initially_fresh else None
+        )
         self._reverse_forwards = list(reverse_forwards or [])
         self._connected = False
         self._home_dir: str | None = None
-        match = re.search(
-            r"-([0-9a-fA-F]{12})$", self._config.host_alias,
+        self._container_id_prefix = host_alias_id_prefix(self._config.host_alias)
+
+    async def ensure_route(self, *, force: bool = False) -> SSHConfig:
+        """Refresh a broker-backed container SSH endpoint before dialing."""
+        if not self._refresh_ssh or not needs_container_ssh_refresh(self._config):
+            return self._config
+        if (
+            not force
+            and self._route_verified_at is not None
+            and (time.monotonic() - self._route_verified_at) < self._route_fresh_ttl
+        ):
+            return self._config
+        refreshed = await refresh_container_ssh_config(
+            self._name,
+            self._config,
+            state_command=self._state_command,
+            provider_command=self._provider_command,
+            expected_instance=self._expected_instance,
+            run_provider=_run_provider,
         )
-        self._container_id_prefix = match.group(1).lower() if match else None
+        if refreshed != self._config:
+            self._config = refreshed
+            self._source = _StaticConfigSource(self._config)
+            self._connected = False
+        self._route_verified_at = time.monotonic()
+        return self._config
+
+    async def reconnect_allowed(self) -> bool:
+        """Non-waking relay reconnect gate: verify container running and refresh broker."""
+        running = await query_container_running(
+            self._name,
+            state_command=self._state_command,
+            expected_prefix=(
+                self._expected_instance[:12]
+                if self._expected_instance
+                else self._container_id_prefix
+            ),
+            run_provider=_run_provider,
+        )
+        if not running:
+            return False
+        await self.ensure_route(force=True)
+        return True
 
     async def _ensure(self) -> None:
         if not self._connected:
@@ -384,13 +454,23 @@ class ContainerTransport:
         timeout: float = 60.0,
         input_bytes: bytes | None = None,
     ) -> tuple[int, str, str]:
-        await self._ensure()
-        result = await self._manager.exec_command(
-            f"container:{self._name}",
-            command,
-            timeout=timeout,
-            input_bytes=input_bytes,
-        )
+        await self.ensure_route()
+        try:
+            await self._ensure()
+            result = await self._manager.exec_command(
+                f"container:{self._name}",
+                command,
+                timeout=timeout,
+                input_bytes=input_bytes,
+            )
+        except Exception:
+            self._route_verified_at = None
+            raise
+        if result.exit_code == _SSH_TRANSPORT_FAILURE_EXIT:
+            self._route_verified_at = None
+        elif self._refresh_ssh and needs_container_ssh_refresh(self._config):
+            # Successful SSH traffic resets the Windows broker's idle timer.
+            self._route_verified_at = time.monotonic()
         return result.exit_code, result.stdout, result.stderr
 
     async def path_exists(self, remote_path: str) -> bool:
@@ -497,10 +577,13 @@ class ContainerTransport:
         return self._config
 
     def endpoint_extra(self) -> dict[str, Any]:
-        return {
+        extra: dict[str, Any] = {
             "container": self._name,
             "state_command": self._state_command,
         }
+        if self._expected_instance:
+            extra["expected_instance"] = self._expected_instance
+        return extra
 
     def reverse_forwards(self) -> list[str]:
         return list(self._reverse_forwards)
@@ -520,15 +603,30 @@ def build_container_spawner(
 
     source = prepared or target
     name = str(target["name"])
+    provider_command = (
+        list(target["provider_command"])
+        if target.get("provider_command")
+        else None
+    )
     state_command = list(
         source.get("state_command")
-        or [*list(target["provider_command"]), "session-host-state", name]
+        or [*(provider_command or []), "session-host-state", name]
+    )
+    expected_instance = (
+        source.get("execution_instance")
+        or target.get("instance_id")
     )
     transport = ContainerTransport(
         name,
         dict(source["ssh"]),
         state_command=state_command,
         reverse_forwards=list(source.get("reverse_forwards") or []),
+        provider_command=provider_command,
+        expected_instance=(
+            str(expected_instance) if isinstance(expected_instance, str) and expected_instance else None
+        ),
+        refresh_ssh=True,
+        initially_fresh=prepared is not None,
     )
     return CodeSpaceSpawner(
         transport,

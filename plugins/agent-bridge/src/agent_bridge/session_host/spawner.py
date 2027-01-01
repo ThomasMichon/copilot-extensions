@@ -481,12 +481,14 @@ class CodeSpaceSpawner:
         if callable(get_reverse):
             reverse += list(get_reverse() or [])
 
+        if callable(ensure_route := getattr(self._transport, "ensure_route", None)):
+            await ensure_route()
         config = self._transport.ssh_config()
         from ..relay_state import get_live_relay_port
         relays = relay_forwards_from_ssh_config(
             config, reverse, serving_probe_for_port=self._serving_probe_for_port,
             host_port_resolver=lambda: get_live_relay_port() or 0,
-            reconnect_gate=getattr(self._transport, "reconnect_allowed", None),
+            reconnect_gate=getattr(self._transport, "reconnect_allowed", None), config_provider=self._transport.ssh_config,
         )
         relay_ports = relay_ports_from_reverse_forwards(reverse)
         if self.prepare_child is not None or hooks:
