@@ -1,6 +1,9 @@
 """Claim admission and rollback within the lease broker's target exclusion."""
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import os
 import sys
@@ -11,6 +14,27 @@ from . import coordination, lease
 
 if TYPE_CHECKING:
     from .lease import Lease
+
+_REMOTE_MUTATION_HOOK: ContextVar[Callable[[], None] | None] = ContextVar(
+    "agent_codespaces_remote_mutation_hook", default=None,
+)
+
+
+@contextmanager
+def remote_mutation_scope(hook: Callable[[], None] | None) -> Iterator[None]:
+    """Bind a callback invoked right before any remote CodeSpace write."""
+    token = _REMOTE_MUTATION_HOOK.set(hook)
+    try:
+        yield
+    finally:
+        _REMOTE_MUTATION_HOOK.reset(token)
+
+
+def note_remote_mutation() -> None:
+    """Signal that a remote CodeSpace write is about to be attempted."""
+    hook = _REMOTE_MUTATION_HOOK.get()
+    if hook is not None:
+        hook()
 
 
 @dataclass(frozen=True)
@@ -115,17 +139,17 @@ def _can_verify_same_holder_alias(
 
 
 def _owner_matches_holder_ref(owner: str, holder_ref: str) -> bool:
-    """Confirm ``owner`` names the local worktree identified by ``holder_ref``."""
+    """Confirm ``owner`` is the authoritative local worktree for ``holder_ref``."""
     parts = holder_ref.split("#", 1)[0].split("/")
     if len(parts) != 3 or any(not part for part in parts):
         return False
-    worktree_id = parts[2]
     if not os.path.isabs(owner) or not os.path.isdir(owner):
         return False
-    if os.path.basename(owner.rstrip("/\\")) != worktree_id:
-        return False
     resolved_ref = coordination.owner_ref()
-    return lease._same_holder_ref(resolved_ref, holder_ref)
+    if not lease._same_holder_ref(resolved_ref, holder_ref):
+        return False
+    resolved_dir = coordination.owner_worktree_dir()
+    return lease._same_owner(resolved_dir, owner)
 
 
 def _renew_verified_same_holder_alias(
@@ -348,12 +372,13 @@ def _admit_claim_with_receipt(
                     current.lease_token = lease_token
                     lease._write_leases(records)
                 raise _held_error(codespace, hold)
+            raw_held = records.get(codespace)
             records = lease._prune(records, ttl)
             held = records.get(codespace)
-            prior_held = held
+            prior_held = raw_held if verified_alias else held
             now = time.time()
             if verified_alias:
-                if held != alias_candidate:
+                if raw_held != alias_candidate:
                     raise lease.ClaimAdmissionRejected(
                         f"Local ownership of '{codespace}' changed during claim verification; "
                         "current claim is retained",
@@ -562,13 +587,25 @@ def rollback_fresh_connect_claim(
             coordination.working_directory(owner_cwd),
             coordination.bounded_timeout(timeout),
         ):
+            if not receipt.lease.lease_token and holder_ref:
+                with lease._lease_lock():
+                    current = lease._read_records(
+                        lease.LEASE_FILE, lease.Lease, fail_closed=True,
+                    ).get(codespace)
+                if current != receipt.lease:
+                    return False
+                if not coordination.settle_obligation(
+                    codespace, holder_ref, released=True, confirmed=True,
+                ):
+                    lease.log.warning(
+                        "Could not confirm obligation settlement for fresh claim on '%s'; "
+                        "retaining local custody for retry",
+                        codespace,
+                    )
+                    return False
             released = claim_return._release_claim(
                 codespace, owner, receipt.lease,
             )
-            if released and not receipt.lease.lease_token and holder_ref:
-                coordination.settle_obligation(
-                    codespace, holder_ref, released=True, confirmed=True,
-                )
             if (
                 released
                 and receipt.prior_lease is not None

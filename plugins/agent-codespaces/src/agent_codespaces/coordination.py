@@ -235,6 +235,20 @@ def _run(
         return None
 
 
+def owner_worktree_dir(*, session_id: str | None = None) -> str | None:
+    """Resolve the authoritative worktree directory for the current scoped cwd."""
+    from .worktrees import validate_context
+
+    validate_context()
+    args = ["get", "worktree-dir"]
+    if session_id:
+        args += ["--session-id", session_id]
+    proc = _run(args, timeout=10)
+    if proc is None or proc.returncode != _EXIT_OK:
+        return None
+    return proc.stdout.strip() or None
+
+
 def owner_ref(explicit: str | None = None, session_id: str | None = None) -> str | None:
     """Resolve the qualified ClaimRef holder for the calling worktree.
 

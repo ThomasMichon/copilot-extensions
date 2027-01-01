@@ -292,12 +292,15 @@ def _ensure_agent_bridge_plugin(name: str) -> None:
             host_version = (venue_check.host_bridge_version(daemon_port)
                             if readiness.agent_bridge_plugin and daemon_port is not None else None)
             if not readiness.agent_bridge_plugin:
+                from .claim_admission import note_remote_mutation
+
                 print(
                     f"[PREP] agent-bridge plugin missing on '{name}' -- "
                     "installing (CLI-mode sessions can't self-register "
                     "without it) ...",
                     file=sys.stderr,
                 )
+                note_remote_mutation()
                 remediation = await venue_check.remediate_remote_venue(
                     manager.exec_command, name, readiness,
                 )
@@ -314,12 +317,15 @@ def _ensure_agent_bridge_plugin(name: str) -> None:
                         file=sys.stderr,
                     )
             elif venue_check.plugin_behind(readiness.agent_bridge_plugin_version, host_version):
+                from .claim_admission import note_remote_mutation
+
                 print(
                     f"[PREP] agent-bridge plugin on '{name}' is "
                     f"{readiness.agent_bridge_plugin_version}, older than the host's "
                     f"{host_version} -- updating ...",
                     file=sys.stderr,
                 )
+                note_remote_mutation()
                 remediation = await venue_check.remediate_remote_venue(
                     manager.exec_command, name, readiness, bridge_version=host_version,
                 )
@@ -345,7 +351,10 @@ def _ensure_agent_bridge_plugin(name: str) -> None:
                     file=sys.stderr,
                 )
                 return
+            from .claim_admission import note_remote_mutation
+
             script = registration_credentials_script(token, daemon_port)
+            note_remote_mutation()
             result = await exec_with_retry(manager, name, wrap_login_shell(script))
             if getattr(result, "exit_code", 1) != 0:
                 print(
@@ -590,103 +599,125 @@ def _cmd_copilot_connect(
     from . import claim_admission as _claim_adm
     from .copilot_detach import read_seed
 
-    try:
-        seed = read_seed(args)
-    except (OSError, ValueError) as exc:
-        _claim_adm.rollback_fresh_connect_claim(args.name, claim_receipt, claim_holder_ref)
-        print(f"[FAIL] {exc}", file=sys.stderr)
-        return 2
+    remote_state_touched = False
 
-    if not args.no_relay:
-        github_auth = github_credential_preflight(args.name)
-        if not github_auth.ok:
-            print(f"[WARN] {github_auth.reason_code}: {github_auth.detail}\n"
-                  f"       Remedy: {github_auth.remedy}", file=sys.stderr)
+    def _mark_remote_touched() -> None:
+        nonlocal remote_state_touched
+        remote_state_touched = True
 
-    _ensure_agent_bridge_plugin(args.name)
-
-    from venue_copilot import VenueCopilotError, resolve_daemon_port, run_venue_copilot
-
-    from . import connection_owner as _owner
-    from .config import load_merged_config
-    from .relay_launch import effective_relay_port, scoped_relay_token
-
-    config = load_merged_config()
-    anchor_mode = not args.worktree_id
-    identity = args.worktree_id or _resolve_anchor_identity(args.name, config)
-    tenant = f"copilot:{os.getpid()}"
-
-    if not _owner.ensure_owner_running(config):
-        print(
-            "[WARN] Connection Owner could not be started; the daemon-port "
-            "forward is still attempted for this connection only (it will "
-            "not survive past this process's own exit).",
-            file=sys.stderr,
-        )
-    _owner.hold(args.name, tenant)
-
-    stop_heartbeat = threading.Event()
-
-    def _heartbeat_loop() -> None:
-        # Well inside DEFAULT_TTL (1h) so a scheduling hiccup never reclaims a
-        # live tenant; this is the "who renews the hold" answer from the
-        # effort's Phase 4 design: the running `copilot` process itself.
-        while not stop_heartbeat.wait(60.0):
-            _owner.heartbeat(args.name, tenant)
-
-    heartbeat_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
-    heartbeat_thread.start()
-
-    reverse_forwards: list[str] = []
-    relay_port: int | None = None
-    relay_token: str | None = None
-    if not args.no_relay:
-        relay_port = effective_relay_port(config)
-        reverse_forwards.append(f"{relay_port}:127.0.0.1:{relay_port}")
-        relay_token = scoped_relay_token(args.name, config)
-    daemon_port = resolve_daemon_port()
-    if daemon_port:
-        reverse_forwards.append(f"{daemon_port}:127.0.0.1:{daemon_port}")
-    else:
-        print(
-            "[WARN] Could not resolve the host agent-bridge daemon's live "
-            "port; the remote session will not be able to register back to "
-            "it (it will still attach locally inside the CodeSpace).",
-            file=sys.stderr,
-        )
-
-    def connect(remote_command: str) -> int:
-        from .plugin_preparation import attached_launch_command
-        prepared_context: dict[str, Any] = {}
-        with _attached_preparation(args, config, prepared_context=prepared_context) as relay_ready:
-            forwards = [
-                spec for spec in reverse_forwards
-                if not relay_ready or spec != f"{relay_port}:127.0.0.1:{relay_port}"
-            ]
-            return interactive_ssh(
-                args.name, forwards,
-                relay_port=relay_port, relay_token=relay_token,
-                remote_command=attached_launch_command(
-                    remote_command, cast(str, prepared_context.get("workspace")),
-                ),
+    def _rollback_pre_remote_claim() -> None:
+        if not remote_state_touched:
+            _claim_adm.rollback_fresh_connect_claim(
+                args.name, claim_receipt, claim_holder_ref,
             )
 
     try:
-        return run_venue_copilot(
-            identity,
-            connect=connect,
-            anchor=anchor_mode,
-            ttl_seconds=args.ttl_seconds if args.ttl_seconds is not None else 300.0,
-            driver=args.driver or _DEFAULT_DRIVER,
-            seed=seed,
-            ensure_mux=args.ensure_mux,
-        )
-    except VenueCopilotError as exc:
-        print(f"[FAIL] {exc}", file=sys.stderr)
-        return 1
-    finally:
-        stop_heartbeat.set()
-        _owner.release(args.name, tenant)
+        with _claim_adm.remote_mutation_scope(_mark_remote_touched):
+            try:
+                seed = read_seed(args)
+            except (OSError, ValueError) as exc:
+                _rollback_pre_remote_claim()
+                print(f"[FAIL] {exc}", file=sys.stderr)
+                return 2
+
+            if not args.no_relay:
+                github_auth = github_credential_preflight(args.name)
+                if not github_auth.ok:
+                    print(f"[WARN] {github_auth.reason_code}: {github_auth.detail}\n"
+                          f"       Remedy: {github_auth.remedy}", file=sys.stderr)
+
+            _ensure_agent_bridge_plugin(args.name)
+
+            from venue_copilot import VenueCopilotError, resolve_daemon_port, run_venue_copilot
+
+            from . import connection_owner as _owner
+            from .config import load_merged_config
+            from .relay_launch import effective_relay_port, scoped_relay_token
+
+            config = load_merged_config()
+            anchor_mode = not args.worktree_id
+            identity = args.worktree_id or _resolve_anchor_identity(args.name, config)
+            tenant = f"copilot:{os.getpid()}"
+
+            if not _owner.ensure_owner_running(config):
+                print(
+                    "[WARN] Connection Owner could not be started; the daemon-port "
+                    "forward is still attempted for this connection only (it will "
+                    "not survive past this process's own exit).",
+                    file=sys.stderr,
+                )
+            _owner.hold(args.name, tenant)
+
+            stop_heartbeat = threading.Event()
+
+            def _heartbeat_loop() -> None:
+                # Well inside DEFAULT_TTL (1h) so a scheduling hiccup never reclaims a
+                # live tenant; this is the "who renews the hold" answer from the
+                # effort's Phase 4 design: the running `copilot` process itself.
+                while not stop_heartbeat.wait(60.0):
+                    _owner.heartbeat(args.name, tenant)
+
+            heartbeat_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
+            heartbeat_thread.start()
+
+            reverse_forwards: list[str] = []
+            relay_port: int | None = None
+            relay_token: str | None = None
+            if not args.no_relay:
+                relay_port = effective_relay_port(config)
+                reverse_forwards.append(f"{relay_port}:127.0.0.1:{relay_port}")
+                relay_token = scoped_relay_token(args.name, config)
+            daemon_port = resolve_daemon_port()
+            if daemon_port:
+                reverse_forwards.append(f"{daemon_port}:127.0.0.1:{daemon_port}")
+            else:
+                print(
+                    "[WARN] Could not resolve the host agent-bridge daemon's live "
+                    "port; the remote session will not be able to register back to "
+                    "it (it will still attach locally inside the CodeSpace).",
+                    file=sys.stderr,
+                )
+
+            def connect(remote_command: str) -> int:
+                from .plugin_preparation import attached_launch_command
+                prepared_context: dict[str, Any] = {}
+                with _attached_preparation(args, config, prepared_context=prepared_context) as relay_ready:
+                    forwards = [
+                        spec for spec in reverse_forwards
+                        if not relay_ready or spec != f"{relay_port}:127.0.0.1:{relay_port}"
+                    ]
+                    _mark_remote_touched()
+                    return interactive_ssh(
+                        args.name, forwards,
+                        relay_port=relay_port, relay_token=relay_token,
+                        remote_command=attached_launch_command(
+                            remote_command, cast(str, prepared_context.get("workspace")),
+                        ),
+                    )
+
+            try:
+                rc = run_venue_copilot(
+                    identity,
+                    connect=connect,
+                    anchor=anchor_mode,
+                    ttl_seconds=args.ttl_seconds if args.ttl_seconds is not None else 300.0,
+                    driver=args.driver or _DEFAULT_DRIVER,
+                    seed=seed,
+                    ensure_mux=args.ensure_mux,
+                )
+            except VenueCopilotError as exc:
+                _rollback_pre_remote_claim()
+                print(f"[FAIL] {exc}", file=sys.stderr)
+                return 1
+            finally:
+                stop_heartbeat.set()
+                _owner.release(args.name, tenant)
+            if rc != 0:
+                _rollback_pre_remote_claim()
+            return rc
+    except BaseException:
+        _rollback_pre_remote_claim()
+        raise
 
 
 @contextmanager
@@ -695,11 +726,13 @@ def _attached_preparation(
 ) -> Iterator[Any]:
     """Keep async relay supervision alive while SSH owns the main thread/TTY."""
     import asyncio
+    from .claim_admission import _REMOTE_MUTATION_HOOK, remote_mutation_scope
     from .plugin_preparation import prepare_attached
 
     ready = threading.Event()
     stop_requested = threading.Event()
     state: dict[str, Any] = {}
+    mutation_hook = _REMOTE_MUTATION_HOOK.get()
 
     def worker() -> None:
         async def run() -> None:
@@ -726,10 +759,11 @@ def _attached_preparation(
                     stopped.set()
 
             try:
-                await prepare_attached(
-                    args, config, on_ready=prepared, release=stopped.wait,
-                    **({"prepared_context": prepared_context} if prepared_context is not None else {}),
-                )
+                with remote_mutation_scope(mutation_hook):
+                    await prepare_attached(
+                        args, config, on_ready=prepared, release=stopped.wait,
+                        **({"prepared_context": prepared_context} if prepared_context is not None else {}),
+                    )
             except BaseException as exc:
                 if not isinstance(exc, asyncio.CancelledError) or not stop_requested.is_set():
                     state["error"] = exc

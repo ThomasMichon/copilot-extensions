@@ -1303,7 +1303,6 @@ def _ssh_session(
     from ssh_manager import ConnectionManager, TargetBusyError, TargetLock
 
     from .gh_account import credential_account_for_codespace
-    from ._peer_launch import ContextRefused
     from .lifecycle import account_for_codespace
 
     source = CodespaceSource(args.name, account=account_for_codespace(args.name))
@@ -1542,15 +1541,17 @@ def _ssh_session(
         # the raw SSH channel (a cat/mv), so it runs before relay provisioning
         # and independent of --no-relay. Degrade-safe: any read/write/identity
         # failure proceeds.
+        nonlocal remote_state_touched
+        remote_state_touched = True
         if not await _check_cross_harness_fence(
             manager, args.name, fence_holder_ref,
             force=getattr(args, "force_claim", False),
         ):
+            # Confirmed read-only refusal: no remote marker was written.
+            remote_state_touched = False
             ct.note("claim", "failure", "lease_conflict")
             await manager.disconnect(args.name)
             return _BUSY_EXIT
-        nonlocal remote_state_touched
-        remote_state_touched = True
 
         if not args.no_relay:
             # Stage 4 (target-auth-env): deploy the CodeSpace-side relay helpers

@@ -75,14 +75,22 @@ def test_same_holder_verified_alias_continues_and_rotates_token(
     isolated_leases: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    wt_path = _make_wt(isolated_leases, "wt-1")
+    # Relocated / custom-path directory whose basename != worktree_id ("wt-1")
+    # must still be accepted when authoritative owner_ref + owner_worktree_dir match.
+    wt_path = _make_wt(isolated_leases, "custom-checkout-dir")
+    requested_path = wt_path.swapcase() if sys.platform == "win32" else wt_path
     initial = _seed_alias_claim(monkeypatch)
     seen_timeouts: list[tuple[str, float | None]] = []
 
     def fake_owner_ref(explicit: str | None = None, session_id: str | None = None) -> str:
-        assert coord._RUN_CWD.get() == wt_path
+        assert coord._RUN_CWD.get() == requested_path
         seen_timeouts.append(("owner_ref", coord._RUN_TIMEOUT.get()))
         return "m/p/wt-1"
+
+    def fake_owner_dir(*, session_id: str | None = None) -> str:
+        assert coord._RUN_CWD.get() == requested_path
+        seen_timeouts.append(("owner_worktree_dir", coord._RUN_TIMEOUT.get()))
+        return wt_path
 
     def fake_inspect(name: str) -> dict[str, Any]:
         seen_timeouts.append(("inspect", coord._RUN_TIMEOUT.get()))
@@ -99,6 +107,7 @@ def test_same_holder_verified_alias_continues_and_rotates_token(
         return coord.L2Result("ok", token=_TOK2)
 
     monkeypatch.setattr(coord, "owner_ref", fake_owner_ref)
+    monkeypatch.setattr(coord, "owner_worktree_dir", fake_owner_dir)
     monkeypatch.setattr(coord, "inspect", fake_inspect)
     monkeypatch.setattr(coord, "renew", fake_renew)
     monkeypatch.setattr(
@@ -108,11 +117,11 @@ def test_same_holder_verified_alias_continues_and_rotates_token(
 
     receipt = claim_admission.claim_with_receipt(
         "cs-1",
-        wt_path,
+        requested_path,
         active={wt_path},
         holder_ref="m/p/wt-1",
     )
-    assert receipt.lease.worktree == wt_path
+    assert receipt.lease.worktree == requested_path
     assert receipt.lease.lease_token == _TOK2
     assert receipt.lease.acquired_at == initial.acquired_at
     assert receipt.created_local is False
@@ -120,6 +129,7 @@ def test_same_holder_verified_alias_continues_and_rotates_token(
     # Read-only checks are bounded; mutating CAS renew uses standard timeout.
     assert seen_timeouts == [
         ("owner_ref", claim_admission._ALIAS_VERIFY_TIMEOUT),
+        ("owner_worktree_dir", claim_admission._ALIAS_VERIFY_TIMEOUT),
         ("inspect", claim_admission._ALIAS_VERIFY_TIMEOUT),
         ("renew", None),
     ]
@@ -127,7 +137,7 @@ def test_same_holder_verified_alias_continues_and_rotates_token(
 
     stored = lease_mod.get_lease("cs-1")
     assert stored is not None
-    assert stored.worktree == wt_path
+    assert stored.worktree == requested_path
     assert stored.lease_token == _TOK2
 
 
@@ -137,6 +147,9 @@ def test_alias_rejects_mismatched_local_owner_path_or_foreign_project(
 ) -> None:
     _seed_alias_claim(monkeypatch)
     before = lease_mod.LEASE_FILE.read_bytes()
+    wt_root = _make_wt(isolated_leases, "wt-1")
+    wt_subdir = isolated_leases / "wt-1" / "subdir"
+    wt_subdir.mkdir(parents=True)
     other_wt = _make_wt(isolated_leases, "wt-victim")
     same_leaf = isolated_leases / "other-proj" / "wt-1"
     same_leaf.mkdir(parents=True)
@@ -146,10 +159,15 @@ def test_alias_rejects_mismatched_local_owner_path_or_foreign_project(
         lambda *a, **k: pytest.fail("must reject unbound owner before inspect"),
     )
     monkeypatch.setattr(coord, "owner_ref", lambda *a, **k: "m/p/wt-1")
+    monkeypatch.setattr(coord, "owner_worktree_dir", lambda **k: wt_root)
 
     # Different worktree path supplied via --effort must be rejected.
     with pytest.raises(lease_mod.ClaimConflict):
         lease_mod.claim("cs-1", other_wt, active={other_wt}, holder_ref="m/p/wt-1")
+
+    # Subdirectory inside the worktree must be rejected (not authoritative root).
+    with pytest.raises(lease_mod.ClaimConflict):
+        lease_mod.claim("cs-1", str(wt_subdir), active={wt_root}, holder_ref="m/p/wt-1")
 
     # Non-existent path must be rejected even with matching leaf name.
     missing = str(isolated_leases / "missing" / "wt-1")
@@ -158,10 +176,44 @@ def test_alias_rejects_mismatched_local_owner_path_or_foreign_project(
 
     # Same leaf directory in a DIFFERENT project must be rejected via cwd-scoped owner_ref.
     monkeypatch.setattr(coord, "owner_ref", lambda *a, **k: "m/other-proj/wt-1")
+    monkeypatch.setattr(coord, "owner_worktree_dir", lambda **k: str(same_leaf))
     with pytest.raises(lease_mod.ClaimConflict):
         lease_mod.claim("cs-1", str(same_leaf), active={str(same_leaf)}, holder_ref="m/p/wt-1")
 
     assert lease_mod.LEASE_FILE.read_bytes() == before
+
+
+def test_alias_persists_rotated_token_when_l1_ttl_crosses_during_renewal(
+    isolated_leases: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_path = _make_wt(isolated_leases, "wt-1")
+    _seed_alias_claim(monkeypatch)
+    monkeypatch.setattr(coord, "owner_ref", lambda *a, **k: "m/p/wt-1")
+    monkeypatch.setattr(coord, "owner_worktree_dir", lambda **k: wt_path)
+    monkeypatch.setattr(
+        coord, "inspect",
+        lambda name: {"state": "leased", "live": True, "holder": "m/p/wt-1", "token": _TOK1},
+    )
+
+    real_time = time.time
+    clock = [real_time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    def slow_renew(name: str, token: str, **kw: Any) -> coord.L2Result:
+        # Advance clock past L1 TTL before the second lock block runs _prune().
+        clock[0] += lease_mod.DEFAULT_TTL + 60.0
+        return coord.L2Result("ok", token=_TOK2)
+
+    monkeypatch.setattr(coord, "renew", slow_renew)
+
+    claimed = lease_mod.claim("cs-1", wt_path, active={wt_path}, holder_ref="m/p/wt-1")
+    assert claimed.worktree == wt_path
+    assert claimed.lease_token == _TOK2
+    stored = lease_mod.get_lease("cs-1")
+    assert stored is not None
+    assert stored.worktree == wt_path
+    assert stored.lease_token == _TOK2
 
 
 @pytest.mark.parametrize(
@@ -185,6 +237,7 @@ def test_alias_verification_fails_closed_on_unconfirmed_shared_state(
     _seed_alias_claim(monkeypatch)
     before = lease_mod.LEASE_FILE.read_bytes()
     monkeypatch.setattr(coord, "owner_ref", lambda *a, **k: "m/p/wt-1")
+    monkeypatch.setattr(coord, "owner_worktree_dir", lambda **k: wt_path)
     monkeypatch.setattr(coord, "inspect", lambda name: shared)
     monkeypatch.setattr(
         coord, "renew",
@@ -229,6 +282,7 @@ def test_alias_renewal_requires_confirmed_valid_cas_token(
     _seed_alias_claim(monkeypatch)
     before = lease_mod.LEASE_FILE.read_bytes()
     monkeypatch.setattr(coord, "owner_ref", lambda *a, **k: "m/p/wt-1")
+    monkeypatch.setattr(coord, "owner_worktree_dir", lambda **k: wt_path)
     monkeypatch.setattr(
         coord, "inspect",
         lambda name: {"state": "leased", "live": True, "holder": "m/p/wt-1", "token": _TOK1},
@@ -247,6 +301,7 @@ def test_alias_aborts_without_releasing_preexisting_l2_if_local_row_mutated(
     wt_path = _make_wt(isolated_leases, "wt-1")
     _seed_alias_claim(monkeypatch)
     monkeypatch.setattr(coord, "owner_ref", lambda *a, **k: "m/p/wt-1")
+    monkeypatch.setattr(coord, "owner_worktree_dir", lambda **k: wt_path)
     monkeypatch.setattr(
         coord, "inspect",
         lambda name: {"state": "leased", "live": True, "holder": "m/p/wt-1", "token": _TOK1},
@@ -281,6 +336,7 @@ def test_alias_preserves_rotated_token_when_deploy_hold_races_in(
     wt_path = _make_wt(isolated_leases, "wt-1")
     _seed_alias_claim(monkeypatch)
     monkeypatch.setattr(coord, "owner_ref", lambda *a, **k: "m/p/wt-1")
+    monkeypatch.setattr(coord, "owner_worktree_dir", lambda **k: wt_path)
     monkeypatch.setattr(
         coord, "inspect",
         lambda name: {"state": "leased", "live": True, "holder": "m/p/wt-1", "token": _TOK1},
@@ -348,11 +404,13 @@ def test_rollback_fresh_connect_claim_never_releases_adopted_l2_and_settles_toke
     )
     assert claim_admission.rollback_fresh_connect_claim("cs-adopted", adopted_receipt, "m/p/a") is False
 
-    # Tokenless fresh claim rolls back AND settles journaled obligation under claim_guard.
+    # Tokenless fresh claim settles BEFORE deleting local custody under claim_guard,
+    # and retains local custody for retry when settlement is not confirmed.
     from agent_codespaces import claim_return
 
     settled: list[tuple[str, str, bool, bool]] = []
     guard_events: list[str] = []
+    settle_ok = [False]
 
     from contextlib import contextmanager
 
@@ -369,25 +427,31 @@ def test_rollback_fresh_connect_claim_never_releases_adopted_l2_and_settles_toke
     ) -> bool:
         guard_events.append("settle")
         settled.append((name, holder, released, confirmed))
-        return True
+        return settle_ok[0]
 
     def fake_release(name: str, owner: str, expected: Any) -> bool:
         guard_events.append("release")
         return True
 
-    monkeypatch.setattr("agent_codespaces.claim_guard.claim_guard", spy_guard)
-    monkeypatch.setattr(claim_return, "_release_claim", fake_release)
-    monkeypatch.setattr(coord, "settle_obligation", fake_settle)
-    tokenless = lease_mod.Lease(
-        codespace="cs-tokless", effort="", pid=os.getpid(), host=lease_mod._this_host(),
-        acquired_at=1.0, heartbeat_at=1.0, worktree="/wt/a", lease_token="",
-    )
+    tokenless = lease_mod.claim("cs-tokless", "/wt/a", active={"/wt/a"}, coordinate=False)
     tokenless_receipt = claim_admission.ClaimReceipt(
         lease=tokenless, created_local=True, acquired_l2=False, prior_lease=None,
     )
+    monkeypatch.setattr("agent_codespaces.claim_guard.claim_guard", spy_guard)
+    monkeypatch.setattr(claim_return, "_release_claim", fake_release)
+    monkeypatch.setattr(coord, "settle_obligation", fake_settle)
+
+    # First attempt: settlement fails -> local row retained, release NOT called.
+    assert claim_admission.rollback_fresh_connect_claim("cs-tokless", tokenless_receipt, "m/p/a") is False
+    assert lease_mod.get_lease("cs-tokless") == tokenless
+    assert guard_events == ["enter:cs-tokless", "settle", "exit:cs-tokless"]
+
+    # Retry once settlement succeeds -> settle runs BEFORE release under claim_guard.
+    guard_events.clear()
+    settle_ok[0] = True
     assert claim_admission.rollback_fresh_connect_claim("cs-tokless", tokenless_receipt, "m/p/a") is True
-    assert settled == [("cs-tokless", "m/p/a", True, True)]
-    assert guard_events == ["enter:cs-tokless", "release", "settle", "exit:cs-tokless"]
+    assert settled == [("cs-tokless", "m/p/a", True, True)] * 2
+    assert guard_events == ["enter:cs-tokless", "settle", "release", "exit:cs-tokless"]
 
 
 def test_ssh_target_lock_busy_rolls_back_fresh_claim_restores_borrow_and_preserves_preexisting(
@@ -540,13 +604,93 @@ def test_ssh_rolls_back_on_pre_remote_cancel_and_retains_after_remote_touch(
     async def fail_provision(*a: Any, **k: Any) -> Any:
         raise asyncio.CancelledError
 
+    # Cancellation inside _check_cross_harness_fence must retain custody (possible marker write).
+    async def cancel_in_fence(*a: Any, **k: Any) -> bool:
+        raise asyncio.CancelledError
+
     monkeypatch.setattr(ConnectionManager, "ensure_connected", ok_connect)
+    monkeypatch.setattr(cli, "_check_cross_harness_fence", cancel_in_fence)
+
+    with pytest.raises(asyncio.CancelledError):
+        cli.main(["ssh", "cs-fence-cancel", "--effort", "effort-a", "--no-relay"])
+    fence_retained = lease_mod.get_lease("cs-fence-cancel")
+    assert fence_retained is not None
+    assert fence_retained.worktree == "effort-a"
+
     monkeypatch.setattr(cli, "_check_cross_harness_fence", ok_fence)
     monkeypatch.setattr(cli, "_provision_repo_hooks", fail_provision)
 
     with pytest.raises(asyncio.CancelledError):
         cli.main(["ssh", "cs-touched", "--effort", "effort-a", "--no-relay"])
     retained = lease_mod.get_lease("cs-touched")
+    assert retained is not None
+    assert retained.worktree == "effort-a"
+
+
+def test_copilot_rolls_back_pre_remote_interrupts_and_retains_after_remote_write(
+    isolated_leases: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ssh_manager import TargetLock
+
+    monkeypatch.setattr(
+        "agent_codespaces.config.load_merged_config",
+        lambda: SimpleNamespace(
+            credentials=SimpleNamespace(relay_port=9857),
+            resolved_workspace_folder_for=lambda repo: "/workspaces/r",
+        ),
+    )
+    monkeypatch.setattr("agent_codespaces.hosting_policy.require_codespace_hosting", lambda *a, **k: None)
+    monkeypatch.setattr("agent_codespaces.launch_policy.refused_exit_code", lambda name: None)
+    monkeypatch.setattr("agent_codespaces.copilot_detach.plan_for", lambda args, cfg: {"scope_id": "s", "workspace_folder": None})
+    monkeypatch.setattr("venue_copilot.live_session_for", lambda scope_id: None)
+    monkeypatch.setattr(lease_mod, "resolve_owner_worktree", lambda explicit=None, session_id=None: explicit or "/wt/a")
+    monkeypatch.setattr(lease_mod, "active_worktree_ids", lambda: {"/wt/a"})
+    monkeypatch.setattr(coord, "owner_ref", lambda session_id=None: None)
+    monkeypatch.setattr(TargetLock, "acquire", lambda self, force=False: None)
+    monkeypatch.setattr(TargetLock, "release", lambda self: None)
+
+    ns = argparse.Namespace(
+        name="cs-cop-int", worktree_id="wt-1", detach=False, stop=False,
+        receiving_support=None, ref_files=None, reverse_forwards=None,
+        local_forwards=None, ttl_seconds=None, keep_claim=False, dry_run=False,
+        force=False, force_claim=False, effort="effort-a", no_relay=False,
+        driver=None, ensure_mux=False,
+    )
+
+    # Ctrl-C during read_seed rolls back fresh claim.
+    monkeypatch.setattr(
+        "agent_codespaces.copilot_detach.read_seed",
+        lambda a: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        copilot_venue.cmd_copilot(ns, interactive_ssh=lambda *a, **k: 0)
+    assert lease_mod.get_lease("cs-cop-int") is None
+
+    # Ctrl-C during credential preflight rolls back fresh claim.
+    monkeypatch.setattr("agent_codespaces.copilot_detach.read_seed", lambda a: None)
+    monkeypatch.setattr(
+        copilot_venue, "github_credential_preflight",
+        lambda name: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        copilot_venue.cmd_copilot(ns, interactive_ssh=lambda *a, **k: 0)
+    assert lease_mod.get_lease("cs-cop-int") is None
+
+    # Failure AFTER a remote write was signaled retains custody.
+    monkeypatch.setattr(
+        copilot_venue, "github_credential_preflight",
+        lambda name: SimpleNamespace(ok=True, reason_code="", detail="", remedy=""),
+    )
+
+    def remote_writing_probe(name: str) -> None:
+        claim_admission.note_remote_mutation()
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(copilot_venue, "_ensure_agent_bridge_plugin", remote_writing_probe)
+    with pytest.raises(KeyboardInterrupt):
+        copilot_venue.cmd_copilot(ns, interactive_ssh=lambda *a, **k: 0)
+    retained = lease_mod.get_lease("cs-cop-int")
     assert retained is not None
     assert retained.worktree == "effort-a"
 
