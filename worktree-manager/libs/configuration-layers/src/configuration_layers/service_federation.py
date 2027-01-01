@@ -18,7 +18,7 @@ SCHEMA: Literal["copilot-extensions.service-federation"] = (
 )
 VERSION: Literal[1] = 1
 
-FederationDomain = Literal["vault", "pull-requests", "dispatch", "index", "chat"]
+FederationDomain = Literal["vault", "pull-requests", "dispatch", "index", "chat", "bridge"]
 FederationMode = Literal[
     "local-only",
     "federated-read",
@@ -29,7 +29,7 @@ FederationMode = Literal[
 UnavailablePolicy = Literal["pause", "fail", "local-fallback"]
 AuthKind = Literal["machine-proof", "az-login", "vault-capability"]
 
-DOMAINS: frozenset[str] = frozenset({"vault", "pull-requests", "dispatch", "index", "chat"})
+DOMAINS: frozenset[str] = frozenset({"vault", "pull-requests", "dispatch", "index", "chat", "bridge"})
 MODES: frozenset[str] = frozenset({
     "local-only",
     "federated-read",

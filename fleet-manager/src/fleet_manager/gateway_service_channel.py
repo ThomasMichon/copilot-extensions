@@ -15,7 +15,7 @@ import secrets
 from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from aiohttp import ClientWebSocketResponse, WSMsgType, web
@@ -48,6 +48,7 @@ REQUEST_HEADERS = frozenset({
 RESPONSE_HEADERS = frozenset({
     "content-type", "cache-control", "etag", "last-modified", "content-disposition",
     "vary", "date", "age", "expires",
+    "x-agent-bridge-hub-epoch", "x-agent-bridge-fleet-cursor", "x-agent-bridge-continuity",
 })
 
 
@@ -72,7 +73,7 @@ class ClientSocket(ClientWebSocketResponse):
             super().close(code=code, message=message), SEND_TIMEOUT)
 
 
-class ValueFreeLogger(logging.LoggerAdapter):
+class ValueFreeLogger(logging.LoggerAdapter[Any]):
     """aiohttp parser/handler diagnostics must not render supplied byte values."""
 
     def log(self, level: int, msg: object, *args: object, **kwargs: object) -> None:
@@ -152,7 +153,7 @@ def response_status(value: object) -> None:
     check(not 300 <= value <= 399 or value == 304, "invalid-backend-response", 502)
 
 
-def unpack(raw: object) -> dict:
+def unpack(raw: object) -> dict[str, Any]:
     check(isinstance(raw, str) and len(raw.encode("utf-8")) <= FRAME_BYTES)
     assert isinstance(raw, str)
     try:
@@ -160,15 +161,17 @@ def unpack(raw: object) -> dict:
     except planning.PlanError:
         raise TransportError("invalid-frame", 400) from None
     check(isinstance(value, dict))
+    assert isinstance(value, dict)
     return value
 
 
-def shape(value: dict, names: set[str]) -> None:
+def shape(value: dict[str, Any], names: set[str]) -> None:
     check(set(value) == names)
 
 
 def binary(value: object, maximum: int) -> bytes:
     check(isinstance(value, str) and len(value) <= 4 * ((maximum + 2) // 3))
+    assert isinstance(value, str)
     try:
         decoded = base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError):
@@ -177,7 +180,7 @@ def binary(value: object, maximum: int) -> bytes:
     return decoded
 
 
-def encode_frame(value: dict) -> str:
+def encode_frame(value: dict[str, Any]) -> str:
     raw = planning.canonical(value).decode("utf-8")
     check(len(raw.encode("utf-8")) <= FRAME_BYTES, "frame-limit", 413)
     return raw
@@ -190,7 +193,7 @@ async def send_encoded(
 
 
 async def send(
-    ws: web.WebSocketResponse | ClientWebSocketResponse, value: dict
+    ws: web.WebSocketResponse | ClientWebSocketResponse, value: dict[str, Any]
 ) -> None:
     await send_encoded(ws, encode_frame(value))
 
@@ -216,7 +219,7 @@ class Pending:
     method: str
     target_uri: str
     id: str = field(default_factory=lambda: secrets.token_hex(24))
-    queue: asyncio.Queue[dict | TransportError] = field(
+    queue: asyncio.Queue[dict[str, Any] | TransportError] = field(
         default_factory=lambda: asyncio.Queue(QUEUE_SIZE))
     phase: str = "initial"
     sequence: int = 0
@@ -239,16 +242,63 @@ class Channel:
 
     def __init__(self, ws: web.WebSocketResponse, authority: ServiceAuthority,
                  grant: ServiceGrant, *, caller_context: bool = False,
-                 services: tuple[ControllerService, ...] | None = None) -> None:
+                 services: tuple[ControllerService, ...] | None = None,
+                 websocket: bool = False,
+                 ws_budget: Any = None) -> None:
         self.ws, self.authority, self.grant = ws, authority, grant
         self.caller_context = caller_context
         self.services = services
+        self.websocket = websocket
         self.offer_epochs = {item: secrets.token_hex(24) for item in services or ()}
         self.services_revision = 0
         self.incarnation = secrets.token_hex(24)
         self.pending: dict[str, Pending] = {}
         self.retired: deque[str] = deque(maxlen=64)
+        self.websockets: dict[str, Any] = {}
+        self.retired_ws: deque[str] = deque(maxlen=128)
+        self.ws_budget: Any = None
+        self.writer: Any = None
+        if websocket:
+            from .gateway_service_ws import ChannelWriter, ReassemblyBudget
+            self.ws_budget = ws_budget if ws_budget is not None else ReassemblyBudget()
+            self.writer = ChannelWriter(ws)
         self.closed = False
+
+    def admit_ws(self, tunnel: Any) -> None:
+        from .gateway_service_ws import CHANNEL_WEBSOCKETS
+        self.authority.revalidate_service(self.grant)
+        check(not self.closed and self.websocket, "service-unavailable", 503)
+        check(len(self.websockets) < CHANNEL_WEBSOCKETS, "request-limit", 429)
+        self.websockets[tunnel.id] = tunnel
+
+    def close_ws_nowait(self, tunnel: Any, code: int, reason: str) -> None:
+        if not tunnel.close_sent and self.writer is not None and not self.ws.closed:
+            tunnel.close_sent = True
+            self.writer.send_nowait(
+                {"type": "ws_close", "id": tunnel.id, "code": code, "reason": reason},
+                high_priority=True,
+            )
+
+    def retire_ws(self, tunnel: Any, *, send_close: bool = False,
+                  code: int = 1000, reason: str = "") -> None:
+        removed = self.websockets.pop(tunnel.id, None) is tunnel
+        if removed:
+            self.retired_ws.append(tunnel.id)
+        tunnel.reassembly.clear()
+        if send_close and not tunnel.close_sent:
+            self.close_ws_nowait(tunnel, code, reason)
+
+    async def send_frame(self, value: dict[str, Any], *, high_priority: bool = True) -> None:
+        if self.writer is not None:
+            await self.writer.send(value, high_priority=high_priority)
+        else:
+            await send(self.ws, value)
+
+    async def send_raw(self, raw: str, *, high_priority: bool = True) -> None:
+        if self.writer is not None:
+            await self.writer.send_encoded(raw, high_priority=high_priority)
+        else:
+            await send_encoded(self.ws, raw)
 
     def admit(self, pending: Pending) -> None:
         self.authority.revalidate_service(self.grant)
@@ -262,8 +312,8 @@ class Channel:
         self.retired.append(pending.id)
         if not self.ws.closed:
             try:
-                await send(self.ws, {"type": "cancel", "id": pending.id})
-            except (OSError, asyncio.TimeoutError):
+                await self.send_frame({"type": "cancel", "id": pending.id})
+            except (OSError, asyncio.TimeoutError, TransportError):
                 await self.close("channel-disconnected")
 
     async def close(self, code: str = "channel-disconnected") -> None:
@@ -273,12 +323,19 @@ class Channel:
         for pending in self.pending.values():
             pending.fail("outcome-unknown" if pending.dispatched and pending.method
                          not in ("GET", "HEAD", "OPTIONS") else code)
+        ws_code = 1008 if code == "authorization-withdrawn" else 1001
+        for tunnel in list(self.websockets.values()):
+            tunnel.fail(ws_code, code)
+        self.websockets.clear()
+        if self.writer is not None:
+            await self.writer.close()
         self.authority.release_service(self.grant)
         await close_socket(self.ws, code=1001, message=code.encode("ascii"))
 
-    def receive(self, value: dict) -> None:
+    def receive(self, value: dict[str, Any]) -> None:
         kind, correlation = value.get("type"), value.get("id")
         check(isinstance(correlation, str) and len(correlation) == 48)
+        assert isinstance(correlation, str)
         pending = self.pending.get(correlation)
         if pending is None:
             check(correlation in self.retired, "unknown-correlation")
@@ -338,6 +395,12 @@ class Channel:
                 if value.get("type") == "services" and self.services is not None:
                     await self.update_services(value)
                     continue
+                if self.websocket and value.get("type") in (
+                    "ws_opened", "ws_reject", "ws_data", "ws_ack", "ws_close",
+                ):
+                    from .gateway_service_ws import handle_server_ws_frame
+                    handle_server_ws_frame(self, value)
+                    continue
                 try:
                     self.receive(value)
                 except ServicePolicyError:
@@ -350,7 +413,7 @@ class Channel:
         finally:
             await self.close()
 
-    async def update_services(self, value: dict) -> None:
+    async def update_services(self, value: dict[str, Any]) -> None:
         from .gateway_controller_services import admitted_services, services
 
         shape(value, {"type", "revision", "services"})

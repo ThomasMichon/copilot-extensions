@@ -6,14 +6,15 @@ import threading
 import time
 from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from functools import partial
 from types import MappingProxyType
 
 from .observation_binding import NativeObservationBinding as NativeObservationBinding
 from .watch_contract import PRSnapshot
+from .watch_lock_contention import Stage, attributed, retry_attributed
 from .watch_provider import fetch_snapshot
 from .watch_replay import ObservationTarget, ReplayEventTooLarge
 from .watch_replay_store import ReplayStore
-from single_instance_lease import OperationLockedError
 from .repository_contract import RepositoryBackpressure, RepositoryIdentity
 from typing import TYPE_CHECKING, Protocol, TypedDict, TypeVar, cast
 from .repository_native import (
@@ -185,17 +186,13 @@ class ReplayObserver:
             self._cycle.release()
 
     def _disk_call(
-        self, operation: Callable[[], _T], *, expires_at: int, checkpoint: Checkpoint | None,
+        self, stage: Stage, operation: Callable[[], _T], *,
+        expires_at: int, checkpoint: Checkpoint | None,
     ) -> _T:
         deadline = time.monotonic() + max(0, expires_at - self.store.clock())
-        while True:
-            self.store.check_current(expires_at, checkpoint)
-            try:
-                return operation()
-            except OperationLockedError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(min(.01, max(0, deadline - time.monotonic())))
+        return retry_attributed(
+            stage, operation, lambda: self.store.check_current(expires_at, checkpoint), deadline=deadline,
+        )
 
     def _observe(
         self, *, expires_at: int, checkpoint: Callable[[], None] | None,
@@ -204,16 +201,16 @@ class ReplayObserver:
         if self.store.repository_filtered:
             return self._observe_filtered(**authority)
         observed_at = int(self.store.clock())
-        result = self.store.sweep_timeouts(**authority)
+        result = attributed(Stage.REPLAY_SWEEP, lambda: self.store.sweep_timeouts(**authority))
         if result["status"] == "uncertain":
             return result
-        waiting = self.store.observation_targets(**authority)
+        waiting = attributed(Stage.REPLAY_TARGETS, lambda: self.store.observation_targets(**authority))
         if self.repositories is None:
             return self._consume(waiting, **authority)
         repositories = cast(_LegacyProjection, self.repositories)
         reconcile_revisions = getattr(repositories, "reconcile_filter_revisions", None)
         if callable(reconcile_revisions):
-            self._disk_call(lambda: reconcile_revisions(**authority), **authority)
+            self._disk_call(Stage.REPO_RECONCILE, lambda: reconcile_revisions(**authority), **authority)
         configured = {
             (binding.account, binding.repo) for binding in self.bindings.values()
             if binding.repository_identity is not None
@@ -256,7 +253,7 @@ class ReplayObserver:
         def _commit_chunk(chunk_keys: list[TargetKey]) -> None:
             batch_snaps = {k: prepared[k] for k in chunk_keys}
             batch_anc = {k: prepared_ancestry[k] for k in chunk_keys if k in prepared_ancestry}
-            self._disk_call(lambda: repositories.apply_facts(
+            self._disk_call(Stage.REPO_PUBLISH, lambda: repositories.apply_facts(
                 {}, batch_snaps, observed_at=observed_at,
                 **({"commit_ancestry": batch_anc} if batch_anc else {}),
                 **authority,
@@ -372,19 +369,21 @@ class ReplayObserver:
             scan["outcome"] == "unavailable" or "read_deferral" in scan
             for scan in inventories.values()
         )
-        repository_targets = self._disk_call(lambda: repositories.plans(inventories, **authority), **authority)
+        repository_targets = self._disk_call(
+            Stage.REPO_PLAN, lambda: repositories.plans(inventories, **authority), **authority,
+        )
         hydrated: frozenset[TargetKey] = frozenset()
         cached_keys: frozenset[TargetKey]
         if self._allowance.enabled:
             projection = self.repositories
             assert isinstance(projection, RepositoryProjection)
             cached_keys, hydrated = self._disk_call(
-                lambda: projection.retained_and_hydrated_keys(**authority), **authority,
+                Stage.REPO_PLAN, lambda: projection.retained_and_hydrated_keys(**authority), **authority,
             )
         else:
             cached_keys_fn = getattr(repositories, "cached_keys", None)
             cached_keys = (
-                self._disk_call(lambda: cached_keys_fn(**authority), **authority)
+                self._disk_call(Stage.REPO_PLAN, lambda: cached_keys_fn(**authority), **authority)
                 if callable(cached_keys_fn) else frozenset()
             )
         complete_repo_keys = {
@@ -427,7 +426,7 @@ class ReplayObserver:
             remaining_cycle_budget -= waiting_reads
         reconcile_pending_fn = getattr(repositories, "reconcile_pending_keys", None)
         pending_reconcile_keys: frozenset[TargetKey] = (
-            self._disk_call(lambda: reconcile_pending_fn(**authority), **authority)
+            self._disk_call(Stage.REPO_RECONCILE, lambda: reconcile_pending_fn(**authority), **authority)
             if callable(reconcile_pending_fn) else frozenset()
         )
         seen -= pending_reconcile_keys
@@ -443,7 +442,7 @@ class ReplayObserver:
         cold: list[TargetKey] = []
         rebuild_budget = 0
         if (keys or hint_available_keys) and read_budget > 0:
-            current_keys = self._disk_call(lambda: repositories.members(**authority), **authority)
+            current_keys = self._disk_call(Stage.REPO_PLAN, lambda: repositories.members(**authority), **authority)
             keys, cold = self._allowance.select_lanes(
                 keys, members=current_keys, hydrated=hydrated, reconcile=pending_reconcile_keys,
                 bindings=self.bindings,
@@ -645,7 +644,7 @@ class ReplayObserver:
         def check() -> None:
             self.store.check_current(expires_at, checkpoint)
         def demands_now() -> dict[str, PopulationDemand]:
-            return self._disk_call(lambda: repositories.demands(**authority), **authority)
+            return self._disk_call(Stage.FILTER_DEMANDS, lambda: repositories.demands(**authority), **authority)
         demands = demands_now()
         totals = {"observed": 0, "unavailable": 0, "unbound": 0}
         keys = sorted(demands)
@@ -708,7 +707,7 @@ class ReplayObserver:
             except RepositoryNativeUnavailable:
                 scan = {"outcome": "unavailable", "error": "population_unavailable", "pages": 0, "pulls": []}
             totals["unavailable"] += scan["outcome"] == "unavailable"
-            result = self._disk_call(lambda: repositories.apply(
+            result = self._disk_call(Stage.FILTER_PUBLISH, lambda: repositories.apply(
                 key, demand, scan, observed_at=observed_at, **authority,
             ), **authority)
             totals["observed"] += result["observed"]
@@ -855,14 +854,14 @@ class ReplayObserver:
         # loss; cancelling a Future is not proof that its native read settled.
         readers = ThreadPoolExecutor(max_workers=concurrency)
         next_sweep = 0.0
+        sweep = partial(self.store.sweep_timeouts, **authority)
         try:
             while pending or not exhausted:
                 self.store.check_current(expires_at, checkpoint)
                 now_mono = time.monotonic()
                 if now_mono >= next_sweep:
-                    result = self._disk_call(lambda: self.store.sweep_timeouts(**authority), **authority) if (
-                        pending
-                    ) else self.store.sweep_timeouts(**authority)
+                    result = (self._disk_call(Stage.REPLAY_SWEEP, sweep, **authority)
+                              if pending else attributed(Stage.REPLAY_SWEEP, sweep))
                     if result["status"] == "uncertain":
                         return result
                     next_sweep = now_mono + 0.5
@@ -884,7 +883,9 @@ class ReplayObserver:
                         continue
                     if (target.account, target.repo, target.number) not in cache_keys:
                         waiting = target
-                        target = self._disk_call(lambda: self.store.waiting_target(waiting, **authority), **authority)
+                        target = self._disk_call(
+                            Stage.REPLAY_TARGETS, lambda: self.store.waiting_target(waiting, **authority), **authority,
+                        )
                     if target is not None:
                         future = readers.submit(
                             self._read_with_defer, target, binding, stopped=stopped, **authority,
@@ -908,10 +909,9 @@ class ReplayObserver:
                         unavailable += 1
                     else:
                         try:
-                            result = self._disk_call(lambda: self.store.observe(target, snapshot, **authority),
-                                                     **authority) if (
-                                target.registration_ids or target.retention_epoch is not None
-                            ) else {"status": "observed"}
+                            result = self._disk_call(
+                                Stage.REPLAY_PUBLISH, lambda: self.store.observe(target, snapshot, **authority), **authority,
+                            ) if target.registration_ids or target.retention_epoch is not None else {"status": "observed"}
                         except ReplayEventTooLarge:
                             unavailable += 1
                         else:
@@ -920,7 +920,7 @@ class ReplayObserver:
                             observed += 1
                     if on_read is not None:
                         on_read(target, snapshot)
-                    result = self._disk_call(lambda: self.store.sweep_timeouts(**authority), **authority)
+                    result = self._disk_call(Stage.REPLAY_SWEEP, sweep, **authority)
                     if result["status"] == "uncertain":
                         return result
         finally:
