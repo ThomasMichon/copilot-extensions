@@ -45,6 +45,12 @@ guard = _load_cross_repo_guard()
     ("git stash list >| out.txt", True),
     ("git stash list >& out.txt", True),
     ("git stash list &> out.txt", True),
+    ("git stash list > '&notes.txt'", True),
+    (r"git stash list > \&notes.txt", True),
+    ("git stash list >& '1'", True),
+    ("git stash list > '$notes'", True),
+    (r"git stash list > \$notes", True),
+    (r"printf \>|git reset --hard", True),
     ('git stash list > "{root}/out.txt"', True),
     ('git stash list > "{outside}/out.txt"', False),
 ])

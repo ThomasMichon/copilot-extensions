@@ -783,8 +783,8 @@ def _shell_hit(
         if at_write_cmd or ">" in seg_hay:
             literal_targets = [
                 token.replace("\\", os.sep)
-                for token in parser.literal_write_targets(eff, tool)
-                if token and not token.startswith(("$", "%", "~"))
+                for token in parser.literal_write_targets(eff, tool, skip_expansions=True)
+                if token
             ]
         if literal_targets:
             for a in anchors:

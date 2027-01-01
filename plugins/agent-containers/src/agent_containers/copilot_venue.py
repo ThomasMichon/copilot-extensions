@@ -336,24 +336,23 @@ def cmd_copilot(
                         started=preparation_started,
                     )
                     raise
-                remote_command = attached_launch_command(
-                    remote_command, cast(str, prepared_context.get("workspace")),
-                )
+                workspace = cast(str, prepared_context.get("workspace"))
+                remote_command = attached_launch_command(remote_command, workspace)
+                if anchor_mode and isinstance(workspace, str):
+                    import shlex
+                    from .container_shims import workspace_base_repo_reconcile_prefix
+
+                    reconcile_cmd = workspace_base_repo_reconcile_prefix(workspace)
+                    if reconcile_cmd:
+                        words = shlex.split(remote_command)
+                        if len(words) == 3 and words[:2] == ["bash", "-lc"]:
+                            remote_command = f"bash -lc {shlex.quote(f'{reconcile_cmd} && {words[2]}')}"
                 if auth_env:
                     remote_command = auth.wrap_manager_shell(remote_command, auth_env, remote_env)
                 elif remote_env:
                     from .ssh_transport import build_remote_command
                     remote_command = build_remote_command(remote_command, remote_env)
-                reconcile_prefix = ""
-                if anchor_mode and isinstance(prepared_context.get("workspace"), str):
-                    from .container_shims import workspace_base_repo_reconcile_prefix
-
-                    reconcile_cmd = workspace_base_repo_reconcile_prefix(
-                        cast(str, prepared_context["workspace"])
-                    )
-                    if reconcile_cmd:
-                        reconcile_prefix = f"{reconcile_cmd} && "
-                remote_command = preparation + reconcile_prefix + remote_command
+                remote_command = preparation + remote_command
                 spawn_cmd = build_ssh_command(
                     ssh_config, remote_command,
                     reverse_forwards=reverse_forwards, pty=True,

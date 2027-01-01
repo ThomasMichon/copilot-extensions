@@ -1756,6 +1756,14 @@ def test_shell_git_stash_mutating_or_unallowlisted_from_anchor_denies(
     "git stash list >& notes.txt",
     "git stash list &> notes.txt",
     "git stash list &>> notes.txt",
+    "git stash list > '&notes.txt'",
+    r"git stash list > \&notes.txt",
+    "git stash list >& '1'",
+    "git stash list > '$notes'",
+    r"git stash list > \$notes",
+    "git stash list > '~notes'",
+    "git stash list > '%notes%'",
+    r"printf \>|git reset --hard",
     "git branch --show-current > branch.txt",
 ])
 def test_shell_readonly_git_with_relative_redirect_into_anchor_denies(

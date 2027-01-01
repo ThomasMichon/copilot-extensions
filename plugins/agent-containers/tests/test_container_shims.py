@@ -448,3 +448,26 @@ def test_acp_launch_includes_workspace_base_repo_reconcile_without_detach(
     assert "register-project-entry" in captured[0]
     assert "--base-repo </dev/null >/dev/null 2>&1" in captured[0]
     assert captured[0].endswith("repository_policy_launch")
+
+
+def test_attached_launch_reconciles_after_sourcing_remote_env_and_preserves_manager_args() -> None:
+    import shlex
+    from agent_containers import copilot_process_auth as process_auth
+    from agent_containers.plugin_preparation import attached_launch_command
+
+    workspace = "/workspaces/example-repo"
+    base_cmd = attached_launch_command("bash -lc 'agent-worktrees copilot --anchor'", workspace)
+    reconcile = container_shims.workspace_base_repo_reconcile_prefix(workspace)
+    words = shlex.split(base_cmd)
+    assert len(words) == 3 and words[:2] == ["bash", "-lc"]
+    combined = f"bash -lc {shlex.quote(f'{reconcile} && {words[2]}')}"
+    wrapped = process_auth.wrap_manager_shell(combined, "/tmp/auth-dir/auth.env", "/tmp/remote.env")
+    # Preparation gates the single exec bash -lc wrapper, remote_env is sourced
+    # BEFORE reconciliation runs, and manager args stay appended at the end.
+    final = 'bash "/tmp/prep.sh" >&2 && ' + wrapped
+    assert final.startswith('bash "/tmp/prep.sh" >&2 && exec bash -lc ')
+    inner = shlex.split(wrapped)[3]
+    assert inner.index(". /tmp/remote.env") < inner.index("register-project-entry")
+    assert inner.index("register-project-entry") < inner.index("agent-worktrees copilot --anchor")
+    assert inner.index("agent-worktrees copilot --anchor") < inner.index("--launch-result-file=")
+    assert "--copilot-process-launcher=" in inner
