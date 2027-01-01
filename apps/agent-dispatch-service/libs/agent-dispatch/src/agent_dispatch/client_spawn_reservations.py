@@ -174,6 +174,8 @@ class SpawnReservationClientMixin:
         resume_requested: bool | None = None,
         task_status: str | None = None,
         latest_only: bool = False,
+        before_reserved_at: float | None = None,
+        before_key: str | None = None,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
         """List spawn reservations, newest first, optionally filtered.
@@ -220,6 +222,10 @@ class SpawnReservationClientMixin:
             params["task_status"] = task_status
         if latest_only:
             params["latest_only"] = latest_only
+        if before_reserved_at is not None:
+            params["before_reserved_at"] = before_reserved_at
+        if before_key is not None:
+            params["before_key"] = before_key
         response = self._http.get("/spawn-reservations", params=params)
         reservations = self._unwrap(response)
         if pool_instance is not None and response.headers.get("X-Dispatch-Pool-Instance") != "pool-instance/v1":

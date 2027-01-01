@@ -134,6 +134,9 @@ class RequestSpawnReleaseBody(BaseModel):
 
 class RetireSpawnBody(ReservationDetailBody):
     exact_absence: bool = False
+    expected_worktree: str | None = None
+    expected_startup_revision: int | None = None
+    require_no_native: bool = False
 
 
 class ValidateConclusionClaimBody(BaseModel):
@@ -558,6 +561,9 @@ def register_spawn_routes(
                 detail=body.detail,
                 conclusion_state=body.conclusion_state,
                 conclusion_detail=body.conclusion_detail,
+                expected_worktree=body.expected_worktree,
+                expected_startup_revision=body.expected_startup_revision,
+                require_no_native=body.require_no_native,
             )
             if task is not None:
                 abandoned.append(task)
@@ -725,6 +731,8 @@ def register_spawn_routes(
         resume_requested: bool | None = None,
         task_status: str | None = None,
         latest_only: bool = False,
+        before_reserved_at: float | None = None,
+        before_key: str | None = None,
         limit: int = 200,
     ) -> list[Json]:
         instance = None
@@ -763,6 +771,8 @@ def register_spawn_routes(
                 resume_requested=resume_requested,
                 task_status=task_statuses,
                 latest_only=latest_only,
+                before_reserved_at=before_reserved_at,
+                before_key=before_key,
                 limit=limit,
             ))
         ]

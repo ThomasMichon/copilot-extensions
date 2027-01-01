@@ -30,12 +30,22 @@ class SpawnReleaseMixin:
         detail: str | None = None,
         conclusion_state: str | None = None,
         conclusion_detail: str | None = None,
+        expected_worktree: str | None = None,
+        expected_startup_revision: int | None = None,
+        require_no_native: bool = False,
         now: float | None = None,
     ) -> SpawnReservation:
         """Retire a release on exact absence without reviving historical ownership."""
         return self.retire_spawn_outcome(
-            key, exact_absence=exact_absence, detail=detail, conclusion_state=conclusion_state,
-            conclusion_detail=conclusion_detail, now=now,
+            key,
+            exact_absence=exact_absence,
+            detail=detail,
+            conclusion_state=conclusion_state,
+            conclusion_detail=conclusion_detail,
+            expected_worktree=expected_worktree,
+            expected_startup_revision=expected_startup_revision,
+            require_no_native=require_no_native,
+            now=now,
         )[0]
 
     def retire_spawn_outcome(
@@ -46,13 +56,20 @@ class SpawnReleaseMixin:
         detail: str | None = None,
         conclusion_state: str | None = None,
         conclusion_detail: str | None = None,
+        expected_worktree: str | None = None,
+        expected_startup_revision: int | None = None,
+        require_no_native: bool = False,
         now: float | None = None,
     ) -> tuple[SpawnReservation, Task | None]:
         """Retire a release and report the task it abandoned, when it settled one.
 
         The abandonment commits with the retirement, so the caller publishes its
-        terminal transition exactly once.
+        terminal transition exactly once. When ``require_no_native`` is set,
+        the transaction atomically verifies the probed worktree, startup
+        revision, and absence of any recorded handle or receipt-backed native
+        identity before fencing startup and retiring the reservation.
         """
+        from .ordinary_native_bindings import reservation_native_identity
         from .queue_spawn_reservations import _newer_worktree_reservation, _validate_conclusion_claim
 
         if not exact_absence:
@@ -74,7 +91,33 @@ class SpawnReleaseMixin:
                 conn.execute("COMMIT")
                 raise TaskError(f"reservation {key} is {row['state']!r}, not releasing")
             require_no_cooling(row)
-            if not row["startup_complete"] and not row["startup_fenced"]:
+            if expected_worktree is not None and row["worktree"] != expected_worktree:
+                conn.execute("ROLLBACK")
+                raise TaskError(
+                    f"reservation {key} worktree changed; handle-less retirement refused"
+                )
+            if (
+                expected_startup_revision is not None
+                and row["startup_revision"] != expected_startup_revision
+            ):
+                conn.execute("ROLLBACK")
+                raise TaskError(
+                    f"reservation {key} startup revision changed; handle-less retirement refused"
+                )
+            if require_no_native:
+                if row["session_handle"] or reservation_native_identity(conn, row) is not None:
+                    conn.execute("ROLLBACK")
+                    raise TaskError(
+                        f"reservation {key} recorded a handle or native identity; "
+                        "handle-less retirement refused"
+                    )
+            fence_startup = bool(
+                require_no_native
+                and expected_startup_revision is not None
+                and not row["startup_complete"]
+                and not row["startup_fenced"]
+            )
+            if not row["startup_complete"] and not row["startup_fenced"] and not fence_startup:
                 raise TaskError("spawn retirement requires completed startup; original caller remains unresolved")
             if historical and (conclusion_state is not None or conclusion_detail is not None):
                 if _newer_worktree_reservation(conn, row, key) is not None:
@@ -89,6 +132,7 @@ class SpawnReleaseMixin:
             conn.execute(
                 "UPDATE spawn_reservations SET state = ?, updated_at = ?, "
                 "native_release_pending = 0, "
+                "startup_fenced = CASE WHEN ? THEN 1 ELSE startup_fenced END, "
                 "conversation_retired = CASE WHEN ? THEN 1 ELSE conversation_retired END, "
                 "detail = COALESCE(?, detail), "
                 "conclusion_state = CASE WHEN ? IS NOT NULL THEN ? "
@@ -98,6 +142,7 @@ class SpawnReleaseMixin:
                 (
                     to_state,
                     ts,
+                    fence_startup,
                     historical,
                     detail,
                     conclusion_state,

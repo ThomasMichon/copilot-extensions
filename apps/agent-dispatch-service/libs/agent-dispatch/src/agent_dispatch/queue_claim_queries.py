@@ -509,6 +509,8 @@ class QueueClaimQueriesMixin:
         resume_requested: bool | None = None,
         task_status: str | Sequence[str] | None = None,
         latest_only: bool = False,
+        before_reserved_at: float | None = None,
+        before_key: str | None = None,
         limit: int = 200,
     ) -> builtins.list[SpawnReservation]:
         """List spawn reservations, newest first, optionally filtered.
@@ -603,6 +605,13 @@ class QueueClaimQueriesMixin:
             statuses = [task_status] if isinstance(task_status, str) else list(task_status)
             clauses.append(f"t.status IN ({','.join('?' * len(statuses))})")
             params.extend(statuses)
+        if before_reserved_at is not None:
+            if before_key is not None:
+                clauses.append("(r.reserved_at < ? OR (r.reserved_at = ? AND r.key < ?))")
+                params.extend([before_reserved_at, before_reserved_at, before_key])
+            else:
+                clauses.append("r.reserved_at < ?")
+                params.append(before_reserved_at)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         from_clause = (
             "FROM pool_reservation_bindings p CROSS JOIN spawn_reservations r ON r.key = p.reservation_key "
@@ -616,7 +625,7 @@ class QueueClaimQueriesMixin:
             query = (
                 f"SELECT r.* {from_clause}"
                 f"{'JOIN tasks t ON t.id = r.task_id ' if join_tasks else ''}"
-                f"{where} ORDER BY r.reserved_at DESC"
+                f"{where} ORDER BY r.reserved_at DESC, r.key DESC"
             )
             if pool_accountable:
                 from .queue_pool_accountability import ReservationAccountability

@@ -718,6 +718,15 @@ def worktree_directory_present(
         data = json.loads(out)
     except json.JSONDecodeError:
         return None
+    if isinstance(data, dict):
+        availability = data.get("availability")
+        if isinstance(availability, dict):
+            avail_status = availability.get("status")
+            if isinstance(avail_status, str) and avail_status.strip().casefold() in {
+                "advisory",
+                "stale",
+            }:
+                return None
     wts = data.get("worktrees", data) if isinstance(data, dict) else data
     if not isinstance(wts, list):
         return None

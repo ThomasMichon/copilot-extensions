@@ -69,6 +69,7 @@ def pool_placement_contract() -> dict[str, object]:
         "worker_decline_binding_recovery_versions": [1],
         "worker_decline_closeout_complete": False,
         "worker_submission_readiness_versions": [1],
+        "guarded_handleless_retire_versions": [1],
         "worker_submission_scope": "retained-workspace-assignments",
         "automatic_lane_migration": False, "startup_retry_policy_complete": False,
     }
