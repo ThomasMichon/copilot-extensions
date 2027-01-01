@@ -1,0 +1,5 @@
+{
+  "contract": "worktree-manager.user-marketplace-rollback",
+  "version": 1,
+  "capabilities": ["promoted-user-marketplace-rollback"]
+}

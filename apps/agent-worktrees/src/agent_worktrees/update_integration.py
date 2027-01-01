@@ -216,16 +216,48 @@ def _finish_binstubs(
     import inspect
     from . import _promoted_overlay_discovery, knowledge_overlay_refresh, promoted_footprint_overlay
 
-    def _run_overlay(key: str, label: str, fn: Any, active_key: str) -> None:
+    def _run_overlay(key: str, label: str, fn: Any, active_key: str, *, extra_kwargs: dict[str, Any] | None = None) -> None:
         t0 = time.monotonic()
         try:
+            params = inspect.signature(fn).parameters
+            call_kw: dict[str, Any] = {}
+            if "active_only" in params:
+                call_kw["active_only"] = True
+            if extra_kwargs:
+                for k, v in extra_kwargs.items():
+                    if k in params:
+                        call_kw[k] = v
             with _selected_payload(payload, environment):
-                rep = fn(active_only=True) if "active_only" in inspect.signature(fn).parameters else fn()
+                rep = fn(**call_kw)
+            user_mp = rep.get("user_global_marketplace") if isinstance(rep, dict) else None
             if rep["errors"]:
                 detail = "; ".join(f"{i['checkout']}: {i['error']}" for i in rep["errors"][:3])
                 output.warn(f"{label} had errors: {detail}")
                 update_events.record("binstubs", key, f"partial: {detail}", started=t0, required=False)
-            elif rep[active_key] or rep["changed"]:
+            elif isinstance(user_mp, dict) and user_mp.get("action") == "skipped_incompatible_installed_plugins":
+                names = ", ".join(str(p) for p in user_mp.get("incompatible_plugins", []))
+                src_label = (
+                    "mirror plugins"
+                    if user_mp.get("incompatible_source") == "mirror"
+                    else "cached plugins"
+                )
+                remediation = str(user_mp.get("remediation", ""))
+                output.warn(f"User-global marketplace reconciliation deferred ({src_label}: {names}): {remediation}")
+                update_events.record(
+                    "binstubs", key, f"deferred (incompatible {src_label}: {names})",
+                    started=t0, required=False,
+                )
+            elif isinstance(user_mp, dict) and user_mp.get("action") == "skipped_mismatched_mirror_repo":
+                remediation = str(
+                    user_mp.get("remediation")
+                    or "Sync main-marketplace from this profile's upstream and retry with --include-user-settings."
+                )
+                output.warn(f"User-global marketplace reconciliation deferred (mirror repository mismatch): {remediation}")
+                update_events.record(
+                    "binstubs", key, "deferred (mirror repository mismatch)",
+                    started=t0, required=False,
+                )
+            elif rep[active_key] or rep["changed"] or (isinstance(user_mp, dict) and user_mp.get("changed")):
                 update_events.record(
                     "binstubs", key, f"OK ({rep['processed']} checked, {rep['changed']} updated)",
                     started=t0, required=False,
@@ -234,7 +266,27 @@ def _finish_binstubs(
             output.warn(f"{label} skipped: {error}")
             update_events.record("binstubs", key, f"failed: {error}", started=t0, required=False)
 
+    from ._promoted_overlay_cli import STANDING_MAIN_HANDOFF_ENV, manager_supports_user_marketplace_rollback
+
+    selected_manager_root: Path | None = None
+    if manager_owned_by_controller and selection is not None and selection.adoption is not None:
+        selected_manager_root = selection.adoption.root
+    elif isinstance(recovery, manager_recovery.RecoveryResult) and recovery.adoption is not None:
+        selected_manager_root = recovery.adoption.root
+    elif recovery["status"] != "not-adopted":
+        selected_manager_root = manager_launch_cli._worktree_manager_root().expanduser()
+    explicit_opt_in = (
+        os.environ.get(STANDING_MAIN_HANDOFF_ENV) == "1"
+        or environment.get(STANDING_MAIN_HANDOFF_ENV) == "1"
+    )
+    include_user = explicit_opt_in and manager_supports_user_marketplace_rollback(selected_manager_root)
     with _promoted_overlay_discovery.snapshot_reuse():
-        _run_overlay("promoted-overlays", "Promoted-footprint overlay refresh", promoted_footprint_overlay.refresh_managed_overlays, "override_active")
+        _run_overlay(
+            "promoted-overlays",
+            "Promoted-footprint overlay refresh",
+            promoted_footprint_overlay.refresh_managed_overlays,
+            "override_active",
+            extra_kwargs={"include_user_settings": True} if include_user else None,
+        )
         _run_overlay("knowledge-overlays", "Knowledge plugin overlay refresh", knowledge_overlay_refresh.refresh_paired_overlays, "processed")
     return current

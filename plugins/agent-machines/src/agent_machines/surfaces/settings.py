@@ -28,6 +28,7 @@ from plugin_activation import (
     read_json_object,
     remove_activation_entries,
 )
+from plugin_activation.state import write_json_object_atomic
 
 from ._common import (
     SurfaceStateError,
@@ -37,8 +38,6 @@ from ._common import (
     diff_keys,
     merge_enforce,
     merge_floor,
-    read_json,
-    write_json_atomic,
 )
 
 SURFACE = "copilot.settings"
@@ -85,9 +84,8 @@ def _apply(
         (item[0], item[1], item[2] if len(item) == 3 else "")
         for item in contributions
     ]
-    has_removals = any(disp == "ensure-absent" for disp, _, _ in normalized)
     try:
-        _, live = read_json_object(path) if has_removals or precondition is not None else ("", read_json(path))
+        header, live = read_json_object(path, jsonc_header=True, allow_utf8_bom=True)
     except PluginStateError as exc:
         raise SurfaceStateError(str(exc)) from exc
     new = dict(live)
@@ -141,20 +139,23 @@ def _apply(
         precondition(live)
     if changed and not dry_run:
         backup = backup_file(path)
-        write_json_atomic(path, new)
+        try:
+            write_json_object_atomic(path, new, header)
+        except PluginStateError as exc:
+            raise SurfaceStateError(str(exc)) from exc
     changes = diff_keys(live, new, applied)
     if removal_changes:
         changes = [change for change in changes if change["key"] != "enabledPlugins"]
         old_enabled = live.get("enabledPlugins", {})
         new_enabled = new.get("enabledPlugins", {})
         if isinstance(old_enabled, dict) and isinstance(new_enabled, dict):
-            removed = {
+            removed_identities = {
                 item
                 for change in removal_changes
                 for item in change["items"]
             }
             for identity in sorted(set(old_enabled) | set(new_enabled)):
-                if identity in removed:
+                if identity in removed_identities:
                     continue
                 before = old_enabled.get(identity)
                 after = new_enabled.get(identity)

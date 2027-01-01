@@ -296,7 +296,9 @@ def refresh_overlays_for_suite(
 ) -> dict[str, Any]:
     """Refresh managed overlays against the live ``suite_root`` lease/override state."""
     clean_env = {k: v for k, v in os.environ.items() if k != PROMOTED_OVERRIDE_ENV}
-    report = pfo.refresh_managed_overlays(suite_root=suite_root, env=clean_env)
+    report = pfo.refresh_managed_overlays(
+        suite_root=suite_root, env=clean_env, include_user_settings=False,
+    )
     result = {
         "overlays": {
             "override_active": report.get("override_active"),

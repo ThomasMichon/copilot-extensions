@@ -487,222 +487,104 @@ def source_identity(source: NormalizedSource, readable_name: str) -> dict[str, A
 
 
 def _get_declarations(
-    key: str,
-    copilot_home: Path,
-    project_root: Path | None,
+    key: str, copilot_home: Path, project_root: Path | None,
     environment: Mapping[str, str] | None = None,
-    durable_home: str | os.PathLike[str] | None = None,
+    durable_home: str | os.PathLike[str] | None = None, plugin_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    settings_paths: list[tuple[Path, str, Path, bool]] = [
-        (copilot_home / "settings.json", "user", copilot_home, False),
-        (copilot_home / "settings.local.json", "user-local", copilot_home, False),
-    ]
+    sps: list[tuple[Path, str, Path, bool]] = [(copilot_home / "settings.json", "user", copilot_home, False), (copilot_home / "settings.local.json", "user-local", copilot_home, False)]
     if project_root is not None:
-        for relative in (
-            ".claude/settings.json",
-            ".claude/settings.local.json",
-            ".github/copilot/settings.json",
-            ".github/copilot/settings.local.json",
-        ):
-            settings_paths.append(
-                (
-                    project_root / relative,
-                    f"project:{project_root}",
-                    project_root,
-                    relative == ".github/copilot/settings.local.json",
-                )
-            )
-    declarations: list[dict[str, Any]] = []
-    for path, label, base, is_project_copilot_local in settings_paths:
-        if not path.is_file():
-            continue
-        settings = read_json(path)
-        marketplaces = _property(settings, "extraKnownMarketplaces")
-        if not isinstance(marketplaces, Mapping):
-            continue
-        for candidate in marketplaces:
-            if candidate != key and candidate.casefold() == key.casefold():
-                _fail(f"JSON property '{candidate}' conflicts with exact case '{key}'.")
-        if key not in marketplaces:
-            continue
-        declaration = marketplaces[key]
-        descriptor = _property(declaration, "source")
-        if not isinstance(descriptor, Mapping):
-            _fail(f"Marketplace '{key}' has no source in '{path}'.")
-        if _POWERSHELL_PATHS.get():
-            descriptor = _powershell_source_descriptor(descriptor)
-        raw_path_text = _string_property(descriptor, "path")
-        raw_declared_path: Path | None = None
-        if raw_path_text.strip():
-            candidate_raw = Path(raw_path_text)
-            raw_declared_path = (
-                candidate_raw if candidate_raw.is_absolute() else base / candidate_raw
-            )
-        declarations.append(
-            {
-                "source": normalize_source(descriptor, base),
-                "declaredIn": label,
-                "settingsPath": canonical_path(path),
-                "isProjectCopilotLocal": is_project_copilot_local,
-                "rawDeclaredPath": raw_declared_path,
-            }
-        )
-    if not declarations:
-        _fail(
-            "No user or explicit project extraKnownMarketplaces declaration found "
-            f"for installed key '{key}'."
-        )
-    identities = {
-        (
-            item["source"].kind,
-            item["source"].canonical,
-            item["source"].ref,
-        )
-        for item in declarations
-    }
-    if len(identities) != 1 and key == _PROMOTED_MARKETPLACE_KEY:
-        raw_root, footprint_root, allowed_dirs, durable_root = _promoted_overlay_context(
-            environment, durable_home,
-        )
-        if allowed_dirs:
-            filtered = [
-                item
-                for item in declarations
-                if not _is_verified_promoted_overlay(
-                    item, raw_root, footprint_root, allowed_dirs, durable_root,
-                )
-            ]
-            filtered_identities = {
-                (
-                    item["source"].kind,
-                    item["source"].canonical,
-                    item["source"].ref,
-                )
-                for item in filtered
-            }
-            if filtered and len(filtered_identities) == 1:
-                declarations = filtered
-                identities = filtered_identities
-    if len(identities) != 1:
-        locations = ", ".join(str(item["settingsPath"]) for item in declarations)
-        _fail(
-            f"Conflicting declarations for marketplace key '{key}' in: {locations}. "
-            "Supply explicit management provenance."
-        )
-    return declarations
+        plb = f"project:{project_root}"
+        sps.extend((project_root / r, plb, project_root, r == ".github/copilot/settings.local.json") for r in (".claude/settings.json", ".claude/settings.local.json", ".github/copilot/settings.json", ".github/copilot/settings.local.json"))
+    decls: list[dict[str, Any]] = []
+    for p, lb, b, ipcl in sps:
+        if (d := _read_mkt_src(p, key, lb in ("user", "user-local"))) is None: continue
+        rt = _string_property(d, "path")
+        rdp = ((c if c.is_absolute() else b / c) if (c := Path(rt)) else None) if rt.strip() else None
+        decls.append({"source": normalize_source(d, b), "declaredIn": lb, "settingsPath": canonical_path(p), "isProjectCopilotLocal": ipcl, "rawDeclaredPath": rdp})
+    if not decls: _fail(f"No user or explicit project extraKnownMarketplaces declaration found for installed key '{key}'.")
+    if key == _PROMOTED_MARKETPLACE_KEY:
+        sr0 = (_droot(environment, None, mgr=True), _droot(environment, durable_home))
+        for it in decls:
+            sr = _smroot(it, sr0, ready=False) if it.get("declaredIn") in {"user", "user-local"} else None
+            if sr and (lr := _lsm(Path(it["source"].canonical[10:]), it["settingsPath"], sr, copilot_home, pid=plugin_id, env=environment, dh=durable_home)) is not None:
+                it["isStandingMain"], it["source"], it["hasPrior"] = True, lr[0], lr[1]
+    def _ids(q: Sequence[dict[str, Any]]) -> set[tuple[str, str, str]]:
+        return {(i["source"].kind, i["source"].canonical, i["source"].ref) for i in q}
+    ids = _ids(decls)
+    if len(ids) != 1 and key == _PROMOTED_MARKETPLACE_KEY:
+        rr, fpr, dirs, dr = _poctx(environment, durable_home)
+        ok_co = (os.environ if environment is None else environment).get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") != "1"
+        rem = [i for i in decls if not ((dirs and _ivpo(i, rr, fpr, dirs, dr)) or (ok_co and i.get("isProjectCopilotLocal") and _smroot(i, sr0, ready=True, pid=plugin_id) is not None))]
+        if rem and len(rids := _ids(rem)) == 1: decls, ids = rem, rids
+        elif rem:
+            ns, st = [i for i in rem if not i.get("isStandingMain")], [i for i in rem if i.get("isStandingMain")]
+            if st and ns and len(nids := _ids(ns)) == 1 and all(str(i["declaredIn"]).startswith("project:") for i in ns):
+                if all(not i.get("hasPrior") for i in st): decls, ids = ns, nids
+                elif len(_ids(st)) == 1 and all(i.get("hasPrior") for i in st) and _sgh(st[0]["source"], ns[0]["source"]): decls, ids = st, _ids(st)
+    if len(ids) != 1: _fail(f"Conflicting declarations for marketplace key '{key}' in: {', '.join(str(i['settingsPath']) for i in decls)}. Supply explicit management provenance.")
+    return decls
 
 
 def _resolve_installed_evidence(
-    payload: Path,
-    copilot_home: Path,
-    project_root: Path | None,
-    environment: Mapping[str, str] | None = None,
-    durable_home: str | os.PathLike[str] | None = None,
+    payload: Path, copilot_home: Path, project_root: Path | None,
+    environment: Mapping[str, str] | None = None, durable_home: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any] | None:
-    installed = canonical_path(copilot_home / "installed-plugins")
-    try:
-        relative = payload.relative_to(installed)
-    except ValueError:
-        return None
+    try: relative = payload.relative_to(canonical_path(copilot_home / "installed-plugins"))
+    except ValueError: return None
     if len(relative.parts) != 2 or not all(relative.parts):
-        _fail(
-            "Installed payload must be exactly "
-            f"<copilot-home>/installed-plugins/<key>/<plugin>: {payload}"
-        )
+        _fail(f"Installed payload must be exactly <copilot-home>/installed-plugins/<key>/<plugin>: {payload}")
     key, plugin_id = relative.parts
-    declarations = _get_declarations(
-        key, copilot_home, project_root, environment, durable_home,
-    )
-    return {
-        "source": declarations[0]["source"],
-        "pluginId": plugin_id,
-        "readableName": key,
-        "locator": {
-            "kind": "installed",
-            "copilotHome": str(copilot_home),
-            "marketplaceKey": key,
-            "declaredIn": [item["declaredIn"] for item in declarations],
-        },
-    }
+    decls = _get_declarations(key, copilot_home, project_root, environment, durable_home, plugin_id)
+    return {"source": decls[0]["source"], "pluginId": plugin_id, "readableName": key, "locator": {"kind": "installed", "copilotHome": str(copilot_home), "marketplaceKey": key, "declaredIn": [i["declaredIn"] for i in decls]}}
 
 
 def _resolve_directory_evidence(
-    payload: Path,
-    requested_plugin_id: str | None,
+    payload: Path, requested_plugin_id: str | None,
+    copilot_home: Path | None = None, environment: Mapping[str, str] | None = None,
+    durable_home: str | os.PathLike[str] | None = None, project_root: Path | None = None,
 ) -> dict[str, Any] | None:
     cursor = payload
-    manifest_paths = (
-        ".github/plugin/marketplace.json",
-        "marketplace.json",
-        ".plugin/marketplace.json",
-        ".claude-plugin/marketplace.json",
-    )
+    mpaths = (".github/plugin/marketplace.json", "marketplace.json", ".plugin/marketplace.json", ".claude-plugin/marketplace.json")
     while True:
-        for relative_manifest in manifest_paths:
-            manifest_path = cursor / relative_manifest
-            if not manifest_path.is_file():
-                continue
-            manifest = read_json(manifest_path)
-            metadata = _property(manifest, "metadata", {})
-            if not isinstance(metadata, Mapping):
-                _fail(f"Marketplace metadata must be an object in '{manifest_path}'.")
-            plugin_root_text = _string_property(metadata, "pluginRoot")
-            source_base = cursor
-            if plugin_root_text:
-                plugin_root = Path(plugin_root_text)
-                if plugin_root.is_absolute():
-                    _fail(
-                        f"Marketplace metadata.pluginRoot must be relative in '{manifest_path}'."
-                    )
-                if ".." in plugin_root.parts:
-                    _fail(f"Marketplace metadata.pluginRoot may not escape '{cursor}'.")
-                source_base = canonical_path(cursor / plugin_root)
-                if not path_is_within(source_base, cursor):
-                    _fail(f"Marketplace metadata.pluginRoot escapes '{cursor}'.")
+        for rel in mpaths:
+            mp = cursor / rel
+            if not mp.is_file(): continue
+            manifest = read_json(mp)
+            meta = _property(manifest, "metadata", {})
+            if not isinstance(meta, Mapping): _fail(f"Marketplace metadata must be an object in '{mp}'.")
+            pr_txt = _string_property(meta, "pluginRoot")
+            base = cursor
+            if pr_txt:
+                pr = Path(pr_txt)
+                if pr.is_absolute(): _fail(f"Marketplace metadata.pluginRoot must be relative in '{mp}'.")
+                if ".." in pr.parts: _fail(f"Marketplace metadata.pluginRoot may not escape '{cursor}'.")
+                base = canonical_path(cursor / pr)
+                if not path_is_within(base, cursor): _fail(f"Marketplace metadata.pluginRoot escapes '{cursor}'.")
             matches: list[Mapping[str, Any]] = []
             plugins = _property(manifest, "plugins", [])
-            if not isinstance(plugins, Sequence) or isinstance(plugins, (str, bytes)):
-                plugins = []
-            for plugin in plugins:
-                if not isinstance(plugin, Mapping):
-                    continue
-                name = _string_property(plugin, "name")
-                if requested_plugin_id and name != requested_plugin_id:
-                    continue
-                source_path_text = _string_property(plugin, "source")
-                if not source_path_text:
-                    continue
-                source_path = Path(source_path_text)
-                if source_path.is_absolute() or ".." in source_path.parts:
-                    _fail(
-                        "Marketplace plugin source must be relative and remain "
-                        f"beneath '{cursor}'."
-                    )
-                candidate = canonical_path(source_base / source_path)
-                if not path_is_within(candidate, cursor):
-                    _fail(f"Marketplace plugin source escapes '{cursor}'.")
-                if candidate.exists() and paths_equal(candidate, payload):
-                    matches.append(plugin)
-            if len(matches) != 1:
-                _fail(
-                    f"Marketplace manifest '{manifest_path}' does not contain exactly "
-                    f"one plugin entry resolving to '{payload}'."
-                )
-            plugin_id = _string_property(matches[0], "name")
-            return {
-                "source": normalize_source(
-                    {"source": "directory", "path": str(cursor)},
-                    cursor,
-                ),
-                "pluginId": plugin_id,
-                "readableName": _string_property(manifest, "name", "marketplace"),
-                "locator": {
-                    "kind": "directory",
-                    "marketplaceRoot": str(canonical_path(cursor, must_exist=True)),
-                },
-            }
-        if cursor.parent == cursor:
-            break
+            if not isinstance(plugins, Sequence) or isinstance(plugins, (str, bytes)): plugins = []
+            for pl in plugins:
+                if not isinstance(pl, Mapping): continue
+                if requested_plugin_id and _string_property(pl, "name") != requested_plugin_id: continue
+                stxt = _string_property(pl, "source")
+                if not stxt: continue
+                sp = Path(stxt)
+                if sp.is_absolute() or ".." in sp.parts: _fail(f"Marketplace plugin source must be relative and remain beneath '{cursor}'.")
+                cand = canonical_path(base / sp)
+                if not path_is_within(cand, cursor): _fail(f"Marketplace plugin source escapes '{cursor}'.")
+                if cand.exists() and paths_equal(cand, payload): matches.append(pl)
+            if len(matches) != 1: _fail(f"Marketplace manifest '{mp}' does not contain exactly one plugin entry resolving to '{payload}'.")
+            mr = canonical_path(cursor, must_exist=True)
+            rd, pid = _string_property(manifest, "name", "marketplace"), _string_property(matches[0], "name")
+            lg = _sminp(mr, copilot_home, environment, durable_home, project_root, pid) if rd == _PROMOTED_MARKETPLACE_KEY and copilot_home is not None else None
+            loc: dict[str, Any] = {"kind": "directory", "marketplaceRoot": str(mr)}
+            if lg is not None and copilot_home is not None:
+                if lg.kind == "directory" and lg.canonical.startswith("directory:") and any(_has_dir_spec(lg.canonical, lg.ref, r, environment, durable_home, pid) for r in (mr.parent, _droot(environment, None, mgr=True), _droot(environment, durable_home)) if r is not None):
+                    loc = {"kind": "directory", "marketplaceRoot": lg.canonical[10:]}
+                else:
+                    loc = {"kind": "installed", "copilotHome": str(copilot_home), "marketplaceKey": _PROMOTED_MARKETPLACE_KEY, "declaredIn": ["user"]}
+            return {"source": lg or normalize_source({"source": "directory", "path": str(cursor)}, cursor), "pluginId": pid, "readableName": rd, "locator": loc}
+        if cursor.parent == cursor: break
         cursor = canonical_path(cursor.parent)
     return None
 
@@ -834,7 +716,9 @@ def resolve_payload_source(
         if evidence is None:
             evidence = _resolve_legacy_snapshot_evidence(payload, plugin_id)
         if evidence is None:
-            evidence = _resolve_directory_evidence(payload, plugin_id)
+            evidence = _resolve_directory_evidence(
+                payload, plugin_id, copilot, environment, durable_home, project,
+            )
         if evidence is None:
             _fail(
                 f"Cannot establish marketplace provenance for payload '{payload}'. "
