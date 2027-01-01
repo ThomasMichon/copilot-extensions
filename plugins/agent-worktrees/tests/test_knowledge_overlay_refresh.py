@@ -1290,14 +1290,106 @@ def test_refresh_paired_overlays_active_only_loads_only_live_projection_records(
     monkeypatch.setattr(kor, "is_local_admitted_record", lambda _rec, _cfg: True)
     monkeypatch.setattr(state_root, "resolve_pair", lambda _cfg, record=None: type("R", (), {"paired": True})())
     composed: list[str] = []
-    monkeypatch.setattr(
-        knowledge_plugins, "compose_from_pair",
-        lambda **kw: (composed.append(str(kw["cwd"])) or {"action": "updated", "changed": True}),
-    )
+
+    def _fake_compose(**kw: Any) -> dict[str, Any]:
+        composed.append(str(kw["cwd"]))
+        return {"action": "updated", "changed": True}
+
+    monkeypatch.setattr(knowledge_plugins, "compose_from_pair", _fake_compose)
 
     report = kor.refresh_paired_overlays(active_only=True)
     assert report["errors"] == []
     assert composed == [str(live_wt)]
+
+
+def test_refresh_paired_overlays_active_only_expands_live_knowledge_to_dormant_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    import time as _time
+    from agent_worktrees import app_footprint, config as cfg, installer, knowledge_plugins, repos, state_root, tracking
+
+    dormant_harness = _init_git_repo(tmp_path / "dormant-harness")
+    live_knowledge = _init_git_repo(tmp_path / "live-knowledge")
+    tdirs = {
+        "harness": tmp_path / "t-harness",
+        "knowledge": tmp_path / "t-knowledge",
+    }
+    for d in tdirs.values():
+        d.mkdir()
+    harness_rec = tracking.WorktreeRecord(
+        worktree_id="wt-h", branch="worktree/wt-h", worktree_path=str(dormant_harness),
+        repo="harness", machine="test-host", platform="windows", status="active",
+        started_at="2026-12-31T00:00:00", last_resumed_at="2026-12-31T00:00:00",
+        resume_count=0, title=None, completed_at=None,
+        pair_id="pair-asym", pair_role="harness", pair_kind="worktree", pair_ref="test-host/knowledge/wt-k",
+    )
+    knowledge_rec = tracking.WorktreeRecord(
+        worktree_id="wt-k", branch="worktree/wt-k", worktree_path=str(live_knowledge),
+        repo="knowledge", machine="test-host", platform="windows", status="active",
+        started_at="2026-12-31T00:00:00", last_resumed_at="2026-12-31T00:00:00",
+        resume_count=1, title=None, completed_at=None,
+        pair_id="pair-asym", pair_role="knowledge", pair_kind="worktree", pair_ref="test-host/harness/wt-h",
+    )
+    (tdirs["harness"] / "wt-h.yaml").write_text("worktree_id: wt-h\n", encoding="utf-8")
+    (tdirs["knowledge"] / "wt-k.yaml").write_text("worktree_id: wt-k\n", encoding="utf-8")
+
+    db_path = tmp_path / "worktrees-current.sqlite3"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE worktrees_projection_head "
+        "(project TEXT, schema_version INTEGER, generation TEXT, revision INTEGER, observed_at REAL, row_count INTEGER)"
+    )
+    conn.execute("CREATE TABLE worktrees_projection_row (project TEXT, worktree_id TEXT, payload TEXT)")
+    now = _time.time()
+    conn.execute("INSERT INTO worktrees_projection_head VALUES ('harness', 2, 'g', 1, ?, 1)", (now,))
+    conn.execute("INSERT INTO worktrees_projection_head VALUES ('knowledge', 2, 'g', 1, ?, 1)", (now,))
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES ('harness', 'wt-h', ?)",
+        (json.dumps({"status": "active", "session_lock_live": False, "live_rest": "busy", "path": str(dormant_harness)}),),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES ('knowledge', 'wt-k', ?)",
+        (json.dumps({"status": "active", "session_bound_live": True, "live_rest": "idle", "path": str(live_knowledge)}),),
+    )
+    conn.commit()
+    conn.close()
+
+    by_name = {"wt-h.yaml": harness_rec, "wt-k.yaml": knowledge_rec}
+    monkeypatch.setattr(app_footprint, "projection_path", lambda _root: db_path)
+    monkeypatch.setattr(
+        installer, "read_projects_registry",
+        lambda strict=False: {"projects": {"harness": {}, "knowledge": {}}},
+    )
+    monkeypatch.setattr(repos, "list_repos", lambda strict=False: [])
+    monkeypatch.setattr(cfg, "tracking_dir", lambda repo=None: tdirs[str(repo)])
+    monkeypatch.setattr(
+        tracking, "list_records",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("active_only must not scan all YAMLs")),
+    )
+    monkeypatch.setattr(tracking, "load_record", lambda path, **_kw: by_name[Path(path).name])
+    monkeypatch.setattr(tracking, "find_paired_record", lambda rec: harness_rec if rec is knowledge_rec else None)
+    harness_cfg = object()
+    knowledge_cfg = object()
+    monkeypatch.setattr(cfg, "load_config", lambda _p, project=None: harness_cfg if project == "harness" else knowledge_cfg)
+    monkeypatch.setattr(kor, "load_config_cached", lambda r, _c: harness_cfg if r == "harness" else knowledge_cfg)
+    monkeypatch.setattr(kor, "is_local_admitted_record", lambda _rec, _cfg: True)
+    sibling_obj = type("S", (), {"role": "harness"})()
+    monkeypatch.setattr(
+        state_root, "resolve_pair",
+        lambda _cfg, record=None: type("R", (), {"error": None, "paired": True, "sibling": sibling_obj})(),
+    )
+    composed: list[str] = []
+
+    def _fake_compose(**kw: Any) -> dict[str, Any]:
+        composed.append(str(kw["cwd"]))
+        return {"action": "updated", "changed": True}
+
+    monkeypatch.setattr(knowledge_plugins, "compose_from_pair", _fake_compose)
+
+    report = kor.refresh_paired_overlays(active_only=True)
+    assert report["errors"] == []
+    assert composed == [str(dormant_harness)]
 
 
 

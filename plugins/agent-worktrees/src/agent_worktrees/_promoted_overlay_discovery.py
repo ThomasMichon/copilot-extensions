@@ -496,6 +496,18 @@ def run_parallel_ordered(
     return ordered
 
 
+def _is_live_projection_row(row: dict[str, Any]) -> bool:
+    return bool(
+        row.get("session_lock_live") is True
+        or row.get("session_bound_live") is True
+        or row.get("session_bridge_live") is True
+        or row.get("session_ahp_live") is True
+        or row.get("mux_session") is True
+        or row.get("mux_attached") is True
+        or row.get("live_session_ids")
+    )
+
+
 def read_live_projection_worktrees(
     repo_names: Iterable[str], *, max_age_s: float = 86400.0,
 ) -> tuple[set[str], list[tuple[str, str, Path]]] | None:
@@ -509,7 +521,7 @@ def read_live_projection_worktrees(
             return None
         now, covered, live = time.time(), set(), []
         with contextlib.closing(sqlite3.connect(app_footprint.sqlite_file_uri(db_path, "mode=ro"), uri=True, timeout=0.5)) as conn:
-            for proj, obs in conn.execute("SELECT project, observed_at FROM worktrees_projection_head WHERE schema_version = 1"):
+            for proj, obs in conn.execute("SELECT project, observed_at FROM worktrees_projection_head WHERE schema_version IN (1, 2)"):
                 if proj in wanted and isinstance(obs, (int, float)) and not isinstance(obs, bool) and now - obs <= max_age_s:
                     covered.add(proj)
             if not covered:
@@ -518,10 +530,7 @@ def read_live_projection_worktrees(
                 if proj not in covered or not isinstance(wid, str) or not isinstance(raw, str):
                     continue
                 row = json.loads(raw)
-                if not isinstance(row, dict) or row.get("status") in _TERMINAL_STATUSES:
-                    continue
-                lr = row.get("live_rest")
-                if not (row.get("session_lock_live") or row.get("mux_session") or (isinstance(lr, str) and lr and lr != "idle")):
+                if not isinstance(row, dict) or row.get("status") in _TERMINAL_STATUSES or not _is_live_projection_row(row):
                     continue
                 rp = row.get("path") or row.get("worktree_path")
                 if isinstance(rp, str) and rp and (p := Path(rp).expanduser()).is_dir():

@@ -281,9 +281,28 @@ def refresh_paired_overlays(
             config_loaded = False
             local_seen: set[str] = set()
             for record in records:
-                if record.pair_role == "knowledge" or not record.worktree_path:
+                if not record.worktree_path or record.status in {"finalizing", "complete", "completed", "finalized", "archived"}:
                     continue
-                if record.status in {"finalizing", "complete", "completed", "finalized", "archived"}:
+                if record.pair_role == "knowledge":
+                    if repo_name not in covered_ids:
+                        continue
+                    if not config_loaded:
+                        project_config = load_config_cached(repo_name, loaded_configs)
+                        config_loaded = True
+                    if project_config is None or not is_local_admitted_record(record, project_config):
+                        continue
+                    harness_path_opt, sibling, sibling_cfg = _resolve_harness_target(record, project_config)
+                    if harness_path_opt is None or sibling is None or sibling_cfg is None:
+                        continue
+                    if not harness_path_opt.is_dir() or _is_bare_git_repo(harness_path_opt):
+                        continue
+                    harness_key = _normalize_key(harness_path_opt)
+                    if (filter_keys is not None and harness_key not in filter_keys) or harness_key in local_seen:
+                        continue
+                    if not sibling.is_paired and not _has_knowledge_overlay_marker(harness_path_opt / _SETTINGS_REL):
+                        continue
+                    local_seen.add(harness_key)
+                    found.append((harness_key, harness_path_opt, sibling, sibling_cfg))
                     continue
                 harness_path = Path(record.worktree_path).resolve()
                 if not harness_path.is_dir() or _is_bare_git_repo(harness_path):

@@ -1704,6 +1704,8 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
 
     anchor = _init_git_repo(tmp_path / "demo-anchor")
     live_wt = _init_git_repo(tmp_path / "live-wt")
+    live_idle_bridge_wt = _init_git_repo(tmp_path / "live-idle-bridge-wt")
+    exited_busy_wt = _init_git_repo(tmp_path / "exited-busy-wt")
     dormant_wt = _init_git_repo(tmp_path / "dormant-wt")
 
     db_path = tmp_path / "worktrees-current.sqlite3"
@@ -1716,10 +1718,19 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
         "CREATE TABLE worktrees_projection_row (project TEXT, worktree_id TEXT, payload TEXT)"
     )
     now = _time.time()
-    conn.execute("INSERT INTO worktrees_projection_head VALUES (?, 1, 'g', 1, ?, 3)", ("demo", now))
+    # Resident production writer persists schema_version = 2 (NAMING_FREE_STORAGE_VERSION).
+    conn.execute("INSERT INTO worktrees_projection_head VALUES (?, 2, 'g', 1, ?, 5)", ("demo", now))
     conn.execute(
         "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
         ("demo", "wt-live", json.dumps({"status": "active", "session_lock_live": True, "path": str(live_wt)})),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-live-bridge", json.dumps({"status": "active", "session_bridge_live": True, "live_rest": "idle", "path": str(live_idle_bridge_wt)})),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-exited-busy", json.dumps({"status": "active", "session_lock_live": False, "session_bound_live": False, "session_bridge_live": False, "mux_session": False, "live_rest": "busy", "path": str(exited_busy_wt)})),
     )
     conn.execute(
         "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
@@ -1743,10 +1754,12 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
         lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("active_only must not scan all YAMLs for covered repo")),
     )
     list_wt_calls: list[Path] = []
-    monkeypatch.setattr(
-        pfo, "_list_live_git_worktrees",
-        lambda a: (list_wt_calls.append(a) or [anchor, live_wt, dormant_wt]),
-    )
+
+    def _fake_list_wt(a: Path) -> list[Path]:
+        list_wt_calls.append(a)
+        return [anchor, live_wt, live_idle_bridge_wt, exited_busy_wt, dormant_wt]
+
+    monkeypatch.setattr(pfo, "_list_live_git_worktrees", _fake_list_wt)
 
     report = pfo.refresh_managed_overlays(
         suite_root=suite_root, env={}, ensure_trust=False, active_only=True,
@@ -1754,8 +1767,9 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
     assert report["errors"] == []
     assert list_wt_calls == []
     checked = {Path(item["checkout"]).resolve() for item in report["results"]}
-    assert checked == {anchor.resolve(), live_wt.resolve()}
+    assert checked == {anchor.resolve(), live_wt.resolve(), live_idle_bridge_wt.resolve()}
     assert not (dormant_wt / pfo._SETTINGS_REL).exists()
+    assert not (exited_busy_wt / pfo._SETTINGS_REL).exists()
 
     # Stale projection (>24h) falls back to normal discovery including dormant worktrees.
     conn = sqlite3.connect(db_path)
