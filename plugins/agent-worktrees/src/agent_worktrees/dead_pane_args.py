@@ -17,9 +17,13 @@ from .dead_pane_guards import (
     _bridge_owner_rev_path as _bridge_owner_rev_path,
     capture_checkout_census as capture_checkout_census,
     check_checkout_occupancy_at_admission as check_checkout_occupancy_at_admission,
+    check_detached_historical_sessions as check_detached_historical_sessions,
     check_target_session_owners as check_target_session_owners,
+    check_worktree_bridge_claims as check_worktree_bridge_claims,
     publish_worktree_bridge_lock as publish_worktree_bridge_lock,
     record_worktree_bridge_owner_revision as record_worktree_bridge_owner_revision,
+    release_worktree_bridge_claim as release_worktree_bridge_claim,
+    reserve_worktree_bridge_claim as reserve_worktree_bridge_claim,
     snapshot_session_state_mtime_ns as snapshot_session_state_mtime_ns,
     snapshot_worktree_bridge_revision as snapshot_worktree_bridge_revision,
     worktree_bridge_claim_guard as worktree_bridge_claim_guard,
@@ -35,6 +39,7 @@ from agent_remote_driver.mux_observation_types import ObservationUnavailable
 from .native_arguments import (
     SETUP_VALUE_OPTIONS,
     VALUE_OPTIONS,
+    VARIADIC_VALUE_OPTIONS,
     powershell_invocation,
 )
 
@@ -188,6 +193,9 @@ def check_prepared_native_arguments(
             if index + 1 >= len(native_args):
                 return "unverified-native-arguments-during-dead-pane-recovery"
             index += 1
+        elif not sep and name in VARIADIC_VALUE_OPTIONS:
+            while index + 1 < len(native_args) and not native_args[index + 1].startswith("-"):
+                index += 1
         elif token.startswith("-") and not token.startswith("--") and len(token) > 2 and not sep:
             return "unverified-native-arguments-during-dead-pane-recovery"
         elif not token.startswith("-"):
@@ -509,21 +517,26 @@ def prepare_restore_under_admission(
     max_preflight_age_s: float = 5.0,
     prepared: Any | None = None,
     deadline_box: list[float | None] | None = None,
+    hold_stack: ExitStack | None = None,
+    hold_launch_admission: bool = True,
 ) -> tuple[Any | None, dict[str, Any], Any | None, dict[str, Any] | None]:
-    """Hold ``launch_admission.guard`` across bounded revalidation, durable receipt reservation, and retirement."""
+    """Hold ``launch_admission.guard`` and Bridge claim guard across revalidation, retirement, and caller dispatch."""
     from . import launch_admission, tracking
 
+    owned_stack = hold_stack is None
+    stack = ExitStack() if hold_stack is None else hold_stack
+    local_admission = ExitStack()
+    keep_guards = False
     try:
-        guard_cm = launch_admission.guard(yaml_path)
-        guard_cm.__enter__()
-    except launch_admission.LaunchAdmissionBusy:
-        return None, {}, None, {
-            "worktree_id": worktree_id, "head_session_id": head_id, "eligible": False,
-            "ok": False, "restored": False, "dry_run": False,
-            "resume_epoch": resume_epoch, "reason": "launch_admission_busy",
-        }
-    stack = ExitStack()
-    try:
+        try:
+            target_stack = stack if (hold_launch_admission and not owned_stack) else local_admission
+            target_stack.enter_context(launch_admission.guard(yaml_path))
+        except launch_admission.LaunchAdmissionBusy:
+            return None, {}, None, {
+                "worktree_id": worktree_id, "head_session_id": head_id, "eligible": False,
+                "ok": False, "restored": False, "dry_run": False,
+                "resume_epoch": resume_epoch, "reason": "launch_admission_busy",
+            }
         # Apply staleness cutoff ONLY when reusing preflight dead-pane evidence;
         # absent-mux restores recheck ownership directly at admission.
         if (
@@ -592,14 +605,19 @@ def prepare_restore_under_admission(
             reserved, receipt_entry = store.reserve_uncertain(
                 worktree_id, head_id, resume_epoch, detail=reserve_detail,
             )
+            prior_detail = receipt_entry.get("detail") if isinstance(receipt_entry, dict) else None
+            reclaimable_details = {"pre-retire-reserved"}
+            if not needs_retire:
+                # Target mux is conclusively absent and owner checks just passed under admission:
+                # safely reconcile an interrupted retirement whose launch was never dispatched.
+                reclaimable_details |= {"retire-dispatched", "retire-uncertain"}
             if (
                 not reserved
                 and receipt_entry.get("state") == "uncertain"
-                and receipt_entry.get("detail") == "pre-retire-reserved"
+                and prior_detail in reclaimable_details
             ):
-                # Prior process crashed before sending any retirement command; reclaim safely under admission.
                 store.release_if_detail(
-                    worktree_id, head_id, resume_epoch, expected_detail="pre-retire-reserved",
+                    worktree_id, head_id, resume_epoch, expected_detail=str(prior_detail),
                 )
                 reserved, receipt_entry = store.reserve_uncertain(
                     worktree_id, head_id, resume_epoch, detail=reserve_detail,
@@ -693,7 +711,9 @@ def prepare_restore_under_admission(
                     **recheck, "ok": False, "restored": False, "dry_run": False,
                     "resume_epoch": resume_epoch, "reason": "receipt_store_unavailable",
                 }
+        keep_guards = not owned_stack
         return fresh, recheck, prepared, None
     finally:
-        stack.close()
-        guard_cm.__exit__(None, None, None)
+        local_admission.close()
+        if not keep_guards:
+            stack.close()

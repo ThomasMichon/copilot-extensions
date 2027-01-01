@@ -1540,13 +1540,29 @@ def test_round9_invalid_utf8_uncertain_marker_late_unregistered_bridge_detached_
     ) == "active-bridge-owner"
     (head_dir / "bridge.lock").unlink()
 
-    # 4. Detached non-head historical session is skipped for native session_liveness (no false 'unknown' refusal)!
+    # 4. Existing detached non-head historical session dir fails closed in BOTH recovery AND real fast_launch_guard!
+    from agent_worktrees import fast_launch_guard
+
     detached_sid = "22222222-3333-4444-8555-666666666666"
     assert rec.sessions is not None
     rec.sessions.append(tracking.SessionEntry(session_id=detached_sid, started_at="2026-12-25T00:00:00Z", state="handed-off"))
+    detached_dir = state_dir / detached_sid
+    detached_dir.mkdir(parents=True)
+    (detached_dir / "workspace.yaml").write_text("cwd: /other\n", encoding="utf-8")
     monkeypatch.setattr(sessions, "_is_detached_session", lambda p: p.name == detached_sid)
     assert dead_pane_args.check_target_session_owners(
         rec, HEAD_UUID, check_liveness=lambda sid: "dead" if sid == HEAD_UUID else "unknown",
+    ) == "process-owner-unverified"
+    with pytest.raises(fast_launch_guard.FastLaunchRefusal) as exc_info:
+        fast_launch_guard.check_fast_cold_admission(
+            rec, native_resume_session=HEAD_UUID, require_cold_stop=False,
+        )
+    assert exc_info.value.code == "session-liveness-unknown"
+    # When detached dir does NOT exist on disk, recovery proceeds cleanly!
+    (detached_dir / "workspace.yaml").unlink()
+    detached_dir.rmdir()
+    assert dead_pane_args.check_target_session_owners(
+        rec, HEAD_UUID, check_liveness=lambda _sid: "dead",
     ) is None
 
     # 5. Existing PID changing its CWD into the checkout between preflight and admission is caught!
@@ -1594,9 +1610,10 @@ def test_round9_invalid_utf8_uncertain_marker_late_unregistered_bridge_detached_
             == "unverified-native-arguments-during-dead-pane-recovery"
         )
 
-    # 8. Bridge writing bridge.lock inside an EXISTING unregistered session dir via session-lock write bumps worktree revision!
+    # 8. Bridge writing bridge.lock inside an EXISTING unregistered session dir via session-lock write (Windows) bumps worktree revision!
     from agent_worktrees import session_metadata_cli
 
+    monkeypatch.setattr("platform.system", lambda: "Windows")
     existing_unreg = state_dir / "88888888-8888-4888-8888-888888888888"
     existing_unreg.mkdir(parents=True, exist_ok=True)
     rev_before = dead_pane_args.snapshot_worktree_bridge_revision(rec.worktree_id)
@@ -1654,7 +1671,8 @@ def test_round10_bridge_claim_coordination_omitted_pid_bounded_census_and_absent
     state_dir.mkdir(parents=True)
     monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
 
-    # 1. session-lock write --worktree ... with omitted --pid (None) uses effective PID, does not crash, and publishes JSON!
+    # 1. session-lock write --worktree ... with omitted --pid (None) on Windows uses effective PID, does not crash, and publishes JSON!
+    monkeypatch.setattr("platform.system", lambda: "Windows")
     unreg_sid = "77777777-7777-4777-8777-777777777777"
     (state_dir / unreg_sid).mkdir()
     rc = session_metadata_cli.cmd_session_lock(argparse.Namespace(
@@ -1666,7 +1684,8 @@ def test_round10_bridge_claim_coordination_omitted_pid_bounded_census_and_absent
     assert payload["ok"] is True and payload["pid"] == os.getpid()
     lock_data = locks.read_lock(state_dir / unreg_sid / "bridge.lock")
     assert lock_data is not None and lock_data["pid"] == os.getpid()
-    assert dead_pane_args.snapshot_worktree_bridge_revision(rec.worktree_id) >= 2
+    rev = dead_pane_args.snapshot_worktree_bridge_revision(rec.worktree_id)
+    assert rev is not None and rev >= 2
     (state_dir / unreg_sid / "bridge.lock").unlink()
 
     # 2. Failed revision publication fails session-lock write closed and NEVER writes bridge.lock!
@@ -1684,6 +1703,7 @@ def test_round10_bridge_claim_coordination_omitted_pid_bounded_census_and_absent
     assert not (state_dir / fail_sid / "bridge.lock").exists()
     monkeypatch.undo()
     monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+    monkeypatch.setattr("platform.system", lambda: "Windows")
 
     # 3. Incomplete in-flight Bridge claim (state == "publishing", BEFORE bridge.lock exists) blocks recovery!
     pub_sid = "55555555-5555-4555-8555-555555555555"
@@ -1780,6 +1800,142 @@ def test_round10_bridge_claim_coordination_omitted_pid_bounded_census_and_absent
         )
         assert res_absent["reason"] == "qualified_for_same_head_restore"
         assert res_absent["eligible"] is True
+
+
+def test_round11_variadic_options_posix_lock_reconcile_retire_and_bridge_reserve(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import time
+    from agent_worktrees import dead_pane_args, fast_launch_guard, locks, procs, session_metadata_cli, windows_process_census
+
+    # 1. Variadic permission options (--deny-tool shell, --allow-tool read write) accepted!
+    assert dpr.check_prepared_native_arguments(
+        ["copilot", f"--resume={HEAD_UUID}", "--deny-tool", "shell"], expected_head=HEAD_UUID,
+    ) is None
+    assert dpr.check_prepared_native_arguments(
+        ["copilot", "--allow-tool", "read", "write", f"--resume={HEAD_UUID}"], expected_head=HEAD_UUID,
+    ) is None
+
+    rec, yaml_path = _make_record(tmp_path, wt_id="wt-r11-1234")
+    state_dir = tmp_path / "session-state-r11"
+    state_dir.mkdir(parents=True)
+    (state_dir / HEAD_UUID).mkdir()
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+
+    # 2. POSIX session-lock write keeps fast single-write path without Windows Bridge claim lease/revision!
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr(
+        dead_pane_args, "publish_worktree_bridge_lock",
+        lambda *_a, **_k: pytest.fail("POSIX session-lock write must not invoke Windows bridge-claim guard"),
+    )
+    assert session_metadata_cli.cmd_session_lock(argparse.Namespace(
+        action="write", kind="bridge", session="posix-sid", worktree=rec.worktree_id, pid=os.getpid(), json=False,
+    )) == 0
+    assert (state_dir / "posix-sid" / "bridge.lock").exists()
+    (state_dir / "posix-sid" / "bridge.lock").unlink()
+    monkeypatch.undo()
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+
+    # 3. publish_worktree_bridge_lock preserves ok=True when write_lock succeeds and only final 'published' update fails!
+    orig_record = dead_pane_args.record_worktree_bridge_owner_revision
+    calls: list[str] = []
+
+    def _fail_published(wt: str, sid: str, pid: int, *, state: str = "published", writer_pid: int | None = None) -> None:
+        calls.append(state)
+        if state == "published":
+            raise dead_pane_args.RetirementMarkerError("late io")
+        orig_record(wt, sid, pid, state=state, writer_pid=writer_pid)
+
+    monkeypatch.setattr("agent_worktrees.dead_pane_guards.record_worktree_bridge_owner_revision", _fail_published)
+    ok_pub = dead_pane_args.publish_worktree_bridge_lock(
+        state_dir / "pub-sid" / "bridge.lock", worktree_id=rec.worktree_id, session_id="pub-sid",
+        pid=os.getpid(), extra={"kind": "bridge", "session_id": "pub-sid", "worktree_id": rec.worktree_id},
+    )
+    assert ok_pub is True and calls == ["publishing", "published"]
+    (state_dir / "pub-sid" / "bridge.lock").unlink()
+    monkeypatch.setattr("agent_worktrees.dead_pane_guards.record_worktree_bridge_owner_revision", orig_record)
+
+    # 4. session-lock reserve blocks BOTH dead-pane recovery AND real fast_launch_guard; release clears it!
+    assert session_metadata_cli.cmd_session_lock(argparse.Namespace(
+        action="reserve", kind="bridge", session="res-sid", worktree=rec.worktree_id, pid=os.getpid(), json=False,
+    )) == 0
+    assert dead_pane_args.check_worktree_bridge_claims(rec.worktree_id) == "active-bridge-owner"
+    with pytest.raises(fast_launch_guard.FastLaunchRefusal) as exc_info:
+        fast_launch_guard.check_fast_cold_admission(rec, native_resume_session=HEAD_UUID, require_cold_stop=False)
+    assert exc_info.value.code == "live-session-holder"
+    assert session_metadata_cli.cmd_session_lock(argparse.Namespace(
+        action="release", kind="bridge", session="res-sid", worktree=rec.worktree_id, pid=os.getpid(), json=False,
+    )) == 0
+    assert dead_pane_args.check_worktree_bridge_claims(rec.worktree_id) is None
+
+    # 5. Previously unreadable preflight PID whose CWD becomes readable inside checkout IS caught at admission!
+    monkeypatch.setattr(procs, "_win_kernel32", lambda: object())
+    monkeypatch.setattr(dpr, "_pane_pid_running", lambda _pid: True)
+    table = {os.getpid(): {"ppid": 1, "name": "python.exe", "start_time": "1"}, 3001: {"ppid": 1, "name": "pwsh.exe", "start_time": "2"}}
+    cwds = {3001: ""}
+    monkeypatch.setattr(locks, "windows_process_table", lambda: dict(table))
+    monkeypatch.setattr(procs, "_win_read_cwd", lambda _k32, pid: (cwds.get(pid, ""), "pwsh.exe"))
+    monkeypatch.setattr(windows_process_census, "command_line", lambda _pid: "pwsh.exe")
+    census, cerr = dead_pane_args.capture_checkout_census(rec.worktree_path, worktree_id=rec.worktree_id)
+    assert cerr is None and census is not None and 3001 not in census.readable_pids
+    cwds[3001] = rec.worktree_path
+    assert dead_pane_args.check_checkout_occupancy_at_admission(
+        rec.worktree_path, worktree_id=rec.worktree_id, preflight_census=census, deadline=time.monotonic() + 2.0,
+    ) == "active-checkout-process"
+
+    # 6. Expired deadline refuses verify_dead_pane_pids & evaluate_worktree_for_restore without rounding up!
+    assert dpr.verify_dead_pane_pids("wt-x", dpr.classify_observation(_dead_obs()), deadline=time.monotonic() - 0.1) == "pane-pid-unverified"
+    snap = restore.LiveMuxSnapshot(
+        worktree_id=rec.worktree_id, project="demo", worktree_path=rec.worktree_path,
+        mux_session=f"wt-{rec.worktree_id}", session_incarnation="$1:100",
+        head_session_id=HEAD_UUID, head_revision=3, creation_nonce="0123456789abcdef", observed_at=100.0,
+    )
+    exp = restore.evaluate_worktree_for_restore(
+        rec, yaml_path=yaml_path, snapshot=snap, observe_mux=lambda _s: pytest.fail("must not probe after deadline"),
+        check_liveness=lambda _s: "dead", has_conversation=lambda _s: True, deadline=time.monotonic() - 0.1,
+    )
+    assert exp["eligible"] is False and exp["reason"] == "mux_observation_unverified"
+
+    # 7. Absent-mux fenced restore runs full bridge scan (catches legacy bridge.lock in existing unregistered dir)!
+    legacy_dir = state_dir / "legacy-unreg"
+    legacy_dir.mkdir()
+    locks.write_lock(legacy_dir / "bridge.lock", pid=os.getpid(), extra={"worktree_id": rec.worktree_id})
+    abs_blocked = restore.evaluate_worktree_for_restore(
+        rec, yaml_path=yaml_path, snapshot=snap, observe_mux=lambda _s: Observation("absent"),
+        check_liveness=lambda _s: "dead", has_conversation=lambda _s: True, fast_fenced=True,
+    )
+    assert abs_blocked["eligible"] is False and abs_blocked["reason"] == "active_bridge_owner_present"
+    (legacy_dir / "bridge.lock").unlink()
+
+    # 8. Reconcile retire-dispatched / retire-uncertain when target is conclusively absent; keep launch-dispatched non-replayable!
+    repo = SimpleNamespace(worktree_root=str(tmp_path / "worktrees"), anchor=str(tmp_path / "anchor"), name="demo")
+    fake_cfg = SimpleNamespace(repos={"demo": repo}, default_repo=repo, copilot_profiles=[], profile_assignment=None)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: yaml_path.parent)
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: fake_cfg)
+    monkeypatch.setattr(tracking, "_repo_for_record", lambda *_a, **_k: repo)
+    rstore = restore.RestoreReceiptStore(tmp_path / "receipts-r11")
+    rstore.reserve_uncertain(rec.worktree_id, HEAD_UUID, 140, detail="retire-uncertain")
+    reconciled = restore.restore_worktree_mux(
+        rec.worktree_id, resume_epoch=140, snapshot=snap, receipts=rstore,
+        observe_mux=lambda _s: Observation("absent"), check_liveness=lambda _s: "dead",
+        has_conversation=lambda _s: True, find_bound_copilots=lambda _w, _p: [],
+        find_bridge_worktrees=lambda: set(),
+        launcher=lambda *_a: {"ok": True, "created": True, "session": f"wt-{rec.worktree_id}"},
+        confirm_native_start=lambda *_a: (True, "confirmed"),
+    )
+    assert reconciled["ok"] is True and reconciled["restored"] is True
+    # launch-dispatched remains strictly non-replayable!
+    rstore.reserve_uncertain(rec.worktree_id, HEAD_UUID, 141, detail="launch-dispatched")
+    non_replay = restore.restore_worktree_mux(
+        rec.worktree_id, resume_epoch=141, snapshot=snap, receipts=rstore,
+        observe_mux=lambda _s: Observation("absent"), check_liveness=lambda _s: "dead",
+        has_conversation=lambda _s: True, find_bound_copilots=lambda _w, _p: [],
+        find_bridge_worktrees=lambda: set(),
+        launcher=lambda *_a: pytest.fail("launch-dispatched must never replay"),
+    )
+    assert non_replay["ok"] is False and non_replay["reason"] == "already_attempted"
 
 
 

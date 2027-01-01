@@ -9,6 +9,11 @@ from pathlib import PureWindowsPath
 
 from agent_remote_driver.native_arguments import VALUE_OPTIONS as VALUE_OPTIONS
 
+VARIADIC_VALUE_OPTIONS = frozenset({
+    "--allow-tool", "--deny-tool", "--available-tools", "--excluded-tools",
+    "--allow-url", "--deny-url", "--secret-env-vars",
+})
+
 SETUP_VALUE_OPTIONS = {
     "-machine", "-setuphook", "-configroot", "-runtimepython", "-sessionpath",
     "-envscript", "-copilotpath", "-launchseedrecord", "-launchseedid",

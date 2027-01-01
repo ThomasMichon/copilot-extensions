@@ -318,13 +318,22 @@ class _SessionHostConnectionMixin(
                 guard = empty_slot_guard(session_id)
                 await cast("HostedLaunchCustody", spawner).prepare_stderr(session_id)
                 await require_hosted_spawn_slot(self, session_id, recheck=True, expected_guard=guard)
-            spawning = spawner.spawn(
-                args, cwd=work_dir, env=child_env, session_id=session_id,
-                **host_options,
-            )
-            spawned = await step("session-host-start", (
-                spawning if custody is None else custody.spawn(spawning)
-            ))
+            from . import bridge_lock
+
+            reserve_local = hosted_launch is None and remote_child_argv is None and getattr(spawner, "boundary", "local") == "local"
+            if reserve_local:
+                with contextlib.suppress(Exception): await bridge_lock.reserve(session_id, target.worktree_id)
+            try:
+                spawning = spawner.spawn(args, cwd=work_dir, env=child_env, session_id=session_id, **host_options)
+                spawned = await step("session-host-start", (spawning if custody is None else custody.spawn(spawning)))
+            except BaseException:
+                if reserve_local:
+                    with contextlib.suppress(Exception): await bridge_lock.release(session_id, target.worktree_id)
+                raise
+            if reserve_local:
+                with contextlib.suppress(Exception):
+                    if spawned.child_pid: await bridge_lock.write(session_id, target.worktree_id, spawned.child_pid)
+                    else: await bridge_lock.release(session_id, target.worktree_id)
             timing.add("host_spawn", time.monotonic() - step_started)
             # The start tokens a hosted record carries are the ones its custody
             # pinned at spawn, never re-read after the handshake below.
@@ -613,16 +622,6 @@ class _SessionHostConnectionMixin(
             from .privileged_plugins import remember_host_launch
 
             remember_host_launch(self._db, target, client, record, acp_sid)
-        # #4272 bridge-lock: mark this bridge-owned session's liveness as a
-        # lattice file the picker reads cheaply, so a bare/bridge Copilot
-        # (cwd=home) still shows ACTIVE (#1416). LOCAL boundary only -- a remote
-        # child_pid is far-side, so its liveness isn't provable locally. Best-
-        # effort: never breaks a launch.
-        if getattr(spawned, "boundary", "local") == "local":
-            from . import bridge_lock
-
-            with contextlib.suppress(Exception):
-                await bridge_lock.write(session_id, target.worktree_id, spawned.child_pid)
         return client, acp_sid
 
     async def _ensure_forward(

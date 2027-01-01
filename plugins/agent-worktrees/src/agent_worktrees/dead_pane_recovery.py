@@ -62,9 +62,11 @@ from .dead_pane_args import (
     already_attempted_result as already_attempted_result,
     capture_checkout_census as capture_checkout_census,
     check_checkout_occupancy_at_admission as check_checkout_occupancy_at_admission,
+    check_detached_historical_sessions as check_detached_historical_sessions,
     check_other_namespace_conflict as check_other_namespace_conflict,
     check_prepared_native_arguments as check_prepared_native_arguments,
     check_target_session_owners as check_target_session_owners,
+    check_worktree_bridge_claims as check_worktree_bridge_claims,
     embody_dead_pane_target_matches as embody_dead_pane_target_matches,
     observe_occupancy_with_retirement_guard as observe_occupancy_with_retirement_guard,
     retirement_in_progress as retirement_in_progress,
@@ -200,14 +202,15 @@ def inspect_windows_psmux_occupancy(
 
 
 def _observe_panes_with_pid(
-    session_name: str,
-    *,
-    timeout: float = 2.0,
-    namespace: str | None = None,
+    session_name: str, *, timeout: float = 2.0, namespace: str | None = None, deadline: float | None = None,
 ) -> Observation:
-    bounded = min(max(timeout, 0.2), 5.0)
-    if namespace is not None:
-        return observe_psmux(session_name, timeout=bounded, namespace=namespace, with_pid=True)
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0: raise TimeoutError("dead-pane-pid-deadline-exceeded")
+        bounded = min(rem, 2.0)
+    else:
+        bounded = min(max(timeout, 0.2), 5.0)
+    if namespace is not None: return observe_psmux(session_name, timeout=bounded, namespace=namespace, with_pid=True)
     return observe_psmux(session_name, timeout=bounded, with_pid=True)
 
 
@@ -257,15 +260,18 @@ def verify_dead_pane_pids(
     *,
     observe_with_pid: Callable[[str], Observation] | None = None,
     namespace: str | None = None,
+    deadline: float | None = None,
 ) -> str | None:
     """Require a PID-aware read of the exact same incarnation/pane set before retirement."""
     if occupancy.status != "all-dead" or not _valid_incarnation(occupancy.incarnation) or not occupancy.panes:
         return "unverified-dead-pane-identity"
+    if deadline is not None and time.monotonic() >= deadline:
+        return "pane-pid-unverified"
     try:
         pid_obs = (
             observe_with_pid(session_name)
             if observe_with_pid is not None
-            else _observe_panes_with_pid(session_name, namespace=namespace)
+            else _observe_panes_with_pid(session_name, namespace=namespace, deadline=deadline)
         )
     except Exception:
         return "pane-pid-unverified"
@@ -582,8 +588,11 @@ def check_dead_pane_recovery_safety(
         occupancy,
         observe_with_pid=observe_with_pid,
         namespace=namespace,
+        deadline=deadline,
     ):
         return pid_reason
+    if detached_err := check_detached_historical_sessions(record, resume_target):
+        return detached_err
     if fast_fenced:
         if bound_fn is not None and bound_fn is not _default_bound_copilots:
             try:
@@ -633,6 +642,8 @@ def check_dead_pane_recovery_safety(
         return "bridge-owner-unverified"
     if record.worktree_id in bridge_live:
         return "active-bridge-owner"
+    if claim_err := check_worktree_bridge_claims(record.worktree_id):
+        return claim_err
     worktree_path = getattr(record, "worktree_path", "")
     if not worktree_path or not Path(worktree_path).is_dir():
         return "missing-worktree-path"
@@ -908,20 +919,12 @@ def evaluate_restore_present_mux(
     for pane in occupancy.panes:
         if isinstance(pane.pid, int) and pane.pid > 0 and _pane_pid_running(pane.pid):
             return "active_owner_present", {}
-    pid_reason = verify_dead_pane_pids(
-        session_name,
-        occupancy,
-        observe_with_pid=observe_with_pid,
-        namespace=namespace,
-    )
-    if pid_reason == "pane-process-alive":
-        return "active_owner_present", {}
-    if pid_reason == "attached-client-present":
-        return "mux_dead_pane_attached", {}
-    if pid_reason == "live-pane-present":
-        return "mux_already_live", {}
-    if pid_reason is not None:
-        return "mux_observation_unverified", {}
+    pid_reason = verify_dead_pane_pids(session_name, occupancy, observe_with_pid=observe_with_pid, namespace=namespace, deadline=deadline)
+    if pid_reason == "pane-process-alive": return "active_owner_present", {}
+    if pid_reason == "attached-client-present": return "mux_dead_pane_attached", {}
+    if pid_reason == "live-pane-present": return "mux_already_live", {}
+    if pid_reason is not None: return "mux_observation_unverified", {}
+    if check_detached_historical_sessions(record, record.resolved_head_session) is not None: return "process_owner_unverified", {}
     if fast_fenced:
         if occ_err := check_checkout_occupancy_at_admission(
             record.worktree_path, worktree_id=record.worktree_id, checkout_blocker=checkout_blocker,
@@ -970,6 +973,7 @@ def prepare_restore_under_admission(
     expected_record: tracking.WorktreeRecord | None = None, expected_dead_incarnation: str | None = None,
     expected_dead_panes: list[str] | None = None, preflight_monotonic: float | None = None,
     prepared: Any | None = None, deadline_box: list[float | None] | None = None,
+    hold_stack: Any | None = None, hold_launch_admission: bool = True,
 ) -> tuple[tracking.WorktreeRecord | None, dict[str, Any], Any | None, dict[str, Any] | None]:
     from . import dead_pane_args
 
@@ -978,7 +982,7 @@ def prepare_restore_under_admission(
         evaluate=evaluate, observe_mux=observe_mux, kill_pane=kill_pane, retire_fn=retire_dead_psmux_session,
         expected_record=expected_record, expected_dead_incarnation=expected_dead_incarnation,
         expected_dead_panes=expected_dead_panes, preflight_monotonic=preflight_monotonic, prepared=prepared,
-        deadline_box=deadline_box,
+        deadline_box=deadline_box, hold_stack=hold_stack, hold_launch_admission=hold_launch_admission,
     )
 
 

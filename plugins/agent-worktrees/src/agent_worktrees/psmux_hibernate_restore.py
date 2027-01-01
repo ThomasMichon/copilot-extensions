@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass
 import os
 from pathlib import Path
@@ -237,7 +237,12 @@ def evaluate_worktree_for_restore(
     if not has_conversation(head_id):
         return {**base, "reason": "missing_native_conversation"}
     try:
-        mux_obs = observe_mux(mux_session)
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0: return {**base, "reason": "mux_observation_unverified"}
+            mux_obs = observe_psmux_many([mux_session], timeout=min(rem, 1.5)).get(mux_session, Observation("unknown", "mux-observation-unavailable")) if observe_mux is _default_observe_mux else observe_mux(mux_session)
+        else:
+            mux_obs = observe_mux(mux_session)
     except Exception:
         return {**base, "reason": "mux_observation_unverified"}
     retire_active, _retire_gen, retire_u_inc, retire_u_panes = dead_pane_recovery.retirement_state(seed_yaml)
@@ -256,7 +261,7 @@ def evaluate_worktree_for_restore(
     liveness = check_liveness(head_id)
     if liveness == "live": return {**base, "reason": "live_orphaned_cli_head"}
     if liveness != "dead": return {**base, "reason": "head_liveness_unverified"}
-    if fast_fenced and find_bound_copilots is _default_bound_copilots and find_bridge_worktrees is _default_live_bridge_worktrees:
+    if fast_fenced and mux_obs.status == "present" and find_bound_copilots is _default_bound_copilots and find_bridge_worktrees is _default_live_bridge_worktrees:
         scoped_reason = dead_pane_recovery.check_target_session_owners(
             record, head_id, check_liveness=check_liveness,
             preflight_session_dir_mtime_ns=preflight_session_dir_mtime_ns, preflight_bridge_revision=preflight_bridge_revision,
@@ -482,29 +487,28 @@ def restore_worktree_mux(
                 prior = store.get(worktree_id, head_id, resume_epoch)
             except ReceiptStoreError:
                 return {**decision, "ok": False, "restored": False, "dry_run": dry_run, "resume_epoch": resume_epoch, "reason": "receipt_store_unavailable"}
-            if prior is not None and not (not dry_run and prior.get("state") == "uncertain" and prior.get("detail") == "pre-retire-reserved"):
+            prior_reclaimable = (
+                not dry_run and prior is not None and prior.get("state") == "uncertain"
+                and (prior.get("detail") == "pre-retire-reserved" or (prior.get("detail") in {"retire-dispatched", "retire-uncertain"} and not decision.get("dead_mux_panes")))
+            )
+            if prior is not None and not prior_reclaimable:
                 return dead_pane_recovery.already_attempted_result(decision, prior.get("state"), dry_run=dry_run, resume_epoch=resume_epoch)
             use_default_launcher = launcher is _launch_same_head_restore
             config: cfg.Config | None = None
             prepared: tuple[list[str], dict[str, str]] | None = None
             if use_default_launcher and (not dry_run or decision.get("dead_mux_panes")):
                 config = cfg.load_config(project=effective_project) if effective_project else cfg.load_config()
-                try:
-                    prepared, prep_err = _prepare_same_head_restore(config, record, head_id, materialize=not dry_run)
-                except Exception as exc:
-                    return {**decision, "ok": False, "restored": False, "dry_run": dry_run, "resume_epoch": resume_epoch, "reason": f"launch_preflight_failed:{exc}"}
+                try: prepared, prep_err = _prepare_same_head_restore(config, record, head_id, materialize=not dry_run)
+                except Exception as exc: return {**decision, "ok": False, "restored": False, "dry_run": dry_run, "resume_epoch": resume_epoch, "reason": f"launch_preflight_failed:{exc}"}
                 if prep_err is not None or (not dry_run and prepared is None):
                     return {**decision, "ok": False, "restored": False, "dry_run": dry_run, "resume_epoch": resume_epoch, "reason": prep_err or "launch_preflight_failed"}
-            if dry_run:
-                return {**decision, "ok": True, "restored": False, "dry_run": True, "resume_epoch": resume_epoch}
-            if config is None:
-                config = cfg.load_config(project=effective_project) if effective_project else cfg.load_config()
+            if dry_run: return {**decision, "ok": True, "restored": False, "dry_run": True, "resume_epoch": resume_epoch}
+            if config is None: config = cfg.load_config(project=effective_project) if effective_project else cfg.load_config()
             repo = tracking._repo_for_record(config, record)
-            if repo is None:
-                return {**decision, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": "missing_repository_config"}
+            if repo is None: return {**decision, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": "missing_repository_config"}
             try:
                 deadline_box: list[float | None] = [None]
-                with bridge_acquisition_launch.launch_fence(repo, yaml_path, include_launch_admission=False):
+                with bridge_acquisition_launch.launch_fence(repo, yaml_path, include_launch_admission=False), ExitStack() as hold_stack:
                     fresh, recheck, prepared_out, early = dead_pane_recovery.prepare_restore_under_admission(
                         worktree_id, yaml_path, head_id, resume_epoch,
                         store=store, receipt_error_cls=ReceiptStoreError,
@@ -523,6 +527,7 @@ def restore_worktree_mux(
                         expected_dead_incarnation=decision.get("dead_mux_incarnation"),
                         expected_dead_panes=decision.get("dead_mux_panes"),
                         preflight_monotonic=preflight_at, prepared=prepared, deadline_box=deadline_box,
+                        hold_stack=hold_stack, hold_launch_admission=use_default_launcher,
                     )
                     if early is not None and early.get("reason") == "owner_evidence_stale_retry_preflight" and _attempt == 0:
                         continue

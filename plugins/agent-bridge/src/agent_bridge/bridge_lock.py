@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 
 from agent_procutil import no_window_flags
 
@@ -49,25 +50,18 @@ def _creationflags() -> int:
     return no_window_flags()
 
 
-async def write(session_id: str, worktree_id: str | None, child_pid: int | None) -> None:
-    """Mark a bridge-owned session ACTIVE for the picker (async, best-effort).
-
-    No-ops unless all three are present (a remote/far-side child has no local
-    pid to prove, and an unattributed session has nothing to mark). Awaits the
-    short CLI so the write is durable before the session is announced, but never
-    raises -- a missing binstub / non-zero exit / timeout is swallowed.
-    """
-    if not (session_id and worktree_id and child_pid):
+async def _run_session_lock(action: str, session_id: str, worktree_id: str | None, pid: int | None) -> None:
+    if not (session_id and worktree_id and pid):
         return
     exe = _agent_worktrees_bin()
     if not exe:
-        log.debug("agent-worktrees binstub not found -- bridge-lock write skipped")
+        log.debug("agent-worktrees binstub not found -- bridge-lock %s skipped", action)
         return
     argv = [
-        exe, "session-lock", "write",
+        exe, "session-lock", action,
         "--session", session_id,
         "--worktree", worktree_id,
-        "--pid", str(child_pid),
+        "--pid", str(pid),
     ]
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -79,4 +73,29 @@ async def write(session_id: str, worktree_id: str | None, child_pid: int | None)
         )
         await asyncio.wait_for(proc.wait(), timeout=_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 -- best-effort, never break a launch
-        log.debug("bridge-lock write failed for %s: %s", session_id, exc)
+        log.debug("bridge-lock %s failed for %s: %s", action, session_id, exc)
+
+
+async def reserve(session_id: str, worktree_id: str | None) -> None:
+    """Reserve a worktree before spawning a local Windows Bridge child."""
+    if sys.platform != "win32":
+        return
+    await _run_session_lock("reserve", session_id, worktree_id, os.getpid())
+
+
+async def release(session_id: str, worktree_id: str | None) -> None:
+    """Release a local Windows Bridge reservation if spawn failed before write."""
+    if sys.platform != "win32":
+        return
+    await _run_session_lock("release", session_id, worktree_id, os.getpid())
+
+
+async def write(session_id: str, worktree_id: str | None, child_pid: int | None) -> None:
+    """Mark a bridge-owned session ACTIVE for the picker (async, best-effort).
+
+    No-ops unless all three are present (a remote/far-side child has no local
+    pid to prove, and an unattributed session has nothing to mark). Awaits the
+    short CLI so the write is durable before the session is announced, but never
+    raises -- a missing binstub / non-zero exit / timeout is swallowed.
+    """
+    await _run_session_lock("write", session_id, worktree_id, child_pid)

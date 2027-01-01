@@ -40,7 +40,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         "marker beside Copilot's inuse lock, so the picker reads a "
         "bridge/mux session's liveness file-first",
     )
-    p.add_argument("action", choices=["write", "remove"])
+    p.add_argument("action", choices=["write", "remove", "reserve", "release"])
     p.add_argument(
         "--session", required=True, help="Copilot session id (the session-state dir name)"
     )
@@ -699,7 +699,8 @@ def cmd_codename_lookup(args: argparse.Namespace) -> int:
 
 
 def cmd_session_lock(args: argparse.Namespace) -> int:
-    """Write or remove a session-state lattice lock (#4272)."""
+    """Write, remove, reserve, or release a session-state lattice lock (#4272)."""
+    import platform
     from . import locks, sessions
 
     state_dir = sessions._session_state_dir()
@@ -709,11 +710,24 @@ def cmd_session_lock(args: argparse.Namespace) -> int:
         if getattr(args, "json", False):
             print(json.dumps({"ok": True, "action": "remove", "path": str(lock_path)}))
         return 0
+    effective_pid = os.getpid() if args.pid is None else args.pid
+    if args.action in {"reserve", "release"}:
+        ok = True
+        if platform.system() == "Windows" and args.kind == "bridge" and args.worktree:
+            from . import dead_pane_guards
+
+            ok = (
+                dead_pane_guards.reserve_worktree_bridge_claim(args.worktree, args.session, effective_pid)
+                if args.action == "reserve"
+                else dead_pane_guards.release_worktree_bridge_claim(args.worktree, args.session, effective_pid)
+            )
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": ok, "action": args.action, "worktree_id": args.worktree, "pid": effective_pid}))
+        return 0 if ok else 1
     extra: dict[str, Any] = {"kind": args.kind, "session_id": args.session}
     if args.worktree:
         extra["worktree_id"] = args.worktree
-    effective_pid = os.getpid() if args.pid is None else args.pid
-    if args.kind == "bridge" and args.worktree:
+    if platform.system() == "Windows" and args.kind == "bridge" and args.worktree:
         from . import dead_pane_args
 
         ok = dead_pane_args.publish_worktree_bridge_lock(
