@@ -604,7 +604,7 @@ def workspace_base_repo_reconcile_prefix(workspace_folder: str) -> str:
     quoted_py = shlex.quote(_BASE_REPO_DETECT_SCRIPT)
     return (
         '{ _aw_ctx="${COPILOT_EXTENSIONS_CONTEXT:-}"; '
-        '_aw_root="${AGENT_HOME:-$HOME}/.agent-worktrees"; '
+        '_aw_root="${AGENT_HOME:-$HOME}/.agent-worktrees"; '  # footprint-path: allow guest legacy registry fallback when COPILOT_EXTENSIONS_CONTEXT is unset
         'if { [ -n "$_aw_ctx" ] || [ -f "$_aw_root/repos.yaml" ]; } '
         '&& command -v agent-worktrees >/dev/null 2>&1 '
         '&& command -v python3 >/dev/null 2>&1; then '
