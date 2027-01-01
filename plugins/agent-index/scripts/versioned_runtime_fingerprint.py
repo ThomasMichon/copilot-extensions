@@ -54,13 +54,14 @@ def fingerprint_entries(
     labels = {entry: label(entry) for entry in entries}
     ordered = sorted(entries, key=labels.__getitem__)
     parallel = (on_file is None or parallel_reads) and len(ordered) > 1
+    workers, window = (8, 16) if len(ordered) > 32 else (4, 4)
     digest = hashlib.sha256()
-    with ThreadPoolExecutor(max_workers=4) if parallel else nullcontext() as readers:
+    with ThreadPoolExecutor(max_workers=workers) if parallel else nullcontext() as readers:
         def submit(entry: Path) -> Future[bytes] | None:
             return (cast(ThreadPoolExecutor, readers).submit(io_path(entry).read_bytes)
                     if entries[entry] != "symlink" else None)
 
-        pending = {entry: submit(entry) for entry in ordered[:4]} if readers is not None else {}
+        pending = {entry: submit(entry) for entry in ordered[:window]} if readers is not None else {}
         for index, entry in enumerate(ordered):
             kind = entries[entry]
             future = pending.pop(entry, None)
@@ -97,8 +98,8 @@ def fingerprint_entries(
             digest.update(frame(data))
             if on_progress is not None:
                 on_progress()
-            if readers is not None and index + 4 < len(ordered):
-                next_entry = ordered[index + 4]
+            if readers is not None and index + window < len(ordered):
+                next_entry = ordered[index + window]
                 pending[next_entry] = submit(next_entry)
     return digest.hexdigest()
 
@@ -117,48 +118,13 @@ def fingerprint_source(
 ) -> str:
     """Return a stable sha256 fingerprint over a frozen set of source paths.
 
-    Callers must declare the FULL attributable install input, not just one
-    manifest: e.g. both ``src/`` and ``pyproject.toml`` (#5472). Directories
-    are walked recursively. Regular files contribute their label and content
-    in label order. Each label is relative to the most specific declared root,
-    prefixed by that root's path relative to all roots' common ancestor.
-    Neither bare basenames (ambiguous across roots) nor absolute paths are
-    labels. Relocating a checkout, including across OSes, preserves its digest
-    when content and the roots' positions relative to EACH OTHER are unchanged.
-
-    Every label and content record has an explicit 8-byte big-endian length
-    prefix. Distinct inputs cannot serialize identically, even when labels or
-    content contain arbitrary separator bytes, including NUL.
-
-    Roots are matched longest-path-first, independently of input ORDER; the
-    most specific containing root wins. Files reached through overlapping roots
-    are hashed once, deduplicated by resolved absolute path. Adding a separately
-    declared child root DOES change the declaration: its files are now labeled
-    relative to that child rather than its parent, so the digest may change.
-
-    Fails closed: a missing declared root, any unreadable file, or any
-    directory that cannot be scanned/stat'd during the walk (e.g. a
-    permission-denied subdirectory) raises immediately rather than being
-    silently skipped -- a caller relying on this fingerprint for an
-    admission decision must never see a best-effort digest over whatever
-    happened to remain accessible stand in for "the full attributable input
-    was validated". A caller that genuinely needs to fingerprint a
-    partially-staged tree must check for that itself before calling this.
-
-    A discovered symlink is its OWN entry: label, target and framed kind,
-    never deduplicated away into its target. Nested symlink directories are
-    not followed (cycle-unsafe); their pointer identity still detects
-    adding, removing or repointing the link. A nested target must lie inside
-    a DECLARED root whose separate walk covers its actual bytes, not merely
-    inside all roots' common ancestor. Undeclared targets raise; dangling
-    targets alone are allowed as identity-only. Lookup errors fail closed.
-
-    Relative targets retain their platform-native text. Covered absolute
-    targets are labeled relative to the declared roots' common ancestor
-    for relocation invariance. A DECLARED root that is itself a symlink
-    always raises: the caller must declare its real resolved content path,
-    not just its pointer (#5472). Framed entry kinds keep a file distinct
-    from a symlink even when their content and encoded target bytes match.
+    Walks directories recursively with 8-byte big-endian length framing over
+    label, entry kind, and bytes in label order. Labels are relative to the
+    most specific declared root, prefixed by that root's path relative to all
+    roots' common ancestor, preserving relocation invariance. Fails closed on
+    missing roots, unreadable files/directories, declared symlink roots,
+    unsupported entry types, or nested symlinks whose resolved target escapes
+    all declared roots (dangling nested symlinks remain identity-only).
     """
     import os as _os
     os = _os_module
@@ -167,8 +133,6 @@ def fingerprint_source(
         raise ValueError("fingerprint_source file_hashes collector must be empty")
 
     def _lstat_mode(p: Path, context: str) -> int:
-        # lstat preserves the final link and propagates unreadable-entry errors;
-        # Path.is_* can silently misclassify those failures as absence.
         try:
             return _os.lstat(_native_path(p)).st_mode
         except FileNotFoundError:
@@ -180,12 +144,6 @@ def fingerprint_source(
     reported_roots: dict[Path, Path] = {}
 
     def _declared_root_path(p: str | PathLike[str]) -> Path:
-        # Resolve the PARENT chain (handles relative paths, intermediate
-        # symlinks, '..' components) to get a canonical absolute path, but
-        # preserve the final component exactly as declared -- never follow
-        # it -- so a declared root that is itself a symlink is classified
-        # with its own lstat identity below, instead of being silently
-        # resolved through to whatever it points at.
         value = os.fspath(p)
         raw = Path(_normalize_windows_extended_path(value) if os.name == "nt" else value)
         if not raw.is_absolute():
@@ -195,7 +153,6 @@ def fingerprint_source(
             resolved_parents[parent] = Path(_normalize_windows_extended_path(str(
                 _native_path(parent).resolve(),
             )))
-        # Unlike a symlink name, '..' must match the root normalized by native I/O.
         root = resolved_parents[parent] / raw.name
         if os.name == "nt" and raw.name == "..":
             root = resolved_parents[parent].parent
@@ -212,12 +169,7 @@ def fingerprint_source(
             raise FileNotFoundError(
                 f"fingerprint_source: declared input path does not exist: {root_path}"
             )
-    # Longest-path-first: the most specific containing root always wins,
-    # regardless of the order `paths` was passed in.
     ordered_roots = sorted(roots, key=lambda r: len(r.parts), reverse=True)
-
-    # Relative labels preserve order/location independence and distinguish
-    # equal basenames under different parents.
     common_root = Path(_os.path.commonpath([str(r) for r in roots]))
 
     def _root_label(root_path: Path) -> str:
@@ -225,35 +177,14 @@ def fingerprint_source(
             return "."
         return root_path.relative_to(common_root).as_posix()
 
-    def _raise(exc: OSError) -> None:
-        raise OSError(f"fingerprint_source: could not scan a directory: {exc}") from exc
-
     def _require_target_within_declared_roots(candidate: Path) -> None:
-        # A NESTED symlink's content is otherwise invisible to this
-        # fingerprint (only its own identity/target-pointer is hashed --
-        # see docstring); that is only safe when its target's actual
-        # bytes are ALREADY covered by one of the declared roots (walked
-        # separately, in its own right). A target outside every declared
-        # root -- an undeclared external file or directory -- could have
-        # its content changed with NO effect on the digest, recreating
-        # exactly the content-drift blind spot this function exists to
-        # close. Fail closed by rejecting it outright; the caller must
-        # either declare the target directly as its own root, or avoid
-        # this undeclared external symlink. A dangling target (resolves
-        # to nothing at all) is allowed through as identity-only: there is
-        # no actual content it could be hiding.
         try:
             target_resolved = Path(_normalize_windows_extended_path(str(
                 _native_path(candidate).resolve(strict=True),
             )))
         except FileNotFoundError:
-            return  # dangling -- nothing to hide, allow identity-only.
+            return
         except OSError as exc:
-            # A genuine lookup failure (e.g. permission denied) is NOT
-            # the same as "dangling" -- target content may exist and is
-            # simply unverifiable here, which must never silently permit
-            # an identity-only hash. Fail closed like every other stat
-            # failure in this function.
             raise OSError(
                 f"fingerprint_source: could not resolve symlink target "
                 f"for {candidate}: {exc}"
@@ -271,15 +202,6 @@ def fingerprint_source(
             f"undeclared external symlink"
         )
 
-    # Each discovered entry is kept under its OWN (never resolved) path, so
-    # a symlink is never conflated with whatever it points to. Dict value
-    # is "file" for a regular file, or "symlink" for anything that is a
-    # symlink (to a file OR a directory). Keying by the un-resolved,
-    # as-walked path is also what makes the existing overlapping-root
-    # dedup work without an extra resolve() call: the same physical file
-    # reached via two overlapping roots is always discovered at the exact
-    # same path both times (`root_path` is already resolved up front), so
-    # the dict naturally collapses it to one entry.
     def _unsupported(path: Path, *, declared: bool = False) -> ValueError:
         loc = f"declared root {path}" if declared else str(path)
         return ValueError(
@@ -298,26 +220,32 @@ def fingerprint_source(
                 f"path so its actual content is covered"
             )
         elif stat.S_ISDIR(mode):
-            # os.walk with onerror=_raise and followlinks=False fails closed on
-            # unreadable dirs without descending into symlinked directories.
-            for dirpath, dirnames, filenames in _os.walk(
-                _native_path(root_path), onerror=_raise, followlinks=False
-            ):
-                dirpath = _normalize_windows_extended_path(dirpath)
-                for is_dir, names in ((True, dirnames), (False, filenames)):
-                    ctx = "nested directory entry" if is_dir else "nested file entry"
-                    for name in names:
-                        candidate = Path(dirpath) / name
-                        cmode = _lstat_mode(candidate, ctx)
-                        if stat.S_ISLNK(cmode):
-                            _require_target_within_declared_roots(candidate)
-                            entries[candidate] = "symlink"
-                        elif is_dir and stat.S_ISDIR(cmode):
-                            continue
-                        elif not is_dir and stat.S_ISREG(cmode):
-                            entries[candidate] = "file"
-                        else:
-                            raise _unsupported(candidate)
+            stack = [root_path]
+            while stack:
+                current = stack.pop()
+                try:
+                    with _os.scandir(_native_path(current)) as scanned:
+                        for entry in scanned:
+                            candidate = current / entry.name
+                            try:
+                                cmode = entry.stat(follow_symlinks=False).st_mode
+                            except OSError as exc:
+                                raise OSError(
+                                    f"fingerprint_source: could not stat {candidate} (nested entry)"
+                                ) from exc
+                            if stat.S_ISLNK(cmode):
+                                _require_target_within_declared_roots(candidate)
+                                entries[candidate] = "symlink"
+                            elif stat.S_ISDIR(cmode):
+                                stack.append(candidate)
+                            elif stat.S_ISREG(cmode):
+                                entries[candidate] = "file"
+                            else:
+                                raise _unsupported(candidate)
+                except OSError as exc:
+                    if str(exc).startswith("fingerprint_source:"):
+                        raise
+                    raise OSError(f"fingerprint_source: could not scan a directory: {exc}") from exc
         elif stat.S_ISREG(mode):
             entries[root_path] = "file"
         else:

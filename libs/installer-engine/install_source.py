@@ -4,13 +4,14 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 from collections.abc import Iterator
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
+import stat
 import sys
 import time
 from types import ModuleType
@@ -73,6 +74,7 @@ class ProjectSource:
     identity: sources.SourceIdentity
     record: dict[str, Any]
     project_key: str
+    source_fingerprint: str | None = field(default=None, compare=False, repr=False)
 
     @property
     def project(self) -> dict[str, Any]:
@@ -149,7 +151,62 @@ def _member(root: Path, name: object) -> Path:
     return result
 
 
-def select_project(snapshot: Path, component: str) -> ProjectSource:
+_DEFAULT_READ_SOURCE_IDENTITY = sources.read_source_identity
+_DEFAULT_CONSTRUCTION_HASH = engine._construction_hash
+
+
+def _read_closed_wheel_identity(
+    payload: Path, version: str, component: str,
+) -> tuple[sources.SourceIdentity | None, str | None]:
+    meta = payload / sources.SOURCE_FILE
+    try:
+        info = meta.lstat()
+    except FileNotFoundError:
+        return None, None
+    if not stat.S_ISREG(info.st_mode) or _is_linked(meta):
+        raise sources.SourceIdentityError("Source identity must be an ordinary file")
+    data = json.loads(meta.read_text(encoding="utf-8"), object_pairs_hook=sources._unique_object)
+    identity = sources.parse_source_identity(data, package_version=version, plugin=component)
+    if sources.payload_package_version(payload, identity.plugin) != version:
+        raise sources.SourceIdentityError("Source identity does not match the plugin and package version")
+    runtime = sources._runtime()
+    native_fn = runtime._runtime_component("versioned_runtime_construction").native_path
+    norm = runtime._normalize_windows_extended_path if os.name == "nt" else str
+    resolved = payload.resolve(strict=True)
+    try:
+        afiles = sources._identity.assembly_files(resolved, native_path=native_fn)
+    except sources._identity.SourceIdentityError as error:
+        raise sources.SourceIdentityError(str(error)) from error
+    sfiles = engine._source_input_files(engine._package_roots(resolved, closed_wheels=True), closed_wheel_source=True)
+    a_set, s_set = {Path(norm(str(p))) for p in afiles}, {Path(norm(str(p))) for p in sfiles}
+    union = sorted(a_set | s_set)
+    if not a_set or not s_set:
+        return sources.read_source_identity(payload, version, plugin=component), None
+    common = Path(os.path.commonpath([str(p) for p in union]))
+    if Path(os.path.commonpath([str(p) for p in a_set])) != common or Path(os.path.commonpath([str(p) for p in s_set])) != common:
+        return sources.read_source_identity(payload, version, plugin=component), None
+    ad, sd, a_n, s_n = hashlib.sha256(), hashlib.sha256(), 0, 0
+
+    def feed(path: Path, content: bytes) -> None:
+        nonlocal a_n, s_n
+        lb = (("." if path == common else path.relative_to(common).as_posix()) + "/.").encode("utf-8")
+        rec = len(lb).to_bytes(8, "big") + lb + b"\0\0\0\0\0\0\0\x04file" + len(content).to_bytes(8, "big") + content
+        if path in a_set:
+            ad.update(rec)
+            a_n += 1
+        if path in s_set:
+            sd.update(rec)
+            s_n += 1
+
+    runtime.fingerprint_source(union, on_file=feed, parallel_reads=True)
+    if a_n != len(a_set) or ad.hexdigest() != identity.assembly_hash:
+        raise sources.SourceIdentityError("Materialized payload bytes do not match the source identity")
+    return identity, (sd.hexdigest() if s_n == len(s_set) else None)
+
+
+def select_project(
+    snapshot: Path, component: str, *, capture_source_fingerprint: bool = False,
+) -> ProjectSource:
     """Consume an explicitly selected immutable source, never a payload fallback."""
     if not isinstance(component, str) or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", component) is None:
         raise ValueError("installation source requires one portable project identifier")
@@ -177,13 +234,21 @@ def select_project(snapshot: Path, component: str) -> ProjectSource:
         raise ValueError("installation-source project must be an object")
     payload = _member(snapshot, project.get("payload"))
     version = sources.payload_package_version(payload, component)
-    identity = sources.read_source_identity(payload, version, plugin=component)
+    source_fp: str | None = None
+    if (
+        capture_source_fingerprint
+        and project.get("input_mode") == "closed-wheels"
+        and sources.read_source_identity is _DEFAULT_READ_SOURCE_IDENTITY
+    ):
+        identity, source_fp = _read_closed_wheel_identity(payload, version, component)
+    else:
+        identity = sources.read_source_identity(payload, version, plugin=component)
     if identity is None or identity.document() != project.get("source") or (
         identity.source_commit != record["source_commit"]
         or identity.source_tree != record["source_tree"]
     ):
         raise ValueError(f"{component} source differs from its immutable source association")
-    selected = ProjectSource(payload, identity, record, project_key)
+    selected = ProjectSource(payload, identity, record, project_key, source_fingerprint=source_fp)
     selected.composition
     selected.closed_wheel_source
     return selected
@@ -332,6 +397,7 @@ def manager_inputs(
 def _wheel_selection_facts(
     payload: Path, version: str, inputs: WheelInstallInputs, *,
     closed_wheel_source: bool = False, verified: bool = False,
+    source_fingerprint: str | None = None,
 ) -> tuple[dict[str, Any], str, tuple[Path, ...]]:
     if not verified:
         inputs.verify()
@@ -352,9 +418,12 @@ def _wheel_selection_facts(
     extras = engine._selected_extras(payload, extras)
     from installer_provider_roots import from_profile
 
-    source_hash = engine._construction_hash(engine._source_input_files(
-        packages, closed_wheel_source=closed_wheel_source,
-    ), extras, local)
+    if source_fingerprint is not None and engine._construction_hash is _DEFAULT_CONSTRUCTION_HASH:
+        source_hash = engine._profile_hash(source_fingerprint, extras, local)
+    else:
+        source_hash = engine._construction_hash(engine._source_input_files(
+            packages, closed_wheel_source=closed_wheel_source,
+        ), extras, local)
     return {
         "runtime_version": version + ".profile." + receipt["lock_id"][7:23],
         "payload_hash": engine._wheel_construction_hash(source_hash, inputs),
@@ -445,11 +514,14 @@ def native_current(root: Path, payload: Path, component: str) -> bool:
 
 
 def _native_selection_facts(
-    selected: ProjectSource, inputs: WheelInstallInputs, *, verified: bool = False,
+    selected: ProjectSource, inputs: WheelInstallInputs, *,
+    verified: bool = False, reuse_source_fingerprint: bool = False,
 ) -> tuple[dict[str, Any], str, tuple[Path, ...]]:
     selection, source_hash, packages = _wheel_selection_facts(
         selected.payload, selected.identity.runtime_version, inputs,
-        verified=verified, **_closed_kw(selected.closed_wheel_source),
+        verified=verified,
+        source_fingerprint=selected.source_fingerprint if reuse_source_fingerprint else None,
+        **_closed_kw(selected.closed_wheel_source),
     )
     distributions = inputs.receipt()["distributions"]
     artifact = selected.project.get("artifact")
@@ -538,7 +610,9 @@ def install_application(
         or sum(len(value.encode("utf-8")) for value in arguments) > 65536
     ):
         raise ValueError("application installation arguments exceed their contract")
-    preview = selected if selected is not None else select_project(snapshot, component)
+    preview = selected if selected is not None else select_project(
+        snapshot, component, capture_source_fingerprint=True,
+    )
     if "application" not in preview.project:
         raise ValueError("application installation requires a prepared application project")
     preview_app = _member(snapshot, preview.project["application"])
@@ -559,7 +633,7 @@ def install_application(
         if not _verify_invocation_payload(payload, selected, component):
             raise ValueError("invocation payload differs from selected installation source")
         if native_selection is _DEFAULT_NATIVE_SELECTION and application_inputs is _DEFAULT_APPLICATION_INPUTS:
-            facts = _native_selection_facts(selected, inputs, verified=True)
+            facts = _native_selection_facts(selected, inputs, verified=True, reuse_source_fingerprint=True)
             selection, app_inputs = facts[0], application_inputs(selected, inputs, facts=facts)
         else:
             selection, app_inputs = native_selection(selected, inputs), application_inputs(selected, inputs)
@@ -702,6 +776,12 @@ def install_application(
 _DEFAULT_INSTALL_APPLICATION = install_application
 
 
+def _select_native(selected: ProjectSource, inputs: WheelInstallInputs) -> dict[str, Any]:
+    if native_selection is _DEFAULT_NATIVE_SELECTION:
+        return _native_selection_facts(selected, inputs, verified=True, reuse_source_fingerprint=True)[0]
+    return native_selection(selected, inputs, verified=True)
+
+
 def native_session(
     snapshot: Path, component: str, payload: Path, root: Path, *,
     uv: Path, base_python: Path, health_module: str,
@@ -714,7 +794,7 @@ def native_session(
         if not _verify_invocation_payload(payload, selected, component):
             raise ValueError("invocation payload differs from selected installation source")
         return _native_candidate_session(
-            selected.payload, root, inputs, native_selection(selected, inputs, verified=True),
+            selected.payload, root, inputs, _select_native(selected, inputs),
             uv=uv, base_python=base_python, health_module=health_module,
             health_callable=health_callable,
             expected_version=expected_version, expected_hash=expected_hash, repair=repair,
@@ -854,7 +934,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("construction requires payload, root, uv, base Python, module and selection")
     elif any(v is not None for v in construction) or args.repair:
         parser.error("construction arguments require a native or application construction mode")
-    selected = select_project(args.install_source, args.component)
+    capture = bool(args.native_inputs or args.install_application or args.stage_short_application or args.native_session)
+    selected = select_project(args.install_source, args.component, capture_source_fingerprint=capture)
     if args.payload is not None and not _verify_invocation_payload(args.payload, selected, args.component):
         parser.error("invocation payload differs from selected installation source")
     if args.install_application or args.stage_short_application:
@@ -874,7 +955,7 @@ def main(argv: list[str] | None = None) -> int:
         return native_session(args.install_source, args.component, args.payload, args.root, **kw)
     if args.native_inputs:
         with project_inputs(args.install_source, args.component, selected=selected, read_only=True) as (selected, inputs):
-            print(_compact_json(native_selection(selected, inputs, verified=True)))
+            print(_compact_json(_select_native(selected, inputs)))
         return 0
     print(json.dumps({"identity": sources.manifest_fields(selected.identity), "source_descriptor": selected.source_descriptor}, sort_keys=True))
     return 0
