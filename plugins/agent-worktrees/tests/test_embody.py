@@ -201,6 +201,21 @@ def _stub_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m, "_build_launch_cmd", lambda c, a, w, **k: ["copilot"])
     monkeypatch.setattr(m, "_build_env", lambda p, s=None, work_dir=None: {})
     monkeypatch.setattr(m, "_repo_session_env", lambda c, w="": {})
+    from agent_remote_driver.mux_observation_types import Observation, Pane
+    from agent_worktrees import dead_pane_recovery
+
+    monkeypatch.setattr(
+        dead_pane_recovery,
+        "observe_psmux_many",
+        lambda names, **_k: {
+            name: (
+                Observation("present", incarnation="$1:1", clients=0, panes=(Pane("%0", False, True, ""),))
+                if sessions.has_mux_session(name.removeprefix("wt-"))
+                else Observation("absent")
+            )
+            for name in names
+        },
+    )
 
 
 class TestCmdEmbody:

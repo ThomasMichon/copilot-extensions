@@ -127,14 +127,38 @@ def cmd_restore_mux(args: argparse.Namespace) -> int:
     raw_wt = getattr(args, "worktree_id", None)
     if raw_wt:
         wt_id = worktree_identity._resolve_worktree_id(raw_wt)
-        result = restore.restore_worktree_mux(wt_id, resume_epoch=epoch, dry_run=dry_run)
+        result = restore.restore_worktree_mux(
+            wt_id, resume_epoch=epoch, dry_run=dry_run, allow_dead_pane_recovery=True,
+        )
         output._json_output(result) if as_json else output.info(f"{wt_id}: {result.get('reason')}")
         return 0 if result.get("ok") else 1
-    results = [
-        restore.restore_worktree_mux(rec.worktree_id, resume_epoch=epoch, dry_run=dry_run)
-        for rec in tracking.list_records(cfg.tracking_dir())
-        if rec.status == "active"
-    ]
+    results: list[dict[str, object]] = []
+    for rec in tracking.list_records(cfg.tracking_dir()):
+        if rec.status != "active":
+            continue
+        try:
+            item = restore.restore_worktree_mux(
+                rec.worktree_id, resume_epoch=epoch, dry_run=dry_run, allow_dead_pane_recovery=True,
+            )
+        except TimeoutError:
+            item = {
+                "contract": restore.CONTRACT, "worktree_id": rec.worktree_id,
+                "eligible": False, "ok": False, "restored": False, "dry_run": dry_run,
+                "resume_epoch": epoch, "reason": "lifecycle_fence_timeout",
+            }
+        except FileNotFoundError:
+            item = {
+                "contract": restore.CONTRACT, "worktree_id": rec.worktree_id,
+                "eligible": False, "ok": False, "restored": False, "dry_run": dry_run,
+                "resume_epoch": epoch, "reason": "missing_worktree_record",
+            }
+        except (ValueError, OSError) as exc:
+            item = {
+                "contract": restore.CONTRACT, "worktree_id": rec.worktree_id,
+                "eligible": False, "ok": False, "restored": False, "dry_run": dry_run,
+                "resume_epoch": epoch, "reason": f"restore_failed:{exc}",
+            }
+        results.append(item)
     benign_skips = frozenset({
         "mux_already_live", "explicitly_stopped_mux", "paused_hold",
         "no_prior_live_mux_proof", "inactive_or_ended_head", "ended_native_activation",

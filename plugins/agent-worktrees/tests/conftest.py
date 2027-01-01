@@ -64,11 +64,17 @@ def native_powershell() -> str:
 @pytest.fixture
 def git_only_mux(monkeypatch: pytest.MonkeyPatch) -> None:
     """Git-only fixtures never own a mux or contact the host's mux service."""
-    from agent_worktrees import sessions
+    from agent_remote_driver.mux_observation_types import Observation
+    from agent_worktrees import dead_pane_recovery, sessions
 
     monkeypatch.setattr(sessions, "has_mux_session", lambda _worktree, **_kwargs: False)
     monkeypatch.setattr(sessions, "_list_mux_sessions", lambda **_kwargs: {})
     monkeypatch.setattr(sessions, "kill_tmux_session", lambda _worktree: False)
+    monkeypatch.setattr(
+        dead_pane_recovery,
+        "observe_psmux_many",
+        lambda names, **_kwargs: {name: Observation("absent") for name in names},
+    )
 
 
 @pytest.fixture(autouse=True)

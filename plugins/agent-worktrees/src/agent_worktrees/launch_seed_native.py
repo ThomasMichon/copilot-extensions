@@ -267,7 +267,7 @@ def prepare(
 def _headed_command(command: list[str]) -> tuple[list[str], str] | None:
     """Select new identity only for an unambiguous local interactive invocation."""
     from .launch_seed_exec import _headed_session
-    from .native_arguments import VALUE_OPTIONS, _insert
+    from .native_arguments import VALUE_OPTIONS, VARIADIC_VALUE_OPTIONS, _insert
 
     if not command or Path(command[0]).name.lower() not in {"copilot", "copilot.exe"}:
         return None
@@ -294,10 +294,7 @@ def _headed_command(command: list[str]) -> tuple[list[str], str] | None:
             index += 1
             if index >= len(command):
                 return None
-        elif not separator and name in {
-            "--allow-tool", "--deny-tool", "--available-tools", "--excluded-tools",
-            "--allow-url", "--deny-url", "--secret-env-vars",
-        }:
+        elif not separator and name in VARIADIC_VALUE_OPTIONS:
             while index + 1 < len(command) and not command[index + 1].startswith("-"):
                 index += 1
         index += 1
