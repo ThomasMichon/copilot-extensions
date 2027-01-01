@@ -202,60 +202,35 @@ def clamp_same_volume_uv_cache(
     windows = (os.name == "nt") if is_windows is None else is_windows
     base_cwd = os.getcwd() if cwd is None else cwd
     if not windows:
-        chosen = (
-            str(fallback_cache) if fallback_cache is not None
-            else _slot_fallback_uv_cache(target, windows=False)
-        )
-        target_path = PurePosixPath(str(target))
-        if not target_path.is_absolute():
-            target_path = PurePosixPath(base_cwd) / target_path
-        if "UV_CACHE_DIR" not in env:
-            if chosen is None:
-                return env
-            target_dev = _target_existing_stat_dev(target_path)
-            chosen_path = PurePosixPath(chosen)
-            if not chosen_path.is_absolute():
-                chosen_path = PurePosixPath(base_cwd) / chosen_path
-            chosen_dev = _target_existing_stat_dev(chosen_path)
-            if target_dev is None or chosen_dev is None or chosen_dev == target_dev:
-                return {**env, "UV_CACHE_DIR": chosen}
-            return env
-        raw_cache = env.get("UV_CACHE_DIR", "")
-        if not raw_cache.strip():
-            updated = dict(env)
+        chosen = str(fallback_cache) if fallback_cache is not None else _slot_fallback_uv_cache(target, windows=False)
+        tp = PurePosixPath(str(target))
+        if not tp.is_absolute():
+            tp = PurePosixPath(base_cwd) / tp
+
+        def _posix_fallback(tdev: int | None, *, update: bool) -> dict[str, str]:
+            out = dict(env) if update else env
             if chosen is not None:
-                target_dev = _target_existing_stat_dev(target_path)
-                chosen_path = PurePosixPath(chosen)
-                if not chosen_path.is_absolute():
-                    chosen_path = PurePosixPath(base_cwd) / chosen_path
-                chosen_dev = _target_existing_stat_dev(chosen_path)
-                if target_dev is None or chosen_dev is None or chosen_dev == target_dev:
-                    updated["UV_CACHE_DIR"] = chosen
-                else:
-                    updated.pop("UV_CACHE_DIR", None)
-            else:
-                updated.pop("UV_CACHE_DIR", None)
-            return updated
-        cache_path = PurePosixPath(raw_cache)
-        if not cache_path.is_absolute():
-            cache_path = PurePosixPath(base_cwd) / cache_path
-        target_dev = _target_existing_stat_dev(target_path)
-        cache_dev = _nearest_existing_stat_dev(cache_path)
-        if target_dev is None or cache_dev is None or cache_dev == target_dev:
-            return env
-        updated = dict(env)
-        if chosen is not None:
-            chosen_path = PurePosixPath(chosen)
-            if not chosen_path.is_absolute():
-                chosen_path = PurePosixPath(base_cwd) / chosen_path
-            chosen_dev = _target_existing_stat_dev(chosen_path)
-            if chosen_dev is None or chosen_dev == target_dev:
-                updated["UV_CACHE_DIR"] = chosen
-            else:
-                updated.pop("UV_CACHE_DIR", None)
-        else:
-            updated.pop("UV_CACHE_DIR", None)
-        return updated
+                cp = PurePosixPath(chosen)
+                if not cp.is_absolute():
+                    cp = PurePosixPath(base_cwd) / cp
+                cdev = _target_existing_stat_dev(cp)
+                if tdev is None or cdev is None or cdev == tdev:
+                    return {**env, "UV_CACHE_DIR": chosen}
+            if update:
+                out.pop("UV_CACHE_DIR", None)
+            return out
+
+        if "UV_CACHE_DIR" not in env:
+            return env if chosen is None else _posix_fallback(_target_existing_stat_dev(tp), update=False)
+        raw_cache = env.get("UV_CACHE_DIR", "")
+        tdev = _target_existing_stat_dev(tp)
+        if not raw_cache.strip():
+            return _posix_fallback(tdev, update=True)
+        cp = PurePosixPath(raw_cache)
+        if not cp.is_absolute():
+            cp = PurePosixPath(base_cwd) / cp
+        cdev = _nearest_existing_stat_dev(cp)
+        return env if (tdev is None or cdev is None or cdev == tdev) else _posix_fallback(tdev, update=True)
     cache_keys = [key for key in env if key.upper() == "UV_CACHE_DIR"]
     target_root = _windows_volume_root(str(target), cwd=base_cwd)
     if not target_root:
@@ -331,7 +306,8 @@ def verify_installed_inputs(
     wheel_inputs: WheelInstallInputs | WheelReuseInputs | None,
     source_wheels: SourceWheelInputs | None = None,
     health_callable: str | None = None, require_frozen_origin: bool = True,
-    confirm_source_contents: bool = False, run: Callable[[list[str]], object],
+    confirm_source_contents: bool = False, pre_verified_wheels: bool = False,
+    run: Callable[[list[str]], object],
 ) -> None:
     """Verify installed construction facts without inventing a source project."""
     if python is None:
@@ -340,7 +316,7 @@ def verify_installed_inputs(
             "use distinct-generation health repair, not an in-place rebuild."
         )
     nested = python.parent.parent.name == ".venv" and (slot / "application.json").is_file()
-    if nested and wheel_inputs is not None:
+    if nested and wheel_inputs is not None and not pre_verified_wheels:
         verify_application_wheels(wheel_inputs, slot)
     wheel_receipt = wheel_inputs.receipt() if wheel_inputs is not None else None
     origins_argument = json.dumps(origins)
@@ -573,6 +549,9 @@ if sys.argv[4]:
 def verify_application_wheels(
     wheel_inputs: WheelInstallInputs | WheelReuseInputs, slot: Path,
 ) -> None:
+    from contextlib import closing
+    from installer_wheel_inputs import _inspect_row_list
+
     expected = {
         filename: digest for _name, _version, filename, digest in wheel_inputs.distributions
     }
@@ -584,7 +563,9 @@ def verify_application_wheels(
             or {path.name for path in directory.iterdir()} != set(expected)
         ):
             raise HealthRepairRequired("Application wheel set differs from its retained construction inputs")
-        for filename, digest in expected.items():
+
+        def _check_one(item: tuple[str, str]) -> None:
+            filename, digest = item
             path = directory / filename
             before = _ordinary(path)
             with _open(path) as stream:
@@ -592,6 +573,15 @@ def verify_application_wheels(
                 if _digest(stream, before.st_size, wheel_inputs.deadline)[0] != digest:
                     raise HealthRepairRequired("Application wheel differs from its retained construction inputs")
                 _unchanged(path, before, stream, opened=opened)
+
+        items = list(expected.items())
+        if len(items) <= 1:
+            for item in items:
+                _check_one(item)
+        else:
+            with closing(_inspect_row_list(items, _check_one)) as checked:
+                for _item, _res in checked:
+                    pass
     except WheelDeadlineError:
         raise
     except (FileNotFoundError, NotADirectoryError, WheelError) as error:
