@@ -174,12 +174,24 @@ def test_corrupt_oversized_malformed_and_readonly_index_degrade_safely(
     record_cache.clear()
     assert find_worktree_id_by_cwd("/ws/wt-ok") == "wt-ok"
 
-    # 4. Read-only / unwritable index parent never breaks lookups.
+    # 4. Read-only / unwritable index parent never breaks lookups AND retains in-memory
+    # cache so repeated resident-process lookups parse unchanged YAML records ONLY ONCE!
     monkeypatch.setattr(tempfile, "mkstemp", lambda **_k: (_ for _ in ()).throw(PermissionError("ro")))
     idx_path.unlink()
     record_cache.clear()
+    parse_calls: list[str] = []
+    orig_uncached = tracking._load_record_uncached
+
+    def _count_uncached(path: Path) -> WorktreeRecord:
+        parse_calls.append(path.name)
+        return orig_uncached(path)
+
+    monkeypatch.setattr(tracking, "_load_record_uncached", _count_uncached)
     assert find_worktree_id_by_cwd("/ws/wt-ok") == "wt-ok"
+    assert find_worktree_id_by_cwd("/ws/wt-ok/sub") == "wt-ok"
+    assert find_worktree_id_by_session("sid-ok") == "wt-ok"
     assert not idx_path.exists()
+    assert parse_calls == ["wt-bad.yaml", "wt-ok.yaml"]  # parsed once, never reparsed on repeated lookups!
 
     # 5. Monkeypatched tracking.list_records bypasses the index cleanly.
     monkeypatch.undo()
@@ -189,10 +201,12 @@ def test_corrupt_oversized_malformed_and_readonly_index_degrade_safely(
     assert find_worktree_id_by_session("sid-mock") == "wt-mock"
 
 
-def test_same_size_same_mtime_replacement_with_warmed_record_cache_and_surrogate_key(
+def test_same_size_same_mtime_replacement_and_inplace_edit_live_metadata_and_surrogate_key(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import time
+
     tracking_dir = tmp_path / "proj" / "worktrees"
     tracking_dir.mkdir(parents=True)
     monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: tracking_dir)
@@ -206,29 +220,43 @@ def test_same_size_same_mtime_replacement_with_warmed_record_cache_and_surrogate
     old_st = target.stat()
     old_text = target.read_text(encoding="utf-8")
 
-    # Atomically replace with an equal-size file carrying the exact same mtime_ns
-    # (simulating coarse mtime + new inode/ctime) while record_cache stays WARM!
-    new_text = old_text.replace("/ws/path-aaaa", "/ws/path-bbbb").replace("sid-aaaa", "sid-bbbb")
-    assert len(new_text.encode("utf-8")) == len(old_text.encode("utf-8"))
-    replacement = tracking_dir / "wt-swap.yaml.new"
-    replacement.write_text(new_text, encoding="utf-8")
-    os.utime(replacement, ns=(old_st.st_atime_ns, old_st.st_mtime_ns))
-    os.replace(replacement, target)
-    # Ensure stamp differs (force distinct ctime/ino in stored index if OS kept identical ctime).
-    idx_path = tracking_lookup_index.index_path_for(tracking_dir)
-    idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
-    idx_data["entries"]["wt-swap.yaml"][2] -= 1
-    idx_path.write_text(json.dumps(idx_data), encoding="utf-8")
+    # 1. Equal-size IN-PLACE edit that restores mtime (live OS ChangeTime / ctime catches it
+    # WITHOUT manually modifying the stored index JSON!).
+    time.sleep(0.02)
+    inplace_text = old_text.replace("/ws/path-aaaa", "/ws/path-bbbb").replace("sid-aaaa", "sid-bbbb")
+    assert len(inplace_text.encode("utf-8")) == len(old_text.encode("utf-8"))
+    target.write_text(inplace_text, encoding="utf-8")
+    os.utime(target, ns=(old_st.st_atime_ns, old_st.st_mtime_ns))
     tracking_lookup_index.clear_memory_cache()
-
-    # Lookup must parse directly from disk (NOT stale record_cache) and persist fresh values!
     assert find_worktree_id_by_cwd("/ws/path-bbbb") == "wt-swap"
     assert find_worktree_id_by_session("sid-bbbb") == "wt-swap"
     record_cache.clear()
     assert find_worktree_id_by_cwd("/ws/path-bbbb") == "wt-swap"
     assert find_worktree_id_by_cwd("/ws/path-aaaa") is None
 
-    # Surrogate-escaped key in _save_index round-trips via ASCII escaping without raising UnicodeEncodeError.
+    # 2. Equal-size atomic os.replace that restores mtime while record_cache is WARM!
+    assert tracking.load_record(target).worktree_path == "/ws/path-bbbb"
+    time.sleep(0.02)
+    replaced_text = inplace_text.replace("/ws/path-bbbb", "/ws/path-cccc").replace("sid-bbbb", "sid-cccc")
+    assert len(replaced_text.encode("utf-8")) == len(inplace_text.encode("utf-8"))
+    replacement = tracking_dir / "wt-swap.yaml.new"
+    replacement.write_text(replaced_text, encoding="utf-8")
+    os.utime(replacement, ns=(old_st.st_atime_ns, old_st.st_mtime_ns))
+    os.replace(replacement, target)
+    tracking_lookup_index.clear_memory_cache()
+    assert find_worktree_id_by_cwd("/ws/path-cccc") == "wt-swap"
+    assert find_worktree_id_by_session("sid-cccc") == "wt-swap"
+    record_cache.clear()
+    assert find_worktree_id_by_cwd("/ws/path-cccc") == "wt-swap"
+    assert find_worktree_id_by_cwd("/ws/path-bbbb") is None
+
+    # 3. Unprovable freshness stamp (None) bypasses cache instead of returning stale data.
+    monkeypatch.setattr(tracking_lookup_index, "_stat_stamp", lambda *_a: None)
+    assert find_worktree_id_by_cwd("/ws/path-cccc") == "wt-swap"
+    monkeypatch.undo()
+
+    # 4. Surrogate-escaped key in _save_index round-trips via ASCII escaping without raising UnicodeEncodeError.
+    idx_path = tracking_lookup_index.index_path_for(tracking_dir)
     surr_entry = tracking_lookup_index.LookupEntry((1, 2, 3, 4), "wt-surr", "/ws/surr", ("sid-surr",))
     tracking_lookup_index._save_index(idx_path, {"wt-\udcff.yaml": surr_entry})
     loaded, existed = tracking_lookup_index._load_index(idx_path)
