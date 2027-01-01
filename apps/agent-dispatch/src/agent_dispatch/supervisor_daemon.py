@@ -91,6 +91,7 @@ from .supervisor_registration import (  # noqa: F401 -- re-exported below
     _spawn_self_update_successor,
     _spec_fingerprint,
     build_command,
+    SelectedEpochLauncher,
     merge_registration_sources,
     registration_logical_ids,
     registration_override_ids,
@@ -386,6 +387,11 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
         if self.pool_publication_enabled:
             self.reconcile_pool_metadata()
         desired = self._effective_registrations()
+        if isinstance(self.launcher, SelectedEpochLauncher):
+            for registration in desired.values():
+                self.launcher.require_registration(registration)
+            for unit in self._units.values():
+                self.launcher.require_registration(unit.registration)
         self._resolve_companion_desired(desired)
         self._materialize_managed_runtime_desired(desired)
         return desired
@@ -907,6 +913,8 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
         launch-failure fallback re-attempt) still runs them here as before.
         """
         resolution = snapshot.resolution()
+        if isinstance(self.launcher, SelectedEpochLauncher):
+            self.launcher.require_registration(resolution.registration)
         if not precondition_confirmed:
             self._companion().prepare_managed(snapshot)
             self._managed_runtime().validate(resolution.registration, snapshot.runtimes)
@@ -1487,6 +1495,8 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
         return materialize
 
     def _start(self, reg: dict[str, Any], summary: ReconcileSummary, *, bucket: str) -> None:
+        if isinstance(self.launcher, SelectedEpochLauncher):
+            self.launcher.require_registration(reg)
         rid = reg["id"]
         resolution = self._companion_resolutions.get(rid)
         proc: ProcHandle

@@ -88,6 +88,7 @@ def resume_session(
             retry_on_conn_refresh=False,
             settle_404_on_discovered=False,
             pinned_conn=conn,
+            timeout_s=adapter._create_timeout_s,
         )
         if code == 404 and adapter._rediscover_after_404(conn):
             fresh_conn = _verify_resume_preferences_capability(adapter, adapter._connection())
@@ -99,6 +100,7 @@ def resume_session(
                 retry_on_conn_refresh=False,
                 settle_404_on_discovered=False,
                 pinned_conn=fresh_conn,
+                timeout_s=adapter._create_timeout_s,
             )
     else:
         allow_codes = frozenset({404, 409}) if allow_already_active else frozenset({404})
@@ -108,6 +110,7 @@ def resume_session(
             body={},
             allow_statuses=allow_codes,
             settle_404_on_discovered=True,
+            timeout_s=adapter._create_timeout_s,
         )
 
     if code == 404:

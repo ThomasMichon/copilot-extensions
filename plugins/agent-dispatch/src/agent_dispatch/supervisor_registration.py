@@ -623,6 +623,77 @@ class Launcher(Protocol):
     def launch(self, reg: dict[str, Any], cmd: list[str]) -> ProcHandle: ...
 
 
+class SelectedEpochLauncher:
+    """Apply local owner selection to new children without retiring existing lanes."""
+
+    def __init__(
+        self, launcher: Launcher, selections: Iterable[str], *,
+        machine: str, env: str,
+    ) -> None:
+        self._launcher = launcher
+        self._machine = machine
+        self._env = env
+        self._generations: dict[str, int] = {}
+        for selection in selections:
+            registration, separator, generation = selection.rpartition("=")
+            if (
+                not separator or not registration or registration.strip() != registration
+                or not generation.isascii() or not generation.isdecimal() or len(generation) > 19
+                or not 1 <= int(generation) < 10**19 or registration in self._generations
+            ):
+                raise ValueError("lane writer epoch requires a unique REGISTRATION=GENERATION selection")
+            self._generations[registration] = int(generation)
+
+    def require_registration(self, reg: dict[str, Any]) -> None:
+        if str(reg.get("id")) in self._generations and (
+            reg.get("kind") != RegistrationKind.SUPERVISED_LANE
+            or reg.get("machine") != self._machine or reg.get("env") != self._env
+        ):
+            raise UnsupportedKind("selected writer epoch requires its exact registered local lane and scope")
+
+    def launch(self, reg: dict[str, Any], cmd: list[str]) -> ProcHandle:
+        generation = self._generations.get(str(reg.get("id")))
+        if generation is None:
+            return self._launcher.launch(reg, cmd)
+        try:
+            self.require_registration(reg)
+        except UnsupportedKind as exc:
+            raise OSError(str(exc)) from exc
+        if "--local" not in cmd or "--writer-epoch" in cmd:
+            raise OSError("selected writer epoch requires its exact registered local lane and scope")
+        return self._launcher.launch(reg, [*cmd, "--writer-epoch", str(generation)])
+
+
+def selected_epoch_launcher(
+    args: argparse.Namespace, machine: str | None, env: str, *, native: bool,
+) -> Launcher | None:
+    """Resolve the opt-in before opening the master's coordinator client."""
+    selections = getattr(args, "lane_writer_epoch", None)
+    if not selections:
+        return None
+    from .bridge_remote import normalize_host
+    from .client_authority import client_authority
+    from .identity import resolve_machine
+    from .remote_dispatch import configured_service_machine
+
+    if (
+        sys.platform != "linux" or machine is None
+        or not (getattr(args, "local", False) or native)
+        or client_authority(args) != "local"
+    ):
+        raise SystemExit("supervise serve: --lane-writer-epoch requires an identified local Linux master")
+    try:
+        current_machine = configured_service_machine(strict=True) or resolve_machine()
+    except (OSError, UnicodeError) as exc:
+        raise SystemExit("supervise serve: installed machine binding is unreadable") from exc
+    if not current_machine or normalize_host(machine) != normalize_host(current_machine):
+        raise SystemExit("supervise serve: --lane-writer-epoch must select this machine's scope")
+    try:
+        return SelectedEpochLauncher(SubprocessLauncher(), selections, machine=machine, env=env)
+    except ValueError as exc:
+        raise SystemExit(f"supervise serve: {exc}") from exc
+
+
 def settle_exited_registration_instance(proc: object) -> None:
     """Best-effort settle the instance record of an already-exited registration child."""
     receipt = getattr(proc, "instance_receipt", None)

@@ -126,6 +126,10 @@ def register_supervise_commands(
     rp.add_argument("id")
     rp.set_defaults(func=handler)
     rp = sup_sub.add_parser("serve", help="run the singleton supervisor daemon (foreground)")
+    rp.add_argument(
+        "--lane-writer-epoch", action="append", metavar="REGISTRATION=GENERATION",
+        help="owner-selected writer epoch for a newly launched registered local V2 lane; does not retire live lanes",
+    )
     rp.add_argument("--machine")
     rp.add_argument("--env")
     rp.add_argument("--interval", type=float, default=5.0)
