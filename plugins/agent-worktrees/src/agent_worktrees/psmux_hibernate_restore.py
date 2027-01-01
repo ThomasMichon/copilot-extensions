@@ -252,6 +252,19 @@ def evaluate_worktree_for_restore(
         return {**base, "reason": "live_orphaned_cli_head"}
     if liveness != "dead":
         return {**base, "reason": "head_liveness_unverified"}
+    if fast_fenced and find_bound_copilots is _default_bound_copilots and find_bridge_worktrees is _default_live_bridge_worktrees:
+        scoped_reason = dead_pane_recovery.check_target_session_owners(
+            record, head_id, check_liveness=check_liveness,
+        )
+        if scoped_reason is not None:
+            reason_map = {
+                "active-copilot-owner": "active_owner_present",
+                "active-bridge-owner": "active_bridge_owner_present",
+                "process-owner-unverified": "process_owner_unverified",
+                "bridge-owner-unverified": "bridge_owner_unverified",
+            }
+            return {**base, "reason": reason_map.get(scoped_reason, "process_owner_unverified")}
+        return {**base, "eligible": True, "reason": "qualified_for_same_head_restore", "head_session_id": head_id, **dead_mux_info}
     registered_sids = [item.session_id for item in (record.sessions or ()) if item.session_id]
     try:
         bound = (
@@ -444,109 +457,84 @@ def restore_worktree_mux(
                 "contract": CONTRACT, "ok": False, "restored": False, "dry_run": dry_run,
                 "worktree_id": worktree_id, "reason": "missing_worktree_record",
             }
-        try:
-            record = tracking.load_record(yaml_path)
-        except FileNotFoundError:
-            return {
-                "contract": CONTRACT, "ok": False, "restored": False, "dry_run": dry_run,
-                "worktree_id": worktree_id, "reason": "missing_worktree_record",
-            }
-        effective_snapshot = snapshot
-        if effective_snapshot is None:
-            effective_snapshot = _load_durable_snapshot(
-                worktree_id, project=effective_project or record.repo,
-            )
-        preflight_at = time.monotonic()
-        decision = evaluate_worktree_for_restore(
-            record, yaml_path=yaml_path, snapshot=effective_snapshot,
-            managed_mux_live=managed_mux_live, observe_mux=observe_mux,
-            observe_with_pid=observe_with_pid, check_liveness=check_liveness,
-            has_conversation=has_conversation, find_bound_copilots=find_bound_copilots,
-            find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
-            allow_dead_pane_recovery=allow_dead_pane_recovery,
-        )
-        head_id = decision.get("head_session_id")
-        if not decision["eligible"] or not isinstance(head_id, str):
-            return {
-                **decision, "ok": False, "restored": False, "dry_run": dry_run,
-                "resume_epoch": resume_epoch,
-            }
-
-        try:
-            prior = store.get(worktree_id, head_id, resume_epoch)
-        except ReceiptStoreError:
-            return {
-                **decision, "ok": False, "restored": False, "dry_run": dry_run,
-                "resume_epoch": resume_epoch, "reason": "receipt_store_unavailable",
-            }
-        if prior is not None and not (
-            not dry_run and prior.get("state") == "uncertain" and prior.get("detail") == "pre-retire-reserved"
-        ):
-            return dead_pane_recovery.already_attempted_result(
-                decision, prior.get("state"), dry_run=dry_run, resume_epoch=resume_epoch,
-            )
-
-        use_default_launcher = launcher is _launch_same_head_restore
-        config: cfg.Config | None = None
-        prepared: tuple[list[str], dict[str, str]] | None = None
-        if use_default_launcher and (not dry_run or decision.get("dead_mux_panes")):
-            config = cfg.load_config(project=effective_project) if effective_project else cfg.load_config()
+        for _attempt in range(2):
             try:
-                prepared, prep_err = _prepare_same_head_restore(
-                    config, record, head_id, materialize=not dry_run,
-                )
-            except Exception as exc:
-                return {**decision, "ok": False, "restored": False, "dry_run": dry_run, "resume_epoch": resume_epoch, "reason": f"launch_preflight_failed:{exc}"}
-            if prep_err is not None or (not dry_run and prepared is None):
-                return {**decision, "ok": False, "restored": False, "dry_run": dry_run, "resume_epoch": resume_epoch, "reason": prep_err or "launch_preflight_failed"}
-
-        if dry_run:
-            return {**decision, "ok": True, "restored": False, "dry_run": True, "resume_epoch": resume_epoch}
-
-        if config is None:
-            config = cfg.load_config(project=effective_project) if effective_project else cfg.load_config()
-        repo = tracking._repo_for_record(config, record)
-        if repo is None:
-            return {**decision, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": "missing_repository_config"}
-
-        try:
-            with bridge_acquisition_launch.launch_fence(
-                repo, yaml_path, include_launch_admission=False,
-            ):
-                fresh, recheck, prepared_out, early = dead_pane_recovery.prepare_restore_under_admission(
-                    worktree_id, yaml_path, head_id, resume_epoch,
-                    store=store, receipt_error_cls=ReceiptStoreError,
-                    evaluate=lambda rec: evaluate_worktree_for_restore(
-                        rec, yaml_path=yaml_path, snapshot=effective_snapshot,
-                        managed_mux_live=managed_mux_live, observe_mux=observe_mux,
-                        observe_with_pid=observe_with_pid, check_liveness=check_liveness,
-                        has_conversation=has_conversation, find_bound_copilots=find_bound_copilots,
-                        find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
-                        allow_dead_pane_recovery=allow_dead_pane_recovery, fast_fenced=True,
-                    ),
-                    observe_mux=observe_mux, kill_pane=kill_dead_pane,
-                    expected_record=record if use_default_launcher else None,
-                    expected_dead_incarnation=decision.get("dead_mux_incarnation"),
-                    expected_dead_panes=decision.get("dead_mux_panes"),
-                    preflight_monotonic=preflight_at,
-                    prepared=prepared,
-                )
-                if early is not None or fresh is None:
-                    return {"contract": CONTRACT, **(early or {**recheck, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch})}
+                record = tracking.load_record(yaml_path)
+            except FileNotFoundError:
+                return {"contract": CONTRACT, "ok": False, "restored": False, "dry_run": dry_run, "worktree_id": worktree_id, "reason": "missing_worktree_record"}
+            effective_snapshot = snapshot if snapshot is not None else _load_durable_snapshot(worktree_id, project=effective_project or record.repo)
+            decision = evaluate_worktree_for_restore(
+                record, yaml_path=yaml_path, snapshot=effective_snapshot,
+                managed_mux_live=managed_mux_live, observe_mux=observe_mux,
+                observe_with_pid=observe_with_pid, check_liveness=check_liveness,
+                has_conversation=has_conversation, find_bound_copilots=find_bound_copilots,
+                find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
+                allow_dead_pane_recovery=allow_dead_pane_recovery,
+            )
+            preflight_at = time.monotonic()
+            head_id = decision.get("head_session_id")
+            if not decision["eligible"] or not isinstance(head_id, str):
+                return {**decision, "ok": False, "restored": False, "dry_run": dry_run, "resume_epoch": resume_epoch}
+            try:
+                prior = store.get(worktree_id, head_id, resume_epoch)
+            except ReceiptStoreError:
+                return {**decision, "ok": False, "restored": False, "dry_run": dry_run, "resume_epoch": resume_epoch, "reason": "receipt_store_unavailable"}
+            if prior is not None and not (not dry_run and prior.get("state") == "uncertain" and prior.get("detail") == "pre-retire-reserved"):
+                return dead_pane_recovery.already_attempted_result(decision, prior.get("state"), dry_run=dry_run, resume_epoch=resume_epoch)
+            use_default_launcher = launcher is _launch_same_head_restore
+            config: cfg.Config | None = None
+            prepared: tuple[list[str], dict[str, str]] | None = None
+            if use_default_launcher and (not dry_run or decision.get("dead_mux_panes")):
+                config = cfg.load_config(project=effective_project) if effective_project else cfg.load_config()
                 try:
-                    if use_default_launcher and prepared_out is not None:
-                        admitted_command, env = prepared_out
-                        launch_result = sessions.mux_new_session(
-                            fresh.worktree_id, fresh.worktree_path, admitted_command, env,
-                        )
-                    else:
-                        launch_result = launcher(config, fresh, head_id)
+                    prepared, prep_err = _prepare_same_head_restore(config, record, head_id, materialize=not dry_run)
                 except Exception as exc:
-                    return {**recheck, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": f"launch_uncertain:{exc}"}
-        except TimeoutError:
-            return {**decision, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": "lifecycle_fence_timeout"}
-        except ValueError as exc:
-            return {**decision, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": f"lifecycle_fence_refused:{exc}"}
+                    return {**decision, "ok": False, "restored": False, "dry_run": dry_run, "resume_epoch": resume_epoch, "reason": f"launch_preflight_failed:{exc}"}
+                if prep_err is not None or (not dry_run and prepared is None):
+                    return {**decision, "ok": False, "restored": False, "dry_run": dry_run, "resume_epoch": resume_epoch, "reason": prep_err or "launch_preflight_failed"}
+            if dry_run:
+                return {**decision, "ok": True, "restored": False, "dry_run": True, "resume_epoch": resume_epoch}
+            if config is None:
+                config = cfg.load_config(project=effective_project) if effective_project else cfg.load_config()
+            repo = tracking._repo_for_record(config, record)
+            if repo is None:
+                return {**decision, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": "missing_repository_config"}
+            try:
+                with bridge_acquisition_launch.launch_fence(repo, yaml_path, include_launch_admission=False):
+                    fresh, recheck, prepared_out, early = dead_pane_recovery.prepare_restore_under_admission(
+                        worktree_id, yaml_path, head_id, resume_epoch,
+                        store=store, receipt_error_cls=ReceiptStoreError,
+                        evaluate=lambda rec: evaluate_worktree_for_restore(
+                            rec, yaml_path=yaml_path, snapshot=effective_snapshot,
+                            managed_mux_live=managed_mux_live, observe_mux=observe_mux,
+                            observe_with_pid=observe_with_pid, check_liveness=check_liveness,
+                            has_conversation=has_conversation, find_bound_copilots=find_bound_copilots,
+                            find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
+                            allow_dead_pane_recovery=allow_dead_pane_recovery, fast_fenced=True,
+                        ),
+                        observe_mux=observe_mux, kill_pane=kill_dead_pane,
+                        expected_record=record if use_default_launcher else None,
+                        expected_dead_incarnation=decision.get("dead_mux_incarnation"),
+                        expected_dead_panes=decision.get("dead_mux_panes"),
+                        preflight_monotonic=preflight_at, prepared=prepared,
+                    )
+                    if early is not None and early.get("reason") == "owner_evidence_stale_retry_preflight" and _attempt == 0:
+                        continue
+                    if early is not None or fresh is None:
+                        return {"contract": CONTRACT, **(early or {**recheck, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch})}
+                    try:
+                        if use_default_launcher and prepared_out is not None:
+                            admitted_command, env = prepared_out
+                            launch_result = sessions.mux_new_session(fresh.worktree_id, fresh.worktree_path, admitted_command, env)
+                        else:
+                            launch_result = launcher(config, fresh, head_id)
+                    except Exception as exc:
+                        return {**recheck, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": f"launch_uncertain:{exc}"}
+                break
+            except TimeoutError:
+                return {**decision, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": "lifecycle_fence_timeout"}
+            except ValueError as exc:
+                return {**decision, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": f"lifecycle_fence_refused:{exc}"}
         # Release parent launch_fence BEFORE confirming native startup so the
         # deferred setup/admission child inside the new pane can acquire
         # launch_admission.guard() without colliding with this caller.

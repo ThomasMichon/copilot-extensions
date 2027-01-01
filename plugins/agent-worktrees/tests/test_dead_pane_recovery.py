@@ -1436,5 +1436,74 @@ def test_round7_concurrent_retirement_marker_blocks_false_reuse_and_fenced_owner
     assert res["ok"] is False and res["reason"] == "active_bridge_owner_present"
 
 
+def test_round8_atomic_marker_generation_overlap_absent_cutoff_and_scoped_fenced_owners(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    from agent_worktrees import dead_pane_args
+
+    rec, yaml_path = _setup_embody_fixture(monkeypatch, tmp_path)
+    marker = dead_pane_args.retirement_marker_path(yaml_path)
+
+    # 1. Corrupt / partial marker JSON fails closed!
+    marker.write_text("{partial", encoding="utf-8")
+    assert dpr.retirement_in_progress(yaml_path) is True
+    marker.unlink()
+
+    # 2. Overlapping retirement (started and finished DURING mux probe) is caught via generation bump in BOTH early check and post-join!
+    def _probe_with_overlap(_wt: str) -> dpr.PaneOccupancy:
+        with dead_pane_args.retirement_marker(yaml_path):
+            pass
+        return dpr.PaneOccupancy(status="live", incarnation="$1:100", clients=0, panes=(Pane("%0", False, True, ""),))
+
+    overlapped = dpr.observe_occupancy_with_retirement_guard(
+        rec.worktree_id, yaml_path=yaml_path, probe_fn=_probe_with_overlap,
+    )
+    assert overlapped.status == "unknown" and overlapped.reason == "dead-pane-retirement-in-progress"
+
+    # 3. Atomic marker publish failure refuses BEFORE dispatching any retirement command!
+    monkeypatch.setattr(dead_pane_args, "_atomic_write_json", lambda *_a: (_ for _ in ()).throw(dead_pane_args.RetirementMarkerError("ro fs")))
+    monkeypatch.setattr(dpr, "embody_mux_occupancy", lambda _w: dpr.classify_observation(_dead_obs()))
+    monkeypatch.setattr(dpr, "retire_dead_psmux_session", lambda *_a, **_k: pytest.fail("must not retire when marker fails"))
+    monkeypatch.setattr(launch_seed_exec, "deferred_command", lambda cmd, *_a, **_k: list(cmd))
+    monkeypatch.setattr(sessions, "mux_new_session", lambda *_a, **_k: pytest.fail("must not spawn"))
+    rc = handoff_cli.cmd_embody(_embody_args())
+    assert rc == 3
+    assert "retirement-marker-unavailable" in json.loads(capfd.readouterr().out)["error"]
+    monkeypatch.undo()
+
+    # 4. Absent-mux restore skips dead-pane preflight cutoff even if preflight took > 5s!
+    rec2, yaml2 = _make_record(tmp_path, wt_id="wt-absent-slow")
+    repo = SimpleNamespace(worktree_root=str(tmp_path / "worktrees"), anchor=str(tmp_path / "anchor"), name="demo")
+    fake_cfg = SimpleNamespace(repos={"demo": repo}, default_repo=repo, copilot_profiles=[], profile_assignment=None)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: yaml2.parent)
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: fake_cfg)
+    monkeypatch.setattr(tracking, "_repo_for_record", lambda *_a, **_k: repo)
+    rstore = restore.RestoreReceiptStore(tmp_path / "receipts-r8")
+    _, _, _, early = dpr.prepare_restore_under_admission(
+        rec2.worktree_id, yaml2, HEAD_UUID, 120,
+        store=rstore, receipt_error_cls=restore.ReceiptStoreError,
+        evaluate=lambda _r: {"eligible": True, "head_session_id": HEAD_UUID, "mux_session": f"wt-{rec2.worktree_id}", "reason": "qualified_for_same_head_restore"},
+        observe_mux=lambda _s: Observation("absent"), kill_pane=None,
+        expected_dead_incarnation=None, expected_dead_panes=None,
+        preflight_monotonic=0.0,
+    )
+    assert early is None
+
+    # 5. fast_fenced=True uses scoped target-only owner check (ZERO host-wide scans inside .finalize.lock)!
+    monkeypatch.setattr(dpr, "_default_bound_copilots", lambda *_a, **_k: pytest.fail("must not run host-wide bound_copilots under lock"))
+    monkeypatch.setattr(dpr, "_default_bridge_worktrees", lambda: pytest.fail("must not run host-wide bridge scan under lock"))
+    monkeypatch.setattr(dpr, "_pane_pid_running", lambda _pid: False)
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_path / "empty-session-state")
+    assert dpr.check_dead_pane_recovery_safety(
+        rec2, yaml_path=yaml2, resume_target=HEAD_UUID, occupancy=dpr.classify_observation(_dead_obs()),
+        check_liveness=lambda _sid: "dead", has_conversation=lambda _sid: True,
+        observe_with_pid=lambda _s: _dead_pid_obs(), check_provenance=lambda _r, _o: None,
+        check_creation_binary=lambda: None, fast_fenced=True,
+    ) is None
+
+
+
 
 

@@ -56,12 +56,16 @@ from . import (
     windows_worktree_mux,
 )
 from .dead_pane_args import (
+    RetirementMarkerError as RetirementMarkerError,
     already_attempted_result as already_attempted_result,
     check_other_namespace_conflict as check_other_namespace_conflict,
     check_prepared_native_arguments as check_prepared_native_arguments,
+    check_target_session_owners as check_target_session_owners,
     embody_dead_pane_target_matches as embody_dead_pane_target_matches,
+    observe_occupancy_with_retirement_guard as observe_occupancy_with_retirement_guard,
     retirement_in_progress as retirement_in_progress,
     retirement_marker as retirement_marker,
+    retirement_state as retirement_state,
     supports_automatic_restore as supports_automatic_restore,
 )
 from .session_end_helpers import parse_psmux_major_minor
@@ -580,6 +584,20 @@ def check_dead_pane_recovery_safety(
         namespace=namespace,
     ):
         return pid_reason
+    if fast_fenced:
+        if bound_fn is not None and bound_fn is not _default_bound_copilots:
+            try:
+                if bound_fn(record.worktree_id, record.worktree_path):
+                    return "active-copilot-owner"
+            except Exception:
+                return "process-owner-unverified"
+        if find_bridge_worktrees is not None and find_bridge_worktrees is not _default_bridge_worktrees:
+            try:
+                if record.worktree_id in bridge_fn():
+                    return "active-bridge-owner"
+            except Exception:
+                return "bridge-owner-unverified"
+        return check_target_session_owners(record, resume_target, check_liveness=liveness_fn)
     registered_sids = [
         item.session_id for item in (getattr(record, "sessions", None) or ()) if item.session_id
     ]
@@ -600,8 +618,6 @@ def check_dead_pane_recovery_safety(
         return "bridge-owner-unverified"
     if record.worktree_id in bridge_live:
         return "active-bridge-owner"
-    if fast_fenced:
-        return None
     worktree_path = getattr(record, "worktree_path", "")
     if not worktree_path or not Path(worktree_path).is_dir():
         return "missing-worktree-path"
@@ -952,10 +968,7 @@ def evaluate_restore_present_mux(
 def check_embody_occupancy_gate(
     wt_id: str, *, make_new: bool, anchor_mode: bool, fresh: bool, seed: object, acquisition: object, extra: object = None, yaml_path: Path | None = None,
 ) -> tuple[PaneOccupancy, str | None]:
-    if retirement_in_progress(yaml_path):
-        occ = PaneOccupancy(status="unknown", reason="dead-pane-retirement-in-progress")
-        return occ, embody_unknown_occupancy_error(wt_id, occ)
-    occ = embody_mux_occupancy(wt_id)
+    occ = observe_occupancy_with_retirement_guard(wt_id, yaml_path=yaml_path)
     if occ.status == "unknown":
         return occ, embody_unknown_occupancy_error(wt_id, occ)
     if occ.status == "all-dead":

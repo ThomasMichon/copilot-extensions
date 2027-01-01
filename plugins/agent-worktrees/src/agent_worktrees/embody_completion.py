@@ -122,7 +122,11 @@ def complete_launch(
         import platform
 
         if platform.system() == "Windows":
-            joined_occupancy = dead_pane_recovery.inspect_windows_psmux_occupancy(wt_id)
+            joined_occupancy = dead_pane_recovery.observe_occupancy_with_retirement_guard(
+                wt_id,
+                yaml_path=cfg.tracking_dir() / f"{wt_id}.yaml",
+                probe_fn=dead_pane_recovery.inspect_windows_psmux_occupancy,
+            )
             if joined_occupancy.status != "live":
                 return int(output._json_error(
                     f"mux creation joined a non-live session for wt-{wt_id} "
