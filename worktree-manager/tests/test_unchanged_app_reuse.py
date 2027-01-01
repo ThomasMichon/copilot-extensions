@@ -727,6 +727,158 @@ def test_run_update_steps_skips_engine_reinstall_when_all_runtimes_current(
     assert bridge_calls == [bridge_slot]
 
 
+def test_run_pinned_self_update_consumes_suite_prepared_manager_reuse_and_footprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import promoted_footprint, self_install
+
+    monkeypatch.delenv(promoted_footprint.OVERRIDE_ENV, raising=False)
+    monkeypatch.setattr(self_install, "default_root", lambda: tmp_path / "apps" / "worktree-manager")
+
+    # 1. Manager already current: short-circuits without invoking self_update or install_prepared_footprint.
+    monkeypatch.setattr(
+        runtime_application_update, "install_prepared_footprint",
+        lambda *_a, **_kw: pytest.fail("must not install when manager_already_current=True"),
+    )
+    prepared_current = runtime_source_update.PreparedSuite(
+        ["--runtime-sources", "{}"], manager_already_current=True,
+    )
+    res_cur = update_orchestration._run_pinned_self_update(
+        prepared_current, version="1.0.0", fresh_manager=False,
+        self_update_fn=self_install.self_update, result_cls=self_install.SelfUpdateResult,
+    )
+    assert res_cur.action == "already-current"
+    assert res_cur.version == "1.0.0"
+
+    # 2. Manager prepared in suite batch: routes directly to install_prepared_footprint on the exact commit/tree.
+    fp_path = tmp_path / "manager-footprint" / "footprint"
+    captured: dict[str, Any] = {}
+
+    def _fake_install_fp(
+        root: Path, footprint: Path, *, expected_commit: str, expected_tree: str, dry_run: bool = False,
+    ) -> self_install.SelfUpdateResult:
+        captured.update(root=root, footprint=footprint, commit=expected_commit, tree=expected_tree, dry_run=dry_run)
+        return self_install.SelfUpdateResult(action="updated", previous="1.0.0", version="1.0.1")
+
+    monkeypatch.setattr(runtime_application_update, "install_prepared_footprint", _fake_install_fp)
+    prepared_batch = runtime_source_update.PreparedSuite(
+        ["--runtime-sources", "{}"],
+        manager_prepared_footprint=(fp_path, "a" * 40, "b" * 40),
+    )
+    res_upd = update_orchestration._run_pinned_self_update(
+        prepared_batch, version="1.0.0", fresh_manager=False,
+        self_update_fn=self_install.self_update, result_cls=self_install.SelfUpdateResult,
+    )
+    assert res_upd.action == "updated"
+    assert res_upd.version == "1.0.1"
+    assert captured == {
+        "root": (tmp_path / "apps" / "worktree-manager").resolve(),
+        "footprint": fp_path,
+        "commit": "a" * 40,
+        "tree": "b" * 40,
+        "dry_run": False,
+    }
+
+
+def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from worktree_manager import engine_client, main_marketplace, promoted_footprint, self_install
+
+    repo, c1, t1, c2, t2 = _init_repo(tmp_path)
+    (repo / "worktree-manager" / "mod.py").write_text("V = 2\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "--quiet", "-m", "change worktree-manager too")
+    c3 = _git(repo, "rev-parse", "HEAD")
+    t3 = _git(repo, "rev-parse", "HEAD^{tree}")
+
+    apps = tmp_path / "apps"
+    wm_root = _stamp_installed_app(apps, "worktree-manager", commit=c1, tree=t1)
+    for comp in ("agent-vault", "agent-bridge", "agent-worktrees"):
+        _stamp_installed_app(apps, comp, commit=c1, tree=t1)
+
+    inventory: dict[str, Any] = {
+        "contract": 1,
+        "entries": [
+            {
+                "id": comp, "title": comp, "kind": "universal",
+                "enabled": "enabled", "installed": True, "payload": "1.0.0",
+                "selected": "1.0.0", "running": "1.0.0", "source": "main",
+                "updatable": True, "limitation": "",
+            }
+            for comp in ("agent-vault", "agent-bridge", "agent-worktrees")
+        ],
+        "runtime_sources": {
+            "schema": runtime_source_update.SCHEMA,
+            "version": runtime_source_update.CONTRACT,
+            "application_footprint_targeting": 1,
+            "application_profiles": {},
+        },
+    }
+    prepared_calls: list[tuple[str, ...]] = []
+    exported_snaps: list[Path] = []
+
+    def _fake_prepare_apps(
+        _tool: Path, _resolved: ResolvedSource, names: tuple[str, ...], output: Path, **_kw: Any,
+    ) -> dict[str, Path]:
+        prepared_calls.append(names)
+        return {name: output / name / "snapshot" for name in names}
+
+    def _fake_export_fp(
+        _tool: Path, snapshot: Path, output: Path, **_kw: Any,
+    ) -> Path:
+        exported_snaps.append(snapshot)
+        return output / "footprint"
+
+    @contextmanager
+    def _no_override(*_a: Any, **_kw: Any) -> Iterator[None]:
+        yield None
+
+    monkeypatch.setattr(runtime_source_update, "configured_source", lambda: RuntimeSource("main", repo=str(repo)))
+    monkeypatch.setattr(runtime_source_update, "_on_profile_new_footprint", lambda: True)
+    monkeypatch.setattr(runtime_source_update, "default_root", lambda: wm_root)
+    monkeypatch.setattr(runtime_source_update, "_preparer", lambda: tmp_path / "prep.py")
+    monkeypatch.setattr(runtime_source_update, "resolve_leased_promoted_override", _no_override)
+    monkeypatch.setattr(runtime_source_update, "prepare_applications", _fake_prepare_apps)
+    monkeypatch.setattr(runtime_source_update, "export_prepared_manager_footprint", _fake_export_fp)
+    monkeypatch.setattr(engine_client, "engine_base_command", lambda: ["agent-worktrees"])
+    monkeypatch.setattr(engine_client, "installed_engine_command", lambda _env: ["agent-worktrees"])
+    monkeypatch.setattr(engine_client, "run_json", lambda *_a, **_kw: inventory)
+    monkeypatch.setattr(main_marketplace, "has_interrupted_mirror", lambda: False)
+    monkeypatch.setattr(main_marketplace, "sync_main_marketplace", lambda *_a, **_kw: tmp_path / "mp")
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *_a, **_kw: None)
+    monkeypatch.setattr(self_install, "manager_repo", lambda _r=None: str(repo))
+    monkeypatch.setattr(self_install, "manager_ref", lambda _r=None: "main")
+    monkeypatch.setattr(self_install, "_binstubs_are_stale", lambda **_kw: False)
+    monkeypatch.setattr(reuse, "_default_is_complete", lambda _r, _v, _h: True)
+    monkeypatch.setattr(reuse, "_default_publication_current", lambda _s, _d: True)
+
+    # 1. Manager unchanged (c1 -> c2): manager_already_current=True, Manager NOT in prepare_applications batch.
+    resolved_c2 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c2, t2, c2, main_head=c2)
+    suite_unchanged = runtime_source_update.prepare_suite(
+        None, ["--auto"], runtime_source=resolved_c2, include_manager=True,
+    )
+    assert suite_unchanged.manager_already_current is True
+    assert suite_unchanged.manager_prepared_footprint is None
+    assert suite_unchanged.verified_inventory == inventory
+    assert prepared_calls == [("agent-bridge", "agent-worktrees")]
+    assert exported_snaps == []
+
+    # 2. Manager changed (c1 -> c3): batched into the SAME prepare_applications call and exported.
+    prepared_calls.clear()
+    resolved_c3 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c3, t3, c3, main_head=c3)
+    suite_changed = runtime_source_update.prepare_suite(
+        None, ["--auto"], runtime_source=resolved_c3, include_manager=True,
+    )
+    assert suite_changed.manager_already_current is False
+    assert suite_changed.manager_prepared_footprint is not None
+    fp, commit, tree = suite_changed.manager_prepared_footprint
+    assert commit == c3 and tree == t3 and fp.name == "footprint"
+    assert prepared_calls == [("agent-bridge", "agent-worktrees", "worktree-manager")]
+    assert len(exported_snaps) == 1
+
+
 def test_reconcile_reused_bridge_invokes_slot_source_start_with_install_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

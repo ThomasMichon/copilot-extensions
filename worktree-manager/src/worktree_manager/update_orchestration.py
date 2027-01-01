@@ -33,6 +33,21 @@ def _run_pinned_self_update(
         return result_cls(action="already-current", version=version)
     import os
     from . import promoted_footprint as _pf
+    from . import runtime_application_update, self_install
+
+    if (
+        self_update_fn is self_install.self_update
+        and prepared.promoted_footprint is None
+        and not os.environ.get(_pf.OVERRIDE_ENV)
+    ):
+        if prepared.manager_already_current:
+            return result_cls(action="already-current", version=version)
+        if prepared.manager_prepared_footprint is not None:
+            fp, commit, tree = prepared.manager_prepared_footprint
+            return runtime_application_update.install_prepared_footprint(
+                self_install.default_root().resolve(), fp,
+                expected_commit=commit, expected_tree=tree, dry_run=False,
+            )
 
     pin_key: str | None = None
     pin_value: str | None = None
@@ -71,6 +86,7 @@ class PassthroughOptions(TypedDict, total=False):
     environment: dict[str, str]
     engine_command: list[str]
     headless: bool
+    verified_inventory: dict[str, Any]
 
 
 def preflight_runtime_source(run: UpdateRun | None = None, *, suite: bool = False) -> bool:
@@ -499,11 +515,15 @@ def run_update_steps(
     ):
         return 1
     project, forwarded = extract_project(rest)
+    import inspect
+
+    prepare_kwargs: dict[str, Any] = {"environment": environment}
+    if runtime_source is not None:
+        prepare_kwargs["runtime_source"] = runtime_source
+    if "include_manager" in inspect.signature(prepare_suite).parameters:
+        prepare_kwargs["include_manager"] = not (fresh_manager or reexecuted)
     try:
-        prepared = prepare_suite(
-            project, forwarded, environment=environment,
-            **({"runtime_source": runtime_source} if runtime_source is not None else {}),
-        )
+        prepared = prepare_suite(project, forwarded, **prepare_kwargs)
     except (ec.EngineError, OSError, ValueError, SourceAcquisitionError) as error:
         if (
             not fresh_manager
@@ -607,6 +627,11 @@ def run_update_steps(
             options["environment"] = passthrough_env
         if prepared.engine_command is not None:
             options["engine_command"] = prepared.engine_command
+        if (
+            prepared.verified_inventory is not None
+            and "verified_inventory" in inspect.signature(ec.run_engine_passthrough).parameters
+        ):
+            options["verified_inventory"] = prepared.verified_inventory
         try:
             should_reconcile_bridge = (
                 prepared.reused_bridge_slot is not None

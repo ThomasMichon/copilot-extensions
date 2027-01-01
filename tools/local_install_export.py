@@ -57,8 +57,15 @@ def _archive_pass(
     preparation._remaining(deadline)
 
 
+_META_FILES = frozenset({"pyproject.toml", "bundle/core.json", ".github/plugin/marketplace.json"})
+
+
+def _is_meta(path: str) -> bool:
+    return path in _META_FILES or PurePosixPath(path).name in {"pyproject.toml", "setup.py"}
+
+
 def _metadata_paths(archive: Path, deadline: float) -> tuple[tuple[str, ...], bytes]:
-    paths = {"pyproject.toml", "bundle/core.json", ".github/plugin/marketplace.json"}
+    paths = set(_META_FILES)
     with _archive_pass(archive, deadline) as (stream, digest):
         for member in stream:
             preparation._remaining(deadline)
@@ -195,10 +202,53 @@ def _rename_with_retry(src: Path, dst: Path, *, deadline: float) -> None:
             delay = min(delay * 2.0, 0.5)
 
 
+class _ScopedArchiveIncomplete(Exception):
+    pass
+
+
+def scoped_archive_paths(
+    repository: Path, commit: str, *, project_paths: tuple[str, ...], work_parent: Path, deadline: float,
+) -> tuple[str, ...] | None:
+    """Return minimal Git archive pathspecs for a closed-wheel export, or None."""
+    from artifact_source_build import PromotionArtifactError
+    from build_toolchain_lock import ArtifactBuildError
+    from uv_editable_ref import ManifestUnreadable
+    import inspect
+
+    if "paths" not in inspect.signature(preparation._archive).parameters:
+        return None
+    files = {p for p in preparation._git(repository, "ls-tree", "-r", "-z", "--name-only", commit, deadline=deadline).split("\0") if p}
+    if not files:
+        return None
+    dirs = {"/".join(parts[:i]) for p in files for parts in (p.split("/"),) for i in range(1, len(parts))}
+    meta = tuple(sorted(p for p in files if _is_meta(p)))
+    if not meta or sum(len(p) + 1 for p in meta) > 20_000:
+        return None
+    with preparation._private_work_directory(work_parent, "prefetch-") as work:
+        tar_p, cat = work / "m.tar", work / "c"
+        cat.mkdir()
+        try:
+            preparation._archive(repository, commit, tar_p, deadline=deadline, paths=meta)
+            preparation._extract_archive(tar_p, cat, deadline=deadline)
+            hints = _prefetch_paths(cat, project_paths, meta, deadline)
+        except (OSError, ValueError, ArtifactBuildError, PromotionArtifactError, ManifestUnreadable):
+            return None
+    kept, kept_dirs = [], set()
+    for item in sorted((p for p in hints if p in files or p in dirs), key=lambda v: (v.count("/"), v)):
+        parts = item.split("/")
+        if not any("/".join(parts[:i]) in kept_dirs for i in range(1, len(parts))):
+            kept.append(item)
+            if item in dirs:
+                kept_dirs.add(item)
+    scoped = tuple(sorted(kept))
+    return scoped if scoped and sum(len(p) + 1 for p in scoped) <= 20_000 else None
+
+
 def extract_application(
     archive: Path, destination: Path, *, project_paths: tuple[str, ...],
     projects: tuple[str, ...], deadline: float,
     select: Callable[[Path, tuple[str, ...]], tuple[str, ...]],
+    allow_full_fallback: bool = True,
 ) -> None:
     from artifact_source_build import PromotionArtifactError
     from build_toolchain_lock import ArtifactBuildError
@@ -236,8 +286,10 @@ def extract_application(
             except (*compat, RuntimeError):
                 pass
         preparation._remaining(deadline)
-        unchanged()
         if exported is None:
+            unchanged()
+            if not allow_full_fallback:
+                raise _ScopedArchiveIncomplete()
             preparation._extract_archive(archive, destination, deadline=deadline)
             unchanged()
             return

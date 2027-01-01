@@ -247,3 +247,56 @@ def test_rename_with_retry_recovers_from_transient_windows_winerror_5(
     export._rename_with_retry(src, dst, deadline=time.monotonic() + 10.0)
     assert attempts == 3
     assert (dst / "mod.py").read_text(encoding="utf-8") == "X = 1\n"
+
+
+def test_scoped_archive_excludes_unrelated_paths_and_falls_back_when_incomplete(
+    repository: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, commit = repository
+    archive_calls: list[tuple[str, ...] | None] = []
+    real_archive = preparation._archive
+
+    def spy_archive(
+        src: Path, rev: str, dest: Path, *,
+        deadline: float | None = None, paths: tuple[str, ...] | None = None,
+    ) -> None:
+        archive_calls.append(paths)
+        real_archive(src, rev, dest, deadline=deadline, paths=paths)
+
+    monkeypatch.setattr(preparation, "_archive", spy_archive)
+    out1 = tmp_path / "scoped"
+    source.compose(
+        repo, commit, None, out1, projects=("demo",),
+        closed_wheel_source=True, deadline=time.monotonic() + 30,
+    )
+    # 1st call: metadata-only prefetch; 2nd call: scoped project closure excluding unrelated/.
+    assert len(archive_calls) == 2
+    assert archive_calls[1] is not None
+    assert "unrelated" not in archive_calls[1]
+    assert "unrelated/large.txt" not in archive_calls[1]
+    assert "plugins/unselected/pyproject.toml" in archive_calls[1]
+    assert "apps/demo" in archive_calls[1]
+    assert (out1 / "source/libs/second/src/second/__init__.py").is_file()
+    assert not (out1 / "source/unrelated").exists()
+
+    # Fallback: if scoped extraction signals _ScopedArchiveIncomplete, compose retries full archive.
+    archive_calls.clear()
+    real_extract = source.extract_application
+    tripped = {"done": False}
+
+    def flaky_extract(*args: object, **kwargs: object) -> None:
+        if not tripped["done"] and kwargs.get("allow_full_fallback") is False:
+            tripped["done"] = True
+            raise export._ScopedArchiveIncomplete()
+        real_extract(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(source, "extract_application", flaky_extract)
+    out2 = tmp_path / "fallback"
+    source.compose(
+        repo, commit, None, out2, projects=("demo",),
+        closed_wheel_source=True, deadline=time.monotonic() + 30,
+    )
+    assert tripped["done"] is True
+    assert archive_calls[-1] is None
+    assert (out2 / "source/libs/second/src/second/__init__.py").is_file()
+    assert not (out2 / "source/unrelated").exists()

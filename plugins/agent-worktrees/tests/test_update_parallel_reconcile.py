@@ -781,6 +781,73 @@ def test_parallel_preflight_tasks_preserve_order_context_and_heartbeat() -> None
     assert all("runtime_preflight: still working" in msg and ctx == "inherited" for msg, ctx in beats)
 
 
+def test_plan_portfolio_runs_engine_modules_and_registered_in_single_parallel_wave(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from types import SimpleNamespace
+    from agent_worktrees import _update_parallel
+
+    plugin_dir = tmp_path / "plugins" / "agent-worktrees"
+    mod_dir = tmp_path / "plugins" / "agent-bridge"
+    reg_dir = tmp_path / "plugins" / "agent-mcp"
+    for directory in (plugin_dir, mod_dir, reg_dir):
+        directory.mkdir(parents=True)
+    (plugin_dir / "modules.json").write_text(
+        json.dumps({"modules": [{"name": "agent-bridge", "source": "agent-bridge"}]}),
+        encoding="utf-8",
+    )
+
+    class _FakeTarget:
+        def __init__(self, ctx: Path) -> None:
+            self.context = ctx
+            self.required = True
+
+        def planning_contexts(self, _name: str) -> tuple[Path, ...]:
+            return (self.context,)
+
+    fake_source = SimpleNamespace(application=object())
+    sources = {
+        "agent-worktrees": fake_source,
+        "agent-bridge": fake_source,
+        "agent-mcp": fake_source,
+    }
+    targets = {
+        "agent-worktrees": _FakeTarget(tmp_path),
+        "agent-bridge": _FakeTarget(tmp_path),
+        "agent-mcp": _FakeTarget(tmp_path),
+    }
+    barrier = threading.Barrier(3, timeout=5.0)
+
+    def _plan_engine(pdir: Path, *_a: Any, **_kw: Any) -> update_runtime_plan.RuntimeUpdateStep:
+        barrier.wait()
+        return update_runtime_plan.RuntimeUpdateStep("agent-worktrees", "engine_runtime", pdir)
+
+    def _plan_module(name: str, pdir: Path, *_a: Any, **_kw: Any) -> update_runtime_plan.RuntimeUpdateStep:
+        barrier.wait()
+        return update_runtime_plan.RuntimeUpdateStep(name, "module_update", pdir)
+
+    def _plan_registered(name: str, *_a: Any, **_kw: Any) -> update_runtime_plan.RuntimeUpdateStep:
+        barrier.wait()
+        return update_runtime_plan.RuntimeUpdateStep(name, "runtime_reconcile", reg_dir)
+
+    monkeypatch.setattr(_update_parallel, "reconcile_max_workers", lambda: 3)
+    monkeypatch.setattr(update_runtime_plan, "plan_engine", _plan_engine)
+    monkeypatch.setattr(update_runtime_plan, "plan_module", _plan_module)
+    monkeypatch.setattr(update_runtime_plan, "plan_registered", _plan_registered)
+    monkeypatch.setattr(update_runtime_plan, "_live_directory_lookup", lambda *_a, **_kw: ("inactive", None))
+
+    engine, modules, registered = update_runtime_plan.plan_portfolio(
+        plugin_dir, "linux", None, force=False,
+        targets=targets,  # type: ignore[arg-type]
+        force_runtimes=(),
+        sources=sources,  # type: ignore[arg-type]
+    )
+    assert engine is not None and engine.name == "agent-worktrees"
+    assert [step.name for step in modules] == ["agent-bridge"]
+    assert [step.name for step in registered] == ["agent-mcp"]
+
+
 def test_overlapping_preflight_scripts_preserve_sys_argv(tmp_path: Path) -> None:
     import sys
     from agent_worktrees import _preflight_inprocess

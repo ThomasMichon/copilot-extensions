@@ -1,0 +1,13 @@
+{
+  "comment": "Deduplicate Manager self-update with suite preparation, reuse verified engine inventory in require_context with heartbeat, scope closed-wheel git archives, and merge runtime_preflight portfolio planning into a single parallel wave",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

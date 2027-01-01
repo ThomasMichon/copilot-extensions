@@ -296,8 +296,6 @@ def _prepare_footprint(
     ``applications`` names the applications to prepare with their first-party
     closure; none prepares the Manager alone.
     """
-    from .engine_environment import _engine_environment
-
     remaining = deadline - time.monotonic()
     if not math.isfinite(remaining) or not 0 < remaining <= 7200:
         raise ValueError("Application footprint preparation requires a live finite deadline")
@@ -341,39 +339,75 @@ def _prepare_footprint(
         command.append("--published-applications")
     if reuse_root is not None and reuse_root.is_absolute() and reuse_root.is_dir():
         command.extend(["--reuse-root", native(reuse_root)])
+    return _run_footprint_json(
+        engine, provider, command, output,
+        label="Application footprint preparation", heartbeat="prepare-footprint",
+        remaining=remaining, deadline=deadline, environment=environment,
+    )
+
+
+def _run_footprint_json(
+    engine: Any, provider: Path, command: list[str], output: Path, *,
+    label: str, heartbeat: str, remaining: float, deadline: float,
+    environment: dict[str, str] | None,
+) -> Path:
+    from .engine_environment import _engine_environment
+
+    native: Callable[[Path], str] = engine._native_retained_path
     _require_fresh_output(output, native=native)
     _ensure_private_parent(output.parent, native=native)
     child_env = _engine_environment(environment)
     try:
         try:
-            with _preparation_heartbeat("prepare-footprint"):
+            with _preparation_heartbeat(heartbeat):
                 result = engine.run_owned(
-                    command, cwd=_windows_safe_cwd(provider),
-                    env=child_env,
+                    command, cwd=_windows_safe_cwd(provider), env=child_env,
                     timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
                 )
         except subprocess.CalledProcessError as error:
-            raise RuntimeError(
-                _format_preparer_failure(
-                    "Application footprint preparation", error, environment=child_env,
-                )
-            ) from error
+            raise RuntimeError(_format_preparer_failure(label, error, environment=child_env)) from error
         if (
             not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
             or time.monotonic() >= deadline
         ):
-            raise ValueError("Application footprint preparation returned an over-budget receipt")
+            raise ValueError(f"{label} returned an over-budget receipt")
         record = json.loads(result.stdout)
+        expected = output / "footprint"
         if (
             not isinstance(record, dict) or set(record) != {"footprint"}
             or not isinstance(record["footprint"], str)
-            or Path(native(Path(record["footprint"]))) != Path(native(output / "footprint"))
+            or Path(native(Path(record["footprint"]))) != Path(native(expected))
         ):
-            raise ValueError("Application footprint preparer returned a different output")
-        return output / "footprint"
+            raise ValueError(f"{label} returned a different output")
+        return expected
     except BaseException:
         _discard_failed_output(output, native=native)
         raise
+
+
+def export_prepared_manager_footprint(
+    tool: Path, snapshot: Path, output: Path, *,
+    deadline: float, environment: dict[str, str] | None = None,
+) -> Path:
+    """Export an already-prepared ``worktree-manager`` snapshot into a footprint directory."""
+    remaining = deadline - time.monotonic()
+    if not math.isfinite(remaining) or not 0 < remaining <= 7200:
+        raise ValueError("Manager footprint export requires a live finite deadline")
+    provider = tool.parent / "application_footprint.py"
+    if not provider.is_file() or not output.is_absolute() or not snapshot.is_absolute():
+        raise ValueError("Manager footprint export requires available tooling and absolute paths")
+    engine = _runtime_installer().engine
+    native: Callable[[Path], str] = engine._native_retained_path
+    command = [
+        native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
+        "--export-snapshots", json.dumps({"worktree-manager": native(snapshot)}, sort_keys=True),
+        "--output", native(output / "footprint"), "--timeout", str(remaining),
+    ]
+    return _run_footprint_json(
+        engine, provider, command, output,
+        label="Manager footprint export", heartbeat="export-manager-footprint",
+        remaining=remaining, deadline=deadline, environment=environment,
+    )
 
 
 def _load_local_promoted_fs(tool: Path) -> Any | None:
