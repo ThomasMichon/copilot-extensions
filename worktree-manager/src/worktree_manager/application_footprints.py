@@ -535,8 +535,9 @@ def install(
         return value
 
     with ExitStack() as retained:
-        descriptors = {}
-        for application in applications:
+        descriptors: dict[str, Any] = {}
+
+        def _publish_one(application: Application) -> tuple[str, Any, ExitStack]:
             remaining()
             incoming = _verify_copy(application.source, application)
             _ordinary(application.slot)
@@ -549,15 +550,43 @@ def install(
             ) -> None:
                 _require_complete(app, expected, _verify_copy(path, app))
 
-            with runtime.construction_lease(application.root, application.version, timeout=remaining()):
-                construction.publish_source_snapshot(
-                    application.source, application.slot.parent, application.version,
-                    runtime=runtime, verify=verify_snapshot, on_progress=remaining,
-                )
-                _slot, descriptors[application.name] = retained.enter_context(runtime.retention_custody(
-                    application.root, application.version,
-                    require_installed=False, timeout=remaining(),
-                ))
+            app_stack = ExitStack()
+            try:
+                with runtime.construction_lease(application.root, application.version, timeout=remaining()):
+                    construction.publish_source_snapshot(
+                        application.source, application.slot.parent, application.version,
+                        runtime=runtime, verify=verify_snapshot, on_progress=remaining,
+                    )
+                    _slot, desc = app_stack.enter_context(runtime.retention_custody(
+                        application.root, application.version,
+                        require_installed=False, timeout=remaining(),
+                    ))
+                return application.name, desc, app_stack
+            except BaseException:
+                app_stack.close()
+                raise
+
+        if len(applications) <= 1:
+            for application in applications:
+                app_name, desc, app_stack = _publish_one(application)
+                retained.push(app_stack.pop_all())
+                descriptors[app_name] = desc
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=min(4, len(applications))) as pool:
+                futs = [pool.submit(_publish_one, app) for app in applications]
+                first_err: BaseException | None = None
+                for fut in futs:
+                    try:
+                        app_name, desc, app_stack = fut.result()
+                        retained.push(app_stack.pop_all())
+                        descriptors[app_name] = desc
+                    except BaseException as exc:
+                        if first_err is None:
+                            first_err = exc
+                if first_err is not None:
+                    raise first_err
         live_fds = _live_output_fds()
         for staging in ((True,) if stage else (True, False)):
             def prepare(application: Application) -> Callable[[], subprocess.CompletedProcess[str]]:
