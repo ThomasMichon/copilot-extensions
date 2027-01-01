@@ -472,9 +472,11 @@ def _local_main_seed(
 
 
 def _manager_matches_suite(root: Path, effective: RuntimeSource) -> bool:
-    """True when Manager's own ``[source]`` selects the same repository and branch as the suite."""
+    """True only when both Manager and the suite track the same floating ``main`` repository."""
     from . import runtime_application_update, self_install, source_config
 
+    if effective.channel != "main" or bool(effective.ref):
+        return False
     if not runtime_application_update.is_application(root):
         return False
     try:
@@ -483,7 +485,7 @@ def _manager_matches_suite(root: Path, effective: RuntimeSource) -> bool:
         mgr_ref = self_install.manager_ref(root)
     except (OSError, ValueError):
         return False
-    return mgr_repo == suite_repo and mgr_ref == effective.branch
+    return mgr_repo == suite_repo and mgr_ref == "main"
 
 
 def prepare_suite(
@@ -761,7 +763,18 @@ def prepare_suite(
                     extras=prepare_extras,
                 )
             except ValueError as error:
-                raise SuitePreparationError(str(error)) from error
+                if "worktree-manager" in batch_names and "worktree-manager" not in to_prepare:
+                    retry_output = output.parent / uuid.uuid4().hex
+                    try:
+                        snapshots = prepare_applications(
+                            tool, resolved, tuple(to_prepare), retry_output, deadline=deadline,
+                            environment=environment,
+                            extras=prepare_extras,
+                        )
+                    except ValueError as retry_error:
+                        raise SuitePreparationError(str(retry_error)) from retry_error
+                else:
+                    raise SuitePreparationError(str(error)) from error
             manager_snapshot = snapshots.pop("worktree-manager", None)
             if manager_snapshot is not None:
                 try:

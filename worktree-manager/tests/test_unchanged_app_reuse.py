@@ -878,6 +878,49 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
     assert prepared_calls == [("agent-bridge", "agent-worktrees", "worktree-manager")]
     assert len(exported_snaps) == 1
 
+    # 3. Pinned exact/stable suite selection must NOT hijack a Manager tracking floating main.
+    for pinned_sel in (
+        RuntimeSource("exact", repo=str(repo), ref=c3),
+        RuntimeSource("stable", repo=str(repo), ref="v1.0.0"),
+    ):
+        prepared_calls.clear()
+        exported_snaps.clear()
+        monkeypatch.setattr(runtime_source_update, "configured_source", lambda sel=pinned_sel: sel)
+        resolved_pinned = ResolvedSource(pinned_sel, repo, c3, t3, c3, main_head=c3)
+        suite_pinned = runtime_source_update.prepare_suite(
+            None, ["--auto"], runtime_source=resolved_pinned, include_manager=True,
+        )
+        assert suite_pinned.manager_already_current is False
+        assert suite_pinned.manager_prepared_footprint is None
+        assert prepared_calls == [("agent-bridge", "agent-worktrees")]
+        assert exported_snaps == []
+
+    # 4. If the enlarged Manager+runtimes batch fails, prepare_suite retries managed runtimes alone
+    #    and leaves Manager to its non-blocking independent self-update fallback.
+    monkeypatch.setattr(runtime_source_update, "configured_source", lambda: RuntimeSource("main", repo=str(repo)))
+    prepared_calls.clear()
+    exported_snaps.clear()
+
+    def _fail_manager_batch(
+        _tool: Path, _resolved: ResolvedSource, names: tuple[str, ...], output: Path, **_kw: Any,
+    ) -> dict[str, Path]:
+        prepared_calls.append(names)
+        if "worktree-manager" in names:
+            raise ValueError("worktree-manager release artifact unavailable")
+        return {name: output / name / "snapshot" for name in names}
+
+    monkeypatch.setattr(runtime_source_update, "prepare_applications", _fail_manager_batch)
+    suite_fallback = runtime_source_update.prepare_suite(
+        None, ["--auto"], runtime_source=resolved_c3, include_manager=True,
+    )
+    assert suite_fallback.manager_already_current is False
+    assert suite_fallback.manager_prepared_footprint is None
+    assert prepared_calls == [
+        ("agent-bridge", "agent-worktrees", "worktree-manager"),
+        ("agent-bridge", "agent-worktrees"),
+    ]
+    assert exported_snaps == []
+
 
 def test_reconcile_reused_bridge_invokes_slot_source_start_with_install_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
