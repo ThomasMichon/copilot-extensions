@@ -1539,6 +1539,7 @@ def test_round9_invalid_utf8_uncertain_marker_late_unregistered_bridge_detached_
 
     # 4. Detached non-head historical session is skipped for native session_liveness (no false 'unknown' refusal)!
     detached_sid = "22222222-3333-4444-8555-666666666666"
+    assert rec.sessions is not None
     rec.sessions.append(tracking.SessionEntry(session_id=detached_sid, started_at="2026-12-25T00:00:00Z", state="handed-off"))
     monkeypatch.setattr(sessions, "_is_detached_session", lambda p: p.name == detached_sid)
     assert dead_pane_args.check_target_session_owners(
