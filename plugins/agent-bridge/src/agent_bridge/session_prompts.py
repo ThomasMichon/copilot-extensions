@@ -214,7 +214,11 @@ class _SessionPromptMixin:
         # or inject a spurious `idle` into the new turn.
         from .acp_turn_continuity import flush_superseded_out_of_turn
 
+        count_before_flush = session.turn_count
         flush_superseded_out_of_turn(session)
+        if native_admission is not None and session.turn_count != count_before_flush:
+            from .native_keyed_admission import validate_holder
+            validate_holder(self, session_id, session, native_admission)
         turn_index = session.turn_count
         now = time.time()
         native_attempt = native_owner.attempt(turn_index, prompt) if native_owner is not None else None

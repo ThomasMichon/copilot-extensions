@@ -1350,3 +1350,64 @@ async def test_core_v2_run_turn_background_excludes_pre_dispatch_connect_replay_
     finally:
         reg.close()
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_keyed_native_holder_revalidated_after_out_of_turn_flush_changes_turn_count(
+    tmp_path: Path,
+) -> None:
+    """When flushing an open bracket increments turn_count, keyed-native admission revalidates expected_turn_index."""
+    from agent_bridge.native_keyed_admission import KeyedNativePrompt
+    from agent_bridge.session_manager import Session, SessionManager
+    from agent_bridge.session_status import SessionStatus
+    from agent_bridge.transport import SpawnTarget
+
+    db = Database(tmp_path / "keyed_flush.db")
+    try:
+        sid = "sess-keyed-flush"
+        db.create_session(sid, "w", "local:w", "/workspaces/app", "local", "idle", time.time())
+        target = SpawnTarget(type="local", cwd="/workspaces/app", worktree_id="wt-1", project="proj")
+        session = Session(sid, "w", target, agent_name="local:w")
+        session.acp_session_id = "native-keyed"
+        session.status = SessionStatus.IDLE
+        session.turn_count = 0
+        session.event_log = EventLog(session_id=sid, db=db)
+
+        client = AcpClient()
+        client._host_mode = True
+        client._connection = SimpleNamespace()  # type: ignore[assignment]
+        client._host_transport_alive = True
+        client._out_of_turn_settle_delay = 5.0
+        client.set_untracked_turn_recorder(lambda rec: persist_untracked_turn_legacy(db, session, rec))
+        client._handle_session_update(_msg("out-of-turn output before keyed prompt"))
+        session.client = client
+
+        mgr = SessionManager(db=db)
+        mgr._sessions[sid] = session
+
+        req = SimpleNamespace(
+            expected_native_session_id="native-keyed",
+            binding=SimpleNamespace(
+                model_dump=lambda mode="json": {
+                    "worktree_id": "wt-1",
+                    "project": "proj",
+                    "path": "/workspaces/app",
+                    "expected_turn_index": 0,
+                    "origin_kind": "resumed",
+                }
+            ),
+        )
+        # First validate_holder passes (turn_count==0), flush persists untracked turn 0 -> turn_count==1,
+        # and revalidation MUST reject with native_admission_history_unproven instead of admitting turn 1!
+        with pytest.raises(ValueError, match="native_admission_history_unproven"):
+            await mgr._submit_prompt_locked(
+                sid,
+                "keyed prompt",
+                native_admission=req,  # type: ignore[arg-type]
+            )
+        assert session.turn_count == 1
+        assert db.get_turn(sid, 0) is not None
+        assert db.get_turn(sid, 1) is None
+        _ = KeyedNativePrompt  # keep import validated
+    finally:
+        db.close()
