@@ -319,6 +319,8 @@ def test_sync_main_marketplace_propagates_walk_error_without_advancing_state(
         suite_root=suite_root,
     )
     marker = target / main_marketplace.IN_PROGRESS_MARKER_NAME
+    # Force full-sync recovery path so os.walk pruning runs and propagates errors.
+    marker.write_text("{}\n", encoding="utf-8")
 
     def failing_walk(
         top: Path | str,
@@ -411,9 +413,11 @@ def test_sync_main_marketplace_in_place_rejects_windows_escaping_members_and_dup
     repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
     suite_root = tmp_path / "suite"
     selection = RuntimeSource("main", repo=str(repo))
-    main_marketplace.sync_main_marketplace(
+    target = main_marketplace.sync_main_marketplace(
         ResolvedSource(selection, repo, c1, t1, c2, c2), suite_root=suite_root,
     )
+    # Mark interrupted so in-place recovery runs the full _git_archive path.
+    (target / main_marketplace.IN_PROGRESS_MARKER_NAME).write_text("{}\n", encoding="utf-8")
 
     def _tar_with(member_name: str, payload: bytes) -> bytes:
         buf = io.BytesIO()
@@ -614,6 +618,61 @@ def test_sync_tree_in_place_cancels_remaining_files_on_worker_failure(
     # Expired deadline fails before writing any file.
     with pytest.raises(TimeoutError, match="Timed out syncing main-marketplace"):
         main_marketplace._sync_tree_in_place(src, dst, deadline=time.monotonic() - 1.0)
+
+
+def test_sync_main_marketplace_uses_incremental_git_diff_and_falls_back_on_lock_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+    selection = RuntimeSource("main", repo=str(repo))
+
+    target = main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
+    )
+    assert (target / "plugins" / "agent-roles" / "stale.txt").is_file()
+
+    # Clean c1 -> c2 update must use incremental git diff without full _git_archive.
+    def fail_full_archive(*_a: object, **_k: object) -> bytes:
+        raise AssertionError("incremental update must not call full _git_archive")
+
+    monkeypatch.setattr(main_marketplace, "_git_archive", fail_full_archive)
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+    )
+    assert not (target / "plugins" / "agent-roles" / "stale.txt").exists()
+    assert json.loads((target / "plugins" / "agent-roles" / "plugin.json").read_text(encoding="utf-8"))["version"] == "0.8.3-dev1"
+
+    # If state mutates before _exclusive_lock is acquired, sync falls back to full _git_archive.
+    monkeypatch.undo()
+    full_calls: list[str] = []
+    real_archive = main_marketplace._git_archive
+    real_lock = main_marketplace._exclusive_lock
+    state_path = suite_root / main_marketplace.MAIN_MARKETPLACE_STATE_NAME
+    # Rewind state to c1 cleanly so incremental plan prepares for c1 -> c2, then race under lock.
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
+    )
+    from contextlib import contextmanager
+    from collections.abc import Iterator
+
+    @contextmanager
+    def racing_lock(lock_path: Path, *, timeout: float = 30.0, deadline: float | None = None) -> Iterator[None]:
+        (target / main_marketplace.IN_PROGRESS_MARKER_NAME).write_text("{}\n", encoding="utf-8")
+        with real_lock(lock_path, timeout=timeout, deadline=deadline):
+            yield
+
+    def traced_archive(co: Path, cm: str, *, deadline: float | None = None) -> bytes:
+        full_calls.append(cm)
+        return real_archive(co, cm, deadline=deadline)
+
+    monkeypatch.setattr(main_marketplace, "_exclusive_lock", racing_lock)
+    monkeypatch.setattr(main_marketplace, "_git_archive", traced_archive)
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+    )
+    assert full_calls == [c2]
+    assert json.loads(state_path.read_text(encoding="utf-8"))["commit"] == c2
 
 
 

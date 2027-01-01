@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "bumps": {
+    "agent-worktrees": "patch",
+    "worktree-manager": "patch"
+  },
+  "summary": "Incremental git-diff main-marketplace sync, Windows export rename retry, and resilient scoped gh token acquisition"
+}

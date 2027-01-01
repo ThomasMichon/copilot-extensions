@@ -1224,6 +1224,34 @@ def test_github_runner_falls_back_to_wrapper_when_token_probe_returns_non_token(
     ]
 
 
+def test_github_runner_retries_token_probe_once_after_transient_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    seen: list[list[str]] = []
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    auth_attempts = 0
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        nonlocal auth_attempts
+        seen.append(list(cmd))
+        if cmd[-2:] == ["auth", "token"]:
+            auth_attempts += 1
+            if auth_attempts == 1:
+                return subprocess.CompletedProcess(cmd, 1, "", "identity observation timeout")
+            return subprocess.CompletedProcess(cmd, 0, "ghp_retriedtoken999\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "direct-ok", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    runner = release._github_runner(["engine", "repos", "gh", "--require-account", "example/repo", "--"])
+    assert runner(["api", "one"]).stdout == "direct-ok"
+    assert runner(["api", "two"]).stdout == "direct-ok"
+    assert auth_attempts == 2
+    assert seen[-2:] == [["/usr/bin/gh", "api", "one"], ["/usr/bin/gh", "api", "two"]]
+
+
 def test_agent_worktrees_declares_callback_timeout_seconds() -> None:
     """agent-worktrees declares callback_timeout_seconds so install_timeout is not capped at 180s."""
     import local_install_profile as profiles
