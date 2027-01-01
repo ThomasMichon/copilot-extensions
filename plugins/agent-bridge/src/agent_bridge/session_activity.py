@@ -741,7 +741,13 @@ def _has_live_continuation(client: Any) -> bool:
     else:
         tracker = getattr(client, "_activity", None)
         native_active = bool(getattr(tracker, "native_turn_active", False))
-    return bool(native_active or getattr(client, "_out_of_turn_open", False))
+    oot = getattr(client, "_out_of_turn", None)
+    oot_live = (
+        bool(oot.is_live_continuation)
+        if oot is not None and hasattr(oot, "is_live_continuation")
+        else bool(getattr(client, "_out_of_turn_open", False))
+    )
+    return bool(native_active or oot_live)
 
 
 @dataclass(frozen=True)

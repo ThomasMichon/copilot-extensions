@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from acp.schema import (
     AgentMessageChunk,
+    AgentThoughtChunk,
     ContentToolCallContent,
     TextContentBlock,
     ToolCallProgress,
@@ -21,9 +22,11 @@ from agent_bridge.acp_agent import BridgeAgent
 from agent_bridge.acp_client import AcpClient
 from agent_bridge.acp_turn_continuity import (
     MAX_SAFE_JS_INT,
+    _MAX_UNTRACKED_TEXT_CHARS,
     OutOfTurnTracker,
     UntrackedTurnRecord,
     allocate_reattach_request_id,
+    flush_superseded_out_of_turn,
     persist_untracked_turn_legacy,
     persist_untracked_turn_v2,
     probe_host_next_request_id,
@@ -707,3 +710,255 @@ def test_render_and_observations_handle_untracked_activity() -> None:
     assert "Untracked native activity" in rendered_act
     assert "Untracked turn complete (unknown)" in rendered_tc
     assert OBSERVATION_KINDS["untracked_activity"] == "reported-lifecycle"
+
+
+@pytest.mark.asyncio
+async def test_tool_only_out_of_turn_run_without_raw_events_records_untracked_completion() -> None:
+    """A root tool-only out-of-turn run without raw session events opens, persists, and completes."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    persisted: list[UntrackedTurnRecord] = []
+
+    def _rec(r: UntrackedTurnRecord) -> int:
+        persisted.append(r)
+        return 0
+
+    client = AcpClient(on_event=lambda et, d: events.append((et, dict(d))))
+    client._out_of_turn_settle_delay = 0.05
+    client.set_untracked_turn_recorder(_rec)
+
+    client._handle_session_update(ToolCallStart(
+        session_update="tool_call",
+        tool_call_id="tc-tool-only",
+        title="bash",
+        kind="execute",
+        status="pending",
+        raw_input={"command": "echo done"},
+    ))
+    client._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update",
+        tool_call_id="tc-tool-only",
+        status="completed",
+        content=[ContentToolCallContent(type="content", content=TextContentBlock(type="text", text="done"))],
+    ))
+    await asyncio.sleep(0.12)
+
+    assert len(persisted) == 1
+    assert persisted[0].tool_call_count == 1
+    assert any(et == "untracked_activity" and d.get("persisted") is True for et, d in events)
+    assert any(et == "turn_complete" and d.get("untracked") is True for et, d in events)
+    assert events[-1] == ("session_state_changed", {"status": "idle"})
+
+
+@pytest.mark.asyncio
+async def test_late_subagent_tool_attribution_evicts_tool_from_root_tracking() -> None:
+    """When tool.execution_start attributes an open tool to a sub-agent, root tracking evicts it."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    persisted: list[UntrackedTurnRecord] = []
+
+    def _rec(r: UntrackedTurnRecord) -> int:
+        persisted.append(r)
+        return 0
+
+    client = AcpClient(on_event=lambda et, d: events.append((et, dict(d))))
+    client._acp_session_id = "native-subtool"
+    client._out_of_turn_settle_delay = 5.0
+    client.set_untracked_turn_recorder(_rec)
+
+    client._handle_session_update(ToolCallStart(
+        session_update="tool_call",
+        tool_call_id="tc-sub-late",
+        title="bash",
+        kind="execute",
+        status="pending",
+        raw_input={"command": "echo child"},
+    ))
+    assert client._out_of_turn.has_active_tools is True
+
+    # Late raw event tags tc-sub-late as a sub-agent tool.
+    client._subagent_attr.handle_raw_event({
+        "sessionId": "native-subtool",
+        "type": "tool.execution_start",
+        "agentId": "child-1",
+        "data": {"toolCallId": "tc-sub-late"},
+    })
+    assert client._out_of_turn.has_active_tools is False
+
+    # Terminal update arrives with subagent attribution; root session.idle settles with no root turn.
+    client._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update",
+        tool_call_id="tc-sub-late",
+        status="completed",
+    ))
+    client._subagent_attr.handle_raw_event({
+        "sessionId": "native-subtool",
+        "type": "session.idle",
+        "data": {},
+    })
+    assert client._out_of_turn_open is False
+    assert persisted == []
+    assert not any(et == "untracked_activity" for et, _ in events)
+
+
+@pytest.mark.asyncio
+async def test_completion_only_reattach_for_restored_root_tool_persists_output() -> None:
+    """Restored root tool in pending_tool_starts opens the bracket on completion-only progress."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    persisted: list[UntrackedTurnRecord] = []
+
+    def _rec(r: UntrackedTurnRecord) -> int:
+        persisted.append(r)
+        return 3
+
+    client = AcpClient(on_event=lambda et, d: events.append((et, dict(d))))
+    client._out_of_turn_settle_delay = 0.05
+    client.set_untracked_turn_recorder(_rec)
+    client._activity.pending_tool_starts["tc-restored"] = ("bash", {"command": "pytest"})
+
+    client._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update",
+        tool_call_id="tc-restored",
+        status="completed",
+        content=[ContentToolCallContent(type="content", content=TextContentBlock(type="text", text="ok"))],
+    ))
+    await asyncio.sleep(0.12)
+
+    assert len(persisted) == 1
+    assert persisted[0].tool_call_count == 1
+    assert persisted[0].tool_calls[0]["tool_call_id"] == "tc-restored"
+    assert any(et == "turn_complete" and d.get("turn_index") == 3 for et, d in events)
+
+
+@pytest.mark.asyncio
+async def test_subagent_attribution_after_truncation_preserves_retained_root_text_and_thoughts() -> None:
+    """Sub-agent chunks arriving past the 1 MiB cap never strip retained root text or thoughts."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    persisted: list[UntrackedTurnRecord] = []
+
+    def _rec(r: UntrackedTurnRecord) -> int:
+        persisted.append(r)
+        return 0
+
+    client = AcpClient(on_event=lambda et, d: events.append((et, dict(d))))
+    client._acp_session_id = "native-trunc"
+    client._out_of_turn_settle_delay = 0.05
+    client.set_untracked_turn_recorder(_rec)
+
+    root_msg = "R" * _MAX_UNTRACKED_TEXT_CHARS
+    root_thought = "T" * _MAX_UNTRACKED_TEXT_CHARS
+    client._handle_session_update(_msg(root_msg))
+    client._handle_session_update(AgentThoughtChunk(
+        session_update="agent_thought_chunk",
+        content=TextContentBlock(type="text", text=root_thought),
+    ))
+    # Reset raw attribution text runs as if root message/thought boundaries completed, then subagent streams.
+    client._subagent_attr.reset_text_runs()
+    client._handle_session_update(_msg("subagent dropped msg"))
+    client._handle_session_update(AgentThoughtChunk(
+        session_update="agent_thought_chunk",
+        content=TextContentBlock(type="text", text="subagent dropped thought"),
+    ))
+    client._subagent_attr.handle_raw_event({
+        "sessionId": "native-trunc",
+        "type": "assistant.message",
+        "agentId": "child-1",
+        "data": {"content": "subagent dropped msg"},
+    })
+    client._subagent_attr.handle_raw_event({
+        "sessionId": "native-trunc",
+        "type": "assistant.reasoning",
+        "agentId": "child-1",
+        "data": {"content": "subagent dropped thought"},
+    })
+    await asyncio.sleep(0.12)
+
+    assert len(persisted) == 1
+    assert persisted[0].response_text == root_msg
+    assert persisted[0].thought_text == root_thought
+
+
+@pytest.mark.asyncio
+async def test_out_of_turn_stays_open_past_300_hold_extensions_while_active() -> None:
+    """Long-running active root work on a live transport stays open beyond 300 timer cycles."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    tracker = OutOfTurnTracker(settle_delay=1.0)
+    tracker.note_content("message", "working", emit=lambda et, d: events.append((et, d)), on_fire=lambda _g: None)
+    gen = tracker._generation
+
+    for _ in range(350):
+        tracker.on_settle_timer(
+            gen,
+            is_busy=lambda: True,
+            is_running=lambda: True,
+            emit=lambda et, d: events.append((et, d)),
+            on_fire=lambda _g: None,
+            persist_record=None,
+        )
+    assert tracker.open is True
+    assert not any(et == "session_state_changed" and d.get("status") == "idle" for et, d in events)
+    tracker.cancel(reason="load")
+
+
+@pytest.mark.asyncio
+async def test_flush_superseded_out_of_turn_works_across_v2_actor_and_legacy_session(
+    tmp_path: Path,
+) -> None:
+    """Shared flush_superseded_out_of_turn flushes open runs for both legacy session and v2 actor."""
+    db = Database(tmp_path / "flush.db")
+    try:
+        sid = "sess-flush"
+        db.create_session(sid, "w", "container:w", "/workspaces/app", "local", "idle", 100.0)
+        events: list[tuple[str, dict[str, Any]]] = []
+        client = AcpClient(on_event=lambda et, d: events.append((et, dict(d))))
+        client._out_of_turn_settle_delay = 5.0
+        session_obj = SimpleNamespace(session_id=sid, turn_count=0, client=client)
+        client.set_untracked_turn_recorder(lambda rec: persist_untracked_turn_legacy(db, session_obj, rec))
+
+        client._handle_session_update(_msg("handoff pre-output"))
+        flush_superseded_out_of_turn(session_obj)
+        assert client._out_of_turn_open is False
+        assert session_obj.turn_count == 1
+
+        # v2 actor wrapper path (actor.driver.acp_client)
+        actor_stub = SimpleNamespace(driver=SimpleNamespace(acp_client=client))
+        client._handle_session_update(_msg("queued v2 pre-output"))
+        flush_superseded_out_of_turn(actor_stub)
+        assert client._out_of_turn_open is False
+        assert session_obj.turn_count == 2
+    finally:
+        db.close()
+
+
+def test_persist_untracked_turn_v2_returns_none_when_shared_db_absent_or_readonly(
+    tmp_path: Path,
+) -> None:
+    """v2 recorder must return None (persisted=False) when shared turns DB is absent or read-only."""
+    reg = SessionRegistryStore(tmp_path / "v2_ro.db")
+    try:
+        sid = "sess-v2-ro"
+        reg.upsert(
+            session_id=sid,
+            venue_id="local",
+            secret_hex="cd" * 32,
+            cwd="/workspaces/app",
+            state=SessionState.IDLE,
+            metadata={"name": "v2-ro"},
+        )
+        rec = UntrackedTurnRecord(
+            started_at=10.0,
+            completed_at=20.0,
+            response_text="unpersisted text",
+            thought_text="",
+            tool_calls=[],
+            stop_reason="unknown",
+            stop_reason_source="quiescence",
+            message_chunks=1,
+            thought_chunks=0,
+            tool_call_count=0,
+        )
+        assert persist_untracked_turn_v2(reg, None, sid, rec) is None
+        assert persist_untracked_turn_v2(reg, SimpleNamespace(read_only=True), sid, rec) is None
+        # Confirm no v2 turn index was burned when persistence was refused.
+        idx, _ = reg.allocate_turn_index(sid, prompt="first real turn")
+        assert idx == 0
+    finally:
+        reg.close()

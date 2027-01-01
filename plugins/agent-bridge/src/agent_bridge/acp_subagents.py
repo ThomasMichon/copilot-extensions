@@ -195,11 +195,13 @@ class SubagentAttribution:
         accepting: Callable[[], bool],
         session_id: Callable[[], str | None],
         on_root_idle: Callable[[], None] | None = None,
+        on_subagent_tool: Callable[[str], None] | None = None,
     ) -> None:
         self._emit = emit
         self._accepting = accepting
         self._session_id = session_id
         self._on_root_idle = on_root_idle
+        self._on_subagent_tool = on_subagent_tool
         # agent_id -> launching ``task`` tool_call_id.
         self.subagents: dict[str, str | None] = {}
         # sub-agent tool_call_id -> (agent_id, parent_tool_call_id).
@@ -366,6 +368,8 @@ class SubagentAttribution:
             tool_call_id = _str_or_none(data.get("toolCallId"))
             if agent_id is not None and tool_call_id:
                 self._remember(self.tool_call_agents, tool_call_id, (agent_id, parent))
+                if self._on_subagent_tool is not None:
+                    self._on_subagent_tool(tool_call_id)
         elif event_type == "assistant.turn_start":
             if agent_id is None and parent is None and not self.native_turn_active:
                 self.native_turn_active = True

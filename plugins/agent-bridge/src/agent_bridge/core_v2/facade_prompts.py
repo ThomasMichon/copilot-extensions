@@ -263,6 +263,9 @@ class _FacadePromptsMixin:
                         assert nxt is not None
                         prompt_text = str(nxt["prompt"])
                         q_key = nxt.get("dedup_key")
+                        from agent_bridge.acp_turn_continuity import flush_superseded_out_of_turn
+
+                        flush_superseded_out_of_turn(actor)
                         committed = facade._registry.commit_pending_prompt_as_turn(
                             session_id,
                             int(nxt["id"]),
@@ -352,11 +355,9 @@ class _FacadePromptsMixin:
             from agent_bridge.session_manager import DaemonDrainingError
 
             raise DaemonDrainingError("turn")
-        driver = getattr(actor, "driver", None)
-        driver_client = getattr(driver, "acp_client", None) if driver is not None else None
-        cancel_ooo = getattr(driver_client, "_cancel_out_of_turn", None)
-        if callable(cancel_ooo):
-            cancel_ooo()
+        from agent_bridge.acp_turn_continuity import flush_superseded_out_of_turn
+
+        flush_superseded_out_of_turn(actor)
         p_hash = canonical_payload_hash({"prompt": prompt})
         turn_index, is_new = facade._registry.allocate_turn_index(
             session_id,

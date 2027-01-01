@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import inspect
 import json
 import time
 from typing import TYPE_CHECKING, Any, TypedDict, cast
@@ -213,11 +212,9 @@ class _SessionPromptMixin:
         # BEFORE allocating this new turn's index, so a superseded untracked run gets
         # a strictly lower turn_index and cannot shadow the new explicit turn's result
         # or inject a spurious `idle` into the new turn.
-        cancel_ooo = getattr(session.client, "_cancel_out_of_turn", None)
-        if callable(cancel_ooo):
-            _maybe = cancel_ooo()
-            if inspect.iscoroutine(_maybe):
-                _maybe.close()
+        from .acp_turn_continuity import flush_superseded_out_of_turn
+
+        flush_superseded_out_of_turn(session)
         turn_index = session.turn_count
         now = time.time()
         native_attempt = native_owner.attempt(turn_index, prompt) if native_owner is not None else None

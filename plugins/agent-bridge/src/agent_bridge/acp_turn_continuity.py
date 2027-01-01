@@ -35,7 +35,6 @@ _LAST_FALLBACK_REQUEST_ID = 0
 
 _MAX_UNTRACKED_TEXT_CHARS = 1_048_576
 _MAX_UNTRACKED_TOOL_CALLS = 256
-_MAX_HOLD_EXTENSIONS = 300
 _UNTRACKED_PROMPT_PLACEHOLDER = "[untracked native activity]"
 
 _KNOWN_STOP_REASONS = frozenset({
@@ -199,17 +198,30 @@ class OutOfTurnTracker:
         self._started_at: float | None = None
         self._response_chunks: list[str] = []
         self._response_chars: int = 0
+        self._response_dropped_chunks: int = 0
         self._thought_chunks: list[str] = []
         self._thought_chars: int = 0
+        self._thought_dropped_chunks: int = 0
         self._tool_calls: dict[str, dict[str, Any]] = {}
         self._active_tool_ids: set[str] = set()
         self._message_chunks: int = 0
         self._thought_chunks_count: int = 0
-        self._hold_extensions: int = 0
 
     @property
     def has_active_tools(self) -> bool:
         return bool(self._active_tool_ids)
+
+    @property
+    def is_live_continuation(self) -> bool:
+        """True while active out-of-turn root work is still running or text streamed."""
+        if not self.open:
+            return False
+        return bool(
+            self._message_chunks > 0
+            or self._thought_chunks_count > 0
+            or self._active_tool_ids
+            or not self._tool_calls
+        )
 
     @property
     def has_output(self) -> bool:
@@ -223,13 +235,14 @@ class OutOfTurnTracker:
         self._started_at = None
         self._response_chunks = []
         self._response_chars = 0
+        self._response_dropped_chunks = 0
         self._thought_chunks = []
         self._thought_chars = 0
+        self._thought_dropped_chunks = 0
         self._tool_calls = {}
         self._active_tool_ids = set()
         self._message_chunks = 0
         self._thought_chunks_count = 0
-        self._hold_extensions = 0
 
     def _open_if_needed(
         self,
@@ -281,6 +294,8 @@ class OutOfTurnTracker:
                 piece = text[:remaining]
                 self._response_chunks.append(piece)
                 self._response_chars += len(piece)
+            else:
+                self._response_dropped_chunks += 1
         else:
             self._thought_chunks_count += 1
             if self._thought_chars < _MAX_UNTRACKED_TEXT_CHARS:
@@ -288,7 +303,8 @@ class OutOfTurnTracker:
                 piece = text[:remaining]
                 self._thought_chunks.append(piece)
                 self._thought_chars += len(piece)
-        self._hold_extensions = 0
+            else:
+                self._thought_dropped_chunks += 1
         self._arm_settle(loop, on_fire=on_fire)
 
     def strip_subagent_chunks(
@@ -300,19 +316,32 @@ class OutOfTurnTracker:
         if not self.open or chunk_count <= 0:
             return
         if kind == "message":
-            take = min(chunk_count, len(self._response_chunks))
+            from_dropped = min(chunk_count, self._response_dropped_chunks)
+            self._response_dropped_chunks -= from_dropped
+            to_strip = chunk_count - from_dropped
+            take = min(to_strip, len(self._response_chunks))
             if take > 0:
                 removed = self._response_chunks[-take:]
                 del self._response_chunks[-take:]
                 self._response_chars = max(0, self._response_chars - sum(len(s) for s in removed))
             self._message_chunks = max(0, self._message_chunks - chunk_count)
         else:
-            take = min(chunk_count, len(self._thought_chunks))
+            from_dropped = min(chunk_count, self._thought_dropped_chunks)
+            self._thought_dropped_chunks -= from_dropped
+            to_strip = chunk_count - from_dropped
+            take = min(to_strip, len(self._thought_chunks))
             if take > 0:
                 removed = self._thought_chunks[-take:]
                 del self._thought_chunks[-take:]
                 self._thought_chars = max(0, self._thought_chars - sum(len(s) for s in removed))
             self._thought_chunks_count = max(0, self._thought_chunks_count - chunk_count)
+
+    def remove_tool(self, tool_call_id: str) -> None:
+        """Evict a tool call from root tracking once attributed to a sub-agent."""
+        if not tool_call_id:
+            return
+        self._active_tool_ids.discard(tool_call_id)
+        self._tool_calls.pop(tool_call_id, None)
 
     def note_tool_start(
         self,
@@ -339,7 +368,6 @@ class OutOfTurnTracker:
                     "raw_input": raw_input,
                     "content": [],
                 }
-        self._hold_extensions = 0
         self._arm_settle(loop, on_fire=on_fire)
 
     def note_tool_progress(
@@ -382,7 +410,6 @@ class OutOfTurnTracker:
                     existing["raw_input"] = raw_input
                 if terminal and content:
                     existing["content"] = list(content)
-        self._hold_extensions = 0
         self._arm_settle(loop, on_fire=on_fire)
 
     def _build_record(
@@ -491,13 +518,12 @@ class OutOfTurnTracker:
         if generation != self._generation or not self.open:
             return
         busy = is_busy()
-        if busy and is_running() and self._hold_extensions < _MAX_HOLD_EXTENSIONS:
+        if busy and is_running():
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 loop = None
             if loop is not None:
-                self._hold_extensions += 1
                 self._arm_settle(loop, on_fire=on_fire)
                 return
         self._finalize(
@@ -595,6 +621,9 @@ class AcpTurnContinuityMixin:
                 persist_record=client._on_untracked_turn,
             )
 
+    def _on_subagent_tool_attributed(self, tool_call_id: str) -> None:
+        cast("AcpClient", self)._out_of_turn.remove_tool(tool_call_id)
+
     def _on_subagent_text_attributed(self, event_type: str, data: dict[str, Any]) -> None:
         client = cast("AcpClient", self)
         if not client._out_of_turn.open:
@@ -668,6 +697,23 @@ class AcpTurnContinuityMixin:
             persist_record=client._on_untracked_turn,
             persist=persist,
         )
+
+
+def flush_superseded_out_of_turn(owner: Any) -> None:
+    """Synchronously flush any open out-of-turn bracket before reserving a new turn index."""
+    if owner is None:
+        return
+    driver = getattr(owner, "driver", None)
+    client = getattr(driver, "acp_client", None) if driver is not None else getattr(owner, "client", None)
+    if client is None:
+        client = owner
+    cancel_ooo = getattr(client, "_cancel_out_of_turn", None)
+    if callable(cancel_ooo):
+        import inspect
+
+        maybe = cancel_ooo()
+        if inspect.iscoroutine(maybe):
+            maybe.close()
 
 
 def bind_legacy_untracked_recorder(db: Any, session: Any, client: _T) -> _T:
@@ -758,7 +804,12 @@ def persist_untracked_turn_v2(
     ensure_session_row: Callable[[Any], None] | None = None,
 ) -> int | None:
     """Reserve a ``core_v2`` turn index and persist the settled untracked turn row."""
-    if registry is None or not session_id:
+    if (
+        registry is None
+        or not session_id
+        or legacy_db is None
+        or getattr(legacy_db, "read_only", False)
+    ):
         return None
     try:
         turn_index, _ = registry.allocate_turn_index(
@@ -773,8 +824,6 @@ def persist_untracked_turn_v2(
             exc_info=True,
         )
         return None
-    if legacy_db is None or getattr(legacy_db, "read_only", False):
-        return int(turn_index)
     try:
         if ensure_session_row is not None:
             ensure_session_row(legacy_db)

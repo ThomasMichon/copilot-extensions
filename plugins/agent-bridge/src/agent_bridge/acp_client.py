@@ -344,6 +344,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             self._emit, lambda: not (self._loading_session and self._suppress_replay),
             lambda: self._acp_session_id,
             on_root_idle=self._on_root_native_idle,
+            on_subagent_tool=self._on_subagent_tool_attributed,
         )
         self._prompt_error: str | None = None
         self._stop_reason: str | None = None
@@ -850,10 +851,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             self._tool_calls[update.tool_call_id] = tc
             self._activity.pending_tool_starts[tc.tool_call_id] = (tc.title, raw_input)
             sub_fields = self._subagent_attr.tool_call_fields(update)
-            if (
-                not self._prompt_in_flight and not self._loading_session and not sub_fields
-                and (self._out_of_turn.open or self._subagent_attr.native_turn_active)
-            ):
+            if not self._prompt_in_flight and not self._loading_session and not sub_fields:
                 self._out_of_turn.note_tool_start(
                     tc.tool_call_id, title=tc.title, kind=tc.kind, status=tc.status,
                     raw_input=raw_input, emit=self._emit, on_fire=self._on_out_of_turn_timer,
@@ -909,10 +907,13 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
                     progress_raw_input if progress_raw_input is not None else prev_in,
                 )
             raw_output = getattr(update, "raw_output", None) if terminal else None
+            had_pending_root_tool = update.tool_call_id in self._activity.pending_tool_starts
             sub_fields = self._subagent_attr.tool_call_fields(update, settled=terminal)
-            if (
-                not self._prompt_in_flight and not self._loading_session and not sub_fields
-                and (self._out_of_turn.open or self._subagent_attr.native_turn_active)
+            if sub_fields:
+                self._out_of_turn.remove_tool(update.tool_call_id)
+            elif (
+                not self._prompt_in_flight and not self._loading_session
+                and (self._out_of_turn.open or self._subagent_attr.native_turn_active or had_pending_root_tool)
             ):
                 self._out_of_turn.note_tool_progress(
                     update.tool_call_id, status=status, terminal=terminal,
