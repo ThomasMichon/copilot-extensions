@@ -665,7 +665,7 @@ class _SessionHostConnectionMixin(
             return
         from .session_host.endpoints import (
             forward_from_endpoint,
-            prewarm_codespace_endpoint_env,
+            prepare_endpoint_for_connect,
             refresh_forward_endpoint_env,
         )
 
@@ -685,10 +685,10 @@ class _SessionHostConnectionMixin(
                 # never refreshed for it. A new forward is admitted at publish.
                 self._fence_launch(sid, rec)
                 fwd = existing
-                await refresh_forward_endpoint_env(existing, source)
+                source = await refresh_forward_endpoint_env(existing, source)
                 local_port = await existing.refresh()
             else:
-                await prewarm_codespace_endpoint_env(source)
+                source = await prepare_endpoint_for_connect(source)
                 fwd = forward_from_endpoint(source)
                 try:
                     local_port = await fwd.establish()
@@ -697,7 +697,7 @@ class _SessionHostConnectionMixin(
                     # cutting the graceful cancel short kills it instead.
                     await self._stop_launch_handles(sid, fwd, ())
                     raise
-            await self._commit_forward(rec, endpoint, fwd, local_port, new=existing is None)
+            await self._commit_forward(rec, endpoint if mesh else source, fwd, local_port, new=existing is None)
             relay_source = {**source, "local_port": local_port} if mesh else rec.endpoint
             if refresh_relays:
                 await self._replace_relays_from_endpoint(
@@ -735,6 +735,7 @@ class _SessionHostConnectionMixin(
 
         unchanged = (
             getattr(rec, "port", None) == local_port and endpoint.get("local_port") == local_port
+            and (getattr(rec, "endpoint", None) or {}).get("ssh") == endpoint.get("ssh")
         )
         updated = {**endpoint, "local_port": local_port}
         if is_dataclass(rec) and not isinstance(rec, type):
@@ -789,12 +790,9 @@ class _SessionHostConnectionMixin(
         self = cast("SessionManager", self)
         from .relay_state import get_live_relay_port
         from .session_host.endpoints import (
-            CredentialRelayReadinessError,
-            endpoint_serving_probe_factory,
-            prewarm_codespace_endpoint_env,
-            relay_forwards_from_endpoint,
-            relay_ports_from_reverse_forwards,
-            wait_for_relay_serving,
+            CredentialRelayReadinessError, endpoint_serving_probe_factory,
+            prepare_endpoint_for_connect, relay_forwards_from_endpoint,
+            relay_ports_from_reverse_forwards, wait_for_relay_serving,
         )
 
         def live_relay_port() -> int:
@@ -805,7 +803,7 @@ class _SessionHostConnectionMixin(
 
         redact = endpoint.get("kind") == "ssh"
         await self._stop_relays(session_id)
-        await prewarm_codespace_endpoint_env(endpoint)
+        endpoint = await prepare_endpoint_for_connect(endpoint)
         reverse_forwards = list(endpoint.get("reverse_forwards") or [])
         relays = relay_forwards_from_endpoint(
             endpoint,

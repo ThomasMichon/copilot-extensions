@@ -228,6 +228,15 @@ def _main(argv: list[str] | None = None) -> int:
     host_state.add_argument("--expected-instance", default=None)
     host_state.add_argument("--expected-runtime", default=None)
     host_state.add_argument("--expected-container-id", default=None)
+    host_ssh = sub.add_parser(
+        "session-host-ssh",
+        help="Refresh non-waking SSH broker/config coordinates for a running container",
+    )
+    host_ssh.add_argument("name", help="Container name")
+    host_ssh.add_argument("--expected-instance", default=None)
+    host_ssh.add_argument("--expected-runtime", default=None)
+    host_ssh.add_argument("--expected-container-id-prefix", default=None)
+    host_ssh.add_argument("--host-alias", default=None)
     host_cleanup = sub.add_parser(
         "session-host-cleanup",
         help="Remove one launch-only trusted-container environment file",
@@ -398,6 +407,10 @@ def _dispatch(args: argparse.Namespace) -> int:
             return _cmd_session_host_prepare(args)
         if args.command == "session-host-state":
             return _cmd_session_host_state(args)
+        if args.command == "session-host-ssh":
+            from .session_host_ssh import run as run_session_host_ssh
+
+            return run_session_host_ssh(args, _runtime_drivers(), load_config())
         if args.command == "session-host-cleanup":
             return _cmd_session_host_cleanup(args)
         if args.command == "version":
