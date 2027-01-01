@@ -735,6 +735,8 @@ def _try_incremental_diff(
     if ar.returncode:
         return None
     cd, cf = _parse_tar_entries(bytes(ar.stdout))
+    if any(Path(*PurePosixPath(rp).parts) not in cf for rp in upd):
+        return None
     return pc, pt, cd, cf, dels
 
 

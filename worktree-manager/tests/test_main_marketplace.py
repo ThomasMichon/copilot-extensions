@@ -690,7 +690,7 @@ def test_incremental_sync_rejects_case_collisions_symlink_deletions_and_handles_
     repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
     suite_root = tmp_path / "suite"
     selection = RuntimeSource("main", repo=str(repo))
-    target = main_marketplace.sync_main_marketplace(
+    main_marketplace.sync_main_marketplace(
         ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
     )
 
@@ -711,15 +711,58 @@ def test_incremental_sync_rejects_case_collisions_symlink_deletions_and_handles_
         )
 
     # 2. E2BIG on incremental git archive cleanly falls back to full _git_archive.
+    e2big_injected: list[str] = []
+    full_archive_calls: list[str] = []
+    real_archive = main_marketplace._git_archive
+
     def e2big_git(checkout: Path, args: list[str], **kw: object) -> subprocess.CompletedProcess[object]:
-        if args[:2] == ["archive", "--format=tar"] and len(args) > 5 and args[4] == "--" and "plugins" not in args[5:]:
+        if args[:2] == ["archive", "--format=tar"] and len(args) > 4 and args[3] == "--" and "plugins" not in args[4:]:
+            e2big_injected.append(args[2])
             raise OSError(errno.E2BIG, "Argument list too long")
         return real_run_git(checkout, args, **kw)  # type: ignore[arg-type]
 
+    def traced_archive(co: Path, cm: str, *, deadline: float | None = None) -> bytes:
+        full_archive_calls.append(cm)
+        return real_archive(co, cm, deadline=deadline)
+
     monkeypatch.setattr(main_marketplace, "_run_git", e2big_git)
+    monkeypatch.setattr(main_marketplace, "_git_archive", traced_archive)
     main_marketplace.sync_main_marketplace(
         ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
     )
+    assert e2big_injected == [c2]
+    assert full_archive_calls == [c2]
+    assert json.loads((suite_root / main_marketplace.MAIN_MARKETPLACE_STATE_NAME).read_text(encoding="utf-8"))["commit"] == c2
+
+    # 2b. Partial archive omitting an updated path (e.g. export-ignore) falls back to full _git_archive.
+    monkeypatch.undo()
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
+    )
+    omitted_fallback: list[str] = []
+    import io
+    import tarfile
+
+    empty_buf = io.BytesIO()
+    with tarfile.open(fileobj=empty_buf, mode="w:"):
+        pass
+    empty_tar = empty_buf.getvalue()
+
+    def omitting_git(checkout: Path, args: list[str], **kw: object) -> subprocess.CompletedProcess[object]:
+        if args[:2] == ["archive", "--format=tar"] and len(args) > 4 and args[3] == "--" and "plugins" not in args[4:]:
+            return subprocess.CompletedProcess(args, 0, empty_tar, b"")
+        return real_run_git(checkout, args, **kw)  # type: ignore[arg-type]
+
+    def traced_archive_2(co: Path, cm: str, *, deadline: float | None = None) -> bytes:
+        omitted_fallback.append(cm)
+        return real_archive(co, cm, deadline=deadline)
+
+    monkeypatch.setattr(main_marketplace, "_run_git", omitting_git)
+    monkeypatch.setattr(main_marketplace, "_git_archive", traced_archive_2)
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+    )
+    assert omitted_fallback == [c2]
     assert json.loads((suite_root / main_marketplace.MAIN_MARKETPLACE_STATE_NAME).read_text(encoding="utf-8"))["commit"] == c2
 
     # 3. Incremental deletion refuses to traverse a symlinked/reparse ancestor.
