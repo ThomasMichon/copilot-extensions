@@ -272,6 +272,16 @@ def _cold_end_write_guard(app: FastAPI, manager: SessionManager, owner: Endpoint
     return guard
 
 
+def exact_end_reattach_options(
+    app: FastAPI, manager: SessionManager, owner: Endpoint | None,
+) -> dict[str, EndRecoveryWriteGuard]:
+    from .core_v2.facade import CoreV2SessionFacade
+
+    if owner is not None and isinstance(manager, CoreV2SessionFacade):
+        return {"exact_end_write_guard": _cold_end_write_guard(app, manager, owner)}
+    return {}
+
+
 async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, owner: Endpoint) -> bool | None:
     """Revisit retirement recovery after proving the active owner and predecessor state."""
     from .core_v2.end_startup import recover_startup_end_fences

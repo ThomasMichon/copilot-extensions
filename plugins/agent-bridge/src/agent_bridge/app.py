@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from . import telemetry
 from .app_agent_roster import start_agent_roster_cache, stop_agent_roster_cache
 from .app_lifecycle import lifespan, start_credential_relay as _start_credential_relay
-from .app_supersession import release_own_host_claims, retire_previous_daemon, source_self_retire_ready
+from .app_supersession import exact_end_reattach_options, release_own_host_claims, retire_previous_daemon, source_self_retire_ready
 from .app_supersession import (
     owns_generation as _owns_generation, recover_owned_cold as _recover_owned_cold,
     same_daemon as _same_daemon, self_retire_settings as _self_retire_settings,
@@ -286,25 +286,24 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.cold_recovery_ready = previous_endpoint is None and not independent_source
     app.state.relay_predecessor = previous_endpoint
     app.state.cold_predecessor = None
-    # Reattach to any Session Hosts that survived a prior frontend restart
-    # (goal 3), instead of leaving those sessions STOPPED. Best-effort and, per
-    # its own contract, it MUST NOT block daemon startup -- yet awaiting it here
-    # did: a *slow* far-side authority recovery (an unreachable remote venue can
-    # stall reattach for the whole remote-recovery budget, ~30s) delayed serving
-    # and could push startup past the self-watchdog grace (#166), triggering a
-    # reap/restart flap and a stale active.json (dotfiles #1932 / the upstream
-    # flapping report). Run it as a background task so the daemon serves
-    # immediately; surviving sessions reattach concurrently, moments after
-    # startup. The task is cancelled on shutdown.
+    # Keep slow Host recovery off the readiness/watchdog path.
     async def _reattach_session_hosts_bg() -> None:
+        from .core_v2.facade import CoreV2SessionFacade
+
         if getattr(app.state, "passive", False):
             return  # passive: ATTACHing would disconnect the old generation
         try:
+            reattach_options = exact_end_reattach_options(app, mgr, published_endpoint)
             if source_published is not None:
                 await source_published.wait()
-            n = await mgr.reattach_session_hosts(
-                recover_cold=app.state.cold_recovery_ready,
-            )
+                reattach_options = app.state.source_exact_end_reattach_options
+            if isinstance(mgr, CoreV2SessionFacade):
+                n = await mgr.reattach_session_hosts(
+                    recover_cold=app.state.cold_recovery_ready,
+                    exact_end_write_guard=reattach_options.get("exact_end_write_guard"),
+                )
+            else:
+                n = await mgr.reattach_session_hosts(recover_cold=app.state.cold_recovery_ready)
             if n:
                 logging.getLogger("agent-bridge").info(
                     "Reattached %d session(s) to surviving Session Hosts", n)

@@ -14,6 +14,8 @@ from .legacy_inflight import in_flight_legacy_session_ids, refresh_legacy_drain_
 from .session_view import deserialize_spawn_target
 
 if TYPE_CHECKING:
+    from agent_bridge.db_end_retirement import EndRecoveryWriteGuard
+
     from .facade import CoreV2SessionFacade
 
 log = logging.getLogger("agent-bridge.core-v2.facade")
@@ -543,6 +545,7 @@ class _FacadeOpsMixin:
         claim_hosts: bool = True,
         recover_cold: bool = True,
         recover_exact_ends: bool = False,
+        exact_end_write_guard: EndRecoveryWriteGuard | None = None,
     ) -> int:
         """Passively rediscover/reattach persisted ``core_v2`` sessions plus legacy hosts."""
         facade = cast("CoreV2SessionFacade", self)
@@ -557,6 +560,7 @@ class _FacadeOpsMixin:
         reattached = await reattach_startup_v2(
             facade, remaining=lambda: deadline - _monotonic(), claim_hosts=claim_hosts,
             recover_exact_ends=recover_cold or recover_exact_ends,
+            exact_end_write_guard=exact_end_write_guard,
         )
 
         legacy_reattach = getattr(facade._legacy, "reattach_session_hosts", None)

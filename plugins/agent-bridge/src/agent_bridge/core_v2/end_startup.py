@@ -15,7 +15,8 @@ from agent_bridge.committed_cleanup import run_held
 from .actor_types import SessionSnapshot, SessionState
 from .end_retirement import deleting_records, end_stop_scope, persist_fence, read_fence, wake_released_end_drains
 from .operations import OperationRecord, OperationStatus, OperationStore
-from .transports import TransportUnavailableError
+from .session_lineage import unresolved_launch_origin
+from .transports import LaunchOriginUnconfirmed, TransportUnavailableError
 
 if TYPE_CHECKING:
     from agent_bridge.db import Database
@@ -30,6 +31,7 @@ log = logging.getLogger("agent-bridge.core-v2.resume")
 async def reattach_startup_v2(
     facade: CoreV2SessionFacade, *, remaining: Callable[[], float], claim_hosts: bool,
     recover_exact_ends: bool,
+    exact_end_write_guard: EndRecoveryWriteGuard | None = None,
 ) -> int:
     from agent_bridge.placement_resume import v2_resume_placement_guard
     from .adopted_reconcile import (
@@ -95,7 +97,9 @@ async def reattach_startup_v2(
                     facade._event_log_for(sid).append("host_child_retired", {"reason": "host_absent"})
                     facade._reattach_pending.discard(sid)
                     facade._adopted_hosts.discard(sid)
-                return False
+                if unresolved_launch_origin(facade._registry, sid) is not None:
+                    raise LaunchOriginUnconfirmed("launch-origin-unconfirmed")
+                raise TransportUnavailableError("session-host-not-reattached")
             driver = actor.driver
             acp_sid, _ = await complete_reattached_host_adoption(
                 facade, sid, actor, checked.acp_session_id, timeout=remaining(), expected_stop_seq=stop_seqs[sid],
@@ -113,7 +117,9 @@ async def reattach_startup_v2(
             if checked.exact_end_phase is not None or sid in preparations:
                 if not claim_hosts or not recover_exact_ends:
                     return False
-                if await wait_startup_end_record(facade, checked, timeout=min(1.0, remaining())) is None:
+                if await wait_startup_end_record(
+                    facade, checked, timeout=min(1.0, remaining()), write_guard=exact_end_write_guard,
+                ) is None:
                     return False
                 if (checked := fresh(checked)) is None:
                     return False

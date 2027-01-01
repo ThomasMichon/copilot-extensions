@@ -3103,7 +3103,7 @@ async def test_ordinary_active_owner_revisits_split_deletion_without_attaching(
 
     from fastapi import FastAPI
     from zdd import diagnostics, process_exit, routing
-    from agent_bridge import app as bridge_app, cold_outages
+    from agent_bridge import app_supersession, cold_outages
 
     transport = _FakeTransport()
     sid = "legacy-delete-committed"
@@ -3165,17 +3165,17 @@ async def test_ordinary_active_owner_revisits_split_deletion_without_attaching(
         app.state.cold_predecessor = previous
         app.state.cold_recovery_ready = not has_predecessor
         if has_predecessor:
-            await bridge_app._recover_owned_cold(app, successor)
+            await app_supersession.recover_owned_cold(app, successor)
             assert after._require_record(sid).exact_end_phase == "deleting"
         if independent_source or not has_predecessor:
             monkeypatch.setattr(
                 after._registry, "list_all", Mock(side_effect=AssertionError("split cleanup scanned all records")),
             )
         exited = True
-        await bridge_app._recover_owned_cold(app, successor)
+        await app_supersession.recover_owned_cold(app, successor)
         if defer_first:
             assert after._require_record(sid).exact_end_phase == "deleting"
-            await bridge_app._recover_owned_cold(app, successor)
+            await app_supersession.recover_owned_cold(app, successor)
         assert after._registry.is_ended(sid)
         if independent_source:
             assert after._require_record(uncommitted).exact_end_phase == "deleting"
@@ -3194,7 +3194,7 @@ async def test_demoted_daemon_does_not_run_cold_recovery_after_route_changes(
 ) -> None:
     from fastapi import FastAPI
     from zdd import diagnostics, process_exit, routing
-    from agent_bridge import app as bridge_app, cold_outages
+    from agent_bridge import app_supersession, cold_outages
     from agent_bridge.core_v2 import end_startup
 
     facade, db = reopen_facade(_FakeTransport())
@@ -3233,7 +3233,7 @@ async def test_demoted_daemon_does_not_run_cold_recovery_after_route_changes(
     app.state.session_manager = facade
     app.state.cold_predecessor = first
     try:
-        assert await bridge_app._recover_owned_cold(app, owner, predecessor_exited=True) == 0
+        assert await app_supersession.recover_owned_cold(app, owner, predecessor_exited=True) == 0
         assert changed
         recover.assert_not_awaited()
     finally:
@@ -3249,7 +3249,7 @@ async def test_post_exit_recovery_refuses_shared_writes_after_waiting_through_de
 ) -> None:
     from fastapi import FastAPI
     from zdd import diagnostics, process_exit, routing
-    from agent_bridge import app as bridge_app, cold_outages
+    from agent_bridge import app_supersession, cold_outages
 
     transport = _FakeTransport()
     facade, db = reopen_facade(transport)
@@ -3289,7 +3289,7 @@ async def test_post_exit_recovery_refuses_shared_writes_after_waiting_through_de
                 return await acquire()
 
             monkeypatch.setattr(lock, "acquire", waiting)
-            running = asyncio.create_task(bridge_app._recover_owned_cold(app, owner, predecessor_exited=True))
+            running = asyncio.create_task(app_supersession.recover_owned_cold(app, owner, predecessor_exited=True))
             await asyncio.wait_for(entered.wait(), 2)
             routing.publish_active(route, bind="127.0.0.1", port=31002, pid=302, process_start_time="302")
         assert await running == 0
@@ -3304,12 +3304,83 @@ async def test_post_exit_recovery_refuses_shared_writes_after_waiting_through_de
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("demoted", [False, True])
+async def test_source_start_rechecks_owner_after_waiting_for_retirement(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, demoted: bool,
+) -> None:
+    from fastapi import FastAPI
+    from zdd import diagnostics, routing
+    from agent_bridge import app as bridge_app, lifecycle_hooks, runtime_version, source_start
+    from agent_bridge import relay_recovery
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "source-reattach-retirement"
+    route = tmp_path / "routing"
+    route.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(route))
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    first = routing.publish_active(route, bind="127.0.0.1", port=31000, pid=300, process_start_time="300")
+    owner, _ = routing.publish_active_with_previous(
+        route, bind="127.0.0.1", port=31001, pid=301, process_start_time="301", demote_existing=True,
+    )
+    monkeypatch.setattr(source_start, "_check_selection", Mock())
+    monkeypatch.setattr(source_start, "_publish_selected_route", Mock(return_value=(owner, first)))
+    monkeypatch.setattr(lifecycle_hooks, "record_start", Mock())
+    monkeypatch.setattr(runtime_version, "record_startup_version", Mock())
+    monkeypatch.setattr(relay_recovery, "adopt_relay_after_exit", AsyncMock())
+
+    async def verified_exit(app: Any, *_args: Any, **_kwargs: Any) -> None:
+        app.state.cold_recovery_ready = True
+
+    monkeypatch.setattr(bridge_app, "_retire_previous_daemon", verified_exit)
+    app = FastAPI()
+    app.state.ready = True
+    app.state.shutting_down = False
+    app.state.session_manager = facade
+    app.state.bound_port = owner.port
+    app.state.config = SimpleNamespace(bind="127.0.0.1", db_path=str(tmp_path / "bridge.db"))
+    app.state.uvicorn_server = SimpleNamespace(started=True, should_exit=False)
+    running: asyncio.Task[None] | None = None
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        persist_fence(facade._registry, sid, "deleting")
+        db.delete_session(sid, release_ownership=True)
+        assert db.get_session(sid) is None
+        lock = facade._turn_lock_for(sid)
+        async with lock:
+            entered = asyncio.Event()
+            acquire = lock.acquire
+
+            async def waiting() -> bool:
+                entered.set()
+                return await acquire()
+
+            monkeypatch.setattr(lock, "acquire", waiting)
+            running = asyncio.create_task(source_start.complete_source_start(app, asyncio.Event(), None))
+            await asyncio.wait_for(entered.wait(), 2)
+            if demoted:
+                routing.publish_active(route, bind="127.0.0.1", port=31002, pid=302, process_start_time="302")
+        await running
+        assert facade._registry.is_ended(sid) is not demoted
+        if demoted:
+            assert facade._require_record(sid).exact_end_phase == "deleting"
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
+    finally:
+        if running is not None:
+            await asyncio.gather(running, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_cold_recovery_cannot_begin_second_resume_after_demotion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fastapi import FastAPI
     from zdd import diagnostics, routing
-    from agent_bridge import app as bridge_app, cold_outages
+    from agent_bridge import app_supersession, cold_outages
 
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
@@ -3335,7 +3406,7 @@ async def test_cold_recovery_cannot_begin_second_resume_after_demotion(
     app = FastAPI()
     app.state.ready = True
     app.state.session_manager = manager
-    assert await bridge_app._recover_owned_cold(app, owner, predecessor_exited=True) == 1
+    assert await app_supersession.recover_owned_cold(app, owner, predecessor_exited=True) == 1
     assert calls == ["first"] and not manager.is_draining
 
 
@@ -3534,6 +3605,39 @@ async def test_heartbeat_reconciles_startup_turns_before_retrying_blocked_attach
         assert transport.launch_calls == 1
     finally:
         await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_absent_startup_reattach_rolls_back_unbound_local_placement(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    sid, worktree = "unbound-local-startup", "reattach-placement"
+
+    class AbsentHost(_FakeTransport):
+        scans = 0
+
+        async def list_registrations(self, session_id: str | None = None) -> list[HostRegistration]:
+            assert session_id == sid and db.get_worktree_ownership(worktree) is not None
+            self.scans += 1
+            return []
+
+    transport = AbsentHost()
+    facade, db = reopen_facade(transport)
+    try:
+        facade._registry.upsert(
+            session_id=sid, venue_id=transport.venue_id, cwd=str(tmp_path), secret_hex="00" * 32,
+            state=SessionState.STOPPED,
+            metadata={"target": {"type": "local", "cwd": str(tmp_path), "worktree_id": worktree}},
+        )
+        assert await facade.reattach_session_hosts() == 0
+        assert transport.scans == 1 and transport.launch_calls == 0
+        assert db.get_worktree_ownership(worktree) is None
+        row = db.get_session(sid)
+        assert row is not None and row["status"] == "stopped"
+    finally:
+        await facade.shutdown_core_v2()
         db.close()
 
 

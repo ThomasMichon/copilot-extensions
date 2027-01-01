@@ -66,6 +66,7 @@ async def complete_source_start(
     from . import __version__, lifecycle_hooks
     from .app import _retire_previous_daemon
     from .app_lifecycle import settled_thread_call
+    from .app_supersession import exact_end_reattach_options
     from .config import config_dir
     from .elevated import is_subdaemon
     from .install_paths import install_dir
@@ -106,6 +107,8 @@ async def complete_source_start(
         )
         app.state.cold_recovery_ready = previous is None
         app.state.cold_predecessor = previous
+        reattach_options = exact_end_reattach_options(app, app.state.session_manager, current)
+        app.state.source_exact_end_reattach_options = reattach_options
         published.set()
         if previous is not None:
             await _retire_previous_daemon(
@@ -120,7 +123,7 @@ async def complete_source_start(
             if app.state.cold_recovery_ready and not app.state.shutting_down:
                 try:
                     await app.state.session_manager.reattach_session_hosts(
-                        recover_cold=False, recover_exact_ends=True,
+                        recover_cold=False, recover_exact_ends=True, **reattach_options,
                     )
                 except Exception:
                     log.warning("Post-retirement Session Host reattach deferred", exc_info=True)

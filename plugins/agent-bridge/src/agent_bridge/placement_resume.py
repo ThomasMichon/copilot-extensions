@@ -561,7 +561,10 @@ class _ResumePlacementGuard:
             return False
         if isinstance(exc, (_asyncio.CancelledError, LaunchOriginUnconfirmed)):
             return True
-        if getattr(actor, "driver", None) is not None or getattr(actor, "reattached_host", False):
+        if (
+            getattr(actor, "driver", None) is not None or getattr(actor, "reattached_host", False)
+            or getattr(actor, "_unclosed_reconnects", None)
+        ):
             return True
         snap_fn = getattr(actor, "snapshot", None)
         if callable(snap_fn):

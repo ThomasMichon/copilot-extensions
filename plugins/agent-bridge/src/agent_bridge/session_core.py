@@ -437,28 +437,20 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         *,
         settle_timeout: float | None = None,
         exclude_session_id: str | None = None,
+        gate_revision: int | None = None,
     ) -> dict[str, Any]:
         """Prepare in-flight turns for a frontend redeploy / cutover / shutdown.
 
-        **Default (detach-only, the dotfiles#1661 invariant).** A frontend
-        restart is a *transport* event, not an explicit host-agent cancel, so
-        this does **not** touch the remote agent's turn. The Session Host keeps
-        running the child and buffers its frames ("tmux for the agent"), so the
-        restarted frontend reattaches and the SAME in-flight turn continues with
-        no gap and no re-run. Cancelling the remote task is reserved for explicit
-        host actions (``interrupt_turn`` / an explicit stop).
-
-        **Legacy (opt-in, ``cancel_turns_on_redeploy=True``).** Restores the old
-        behavior: inject an ACP ``session/cancel`` into every RUNNING turn
-        (except ``exclude_session_id`` -- e.g. the agent updating its own
-        bridge), flag each host-backed session ``resume_on_reattach`` so the
-        restarted frontend sends a single "Resume", and wait up to the settle
-        budget for the cancelled turns to stop.
-
-        Returns a summary (``mode`` is ``"detach-only"`` or ``"cancel"``).
+        By default, the Host keeps its turn running and buffers frames for the
+        successor. Explicit ``cancel_turns_on_redeploy`` instead cancels active
+        turns (except the excluded session), flags them for resume on reattach,
+        and waits up to the settle budget while the original drain gate holds.
         """
         self = cast("SessionManager", self)
         import asyncio as _asyncio
+
+        def cancellation_current() -> bool:
+            return gate_revision is None or self.ordinary_drain_gate_matches(gate_revision)
 
         targets = [
             sid for sid, s in self._sessions.items()
@@ -485,12 +477,16 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                   if settle_timeout is None else settle_timeout)
         cancelled: list[str] = []
         for sid in targets:
+            if not cancellation_current():
+                return drain_gate_changed()
             session = self._sessions.get(sid)
             if session is None or session.client is None:
                 continue
             drop_unsent_turn(session)
             with contextlib.suppress(Exception):
                 await session.client.cancel_prompt(force=True)
+            if not cancellation_current():
+                return drain_gate_changed()
             if self._host_index is not None:
                 with contextlib.suppress(Exception):
                     self._host_index.set_resume_flag(sid, True)
@@ -505,7 +501,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         still = [s for s in cancelled
                  if (self._sessions.get(s) is not None
                      and self._sessions[s].status == SessionStatus.RUNNING)]
-        while still and time.monotonic() < deadline:
+        while still and time.monotonic() < deadline and cancellation_current():
             await _asyncio.sleep(0.5)
             still = [s for s in cancelled
                      if (self._sessions.get(s) is not None
@@ -551,7 +547,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         if not self.ordinary_drain_gate_matches(gate_revision):
             return drain_gate_changed()
         await self.graceful_cancel_for_redeploy(
-            exclude_session_id=exclude_session_id,
+            exclude_session_id=exclude_session_id, gate_revision=gate_revision,
         )
         # Detach-only redeploy (dotfiles#1661): a session backed by a live
         # Session Host is PRESERVED across the restart (its turn keeps running on

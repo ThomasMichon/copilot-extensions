@@ -478,7 +478,9 @@ def test_deploy_records_post_cutover_relay_outcome_without_rollback(
     monkeypatch.setattr(cli, "_reconcile_service_marker", lambda *_: None)
     output: list[dict[str, Any]] = []
     monkeypatch.setattr(cli, "_json_out", output.append)
-    monkeypatch.setattr(config, "load_config", lambda: SimpleNamespace(bind="127.0.0.1"))
+    monkeypatch.setattr(config, "load_config", lambda: ServiceConfig(
+        bind="127.0.0.1", db_path=str(tmp_path / "bridge.db"),
+    ))
     monkeypatch.setattr(config, "load_or_create_auth_token", lambda: "fixture")
     monkeypatch.setattr(breadcrumb, "recover_stale_cutover", lambda *_a, **_kw: {})
     result = cutover.CutoverResult(ok=True, committed=True, new_port=endpoint.port)
@@ -537,7 +539,9 @@ def test_deploy_retries_unverified_initial_health_and_stays_degraded_if_unconfir
     monkeypatch.setattr(cli, "_reconcile_service_marker", lambda *_: None)
     output: list[dict[str, Any]] = []
     monkeypatch.setattr(cli, "_json_out", output.append)
-    monkeypatch.setattr(config, "load_config", lambda: SimpleNamespace(bind="127.0.0.1"))
+    monkeypatch.setattr(config, "load_config", lambda: ServiceConfig(
+        bind="127.0.0.1", db_path=str(tmp_path / "bridge.db"),
+    ))
     monkeypatch.setattr(config, "load_or_create_auth_token", lambda: "fixture")
     monkeypatch.setattr(breadcrumb, "recover_stale_cutover", lambda *_a, **_kw: {})
     result = cutover.CutoverResult(ok=True, committed=True, new_port=endpoint.port)
@@ -766,7 +770,9 @@ def test_deploy_marks_degraded_when_post_cutover_route_is_absent(
     monkeypatch.setattr(cli, "_reconcile_service_marker", lambda *_: None)
     output: list[dict[str, Any]] = []
     monkeypatch.setattr(cli, "_json_out", output.append)
-    monkeypatch.setattr(config, "load_config", lambda: SimpleNamespace(bind="127.0.0.1"))
+    monkeypatch.setattr(config, "load_config", lambda: ServiceConfig(
+        bind="127.0.0.1", db_path=str(tmp_path / "bridge.db"),
+    ))
     monkeypatch.setattr(config, "load_or_create_auth_token", lambda: "fixture")
     monkeypatch.setattr(breadcrumb, "recover_stale_cutover", lambda *_a, **_kw: {})
     result = cutover.CutoverResult(ok=True, committed=True, new_port=41002)
