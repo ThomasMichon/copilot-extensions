@@ -12,7 +12,7 @@ import pytest
 from agent_containers import container_shims
 
 
-def test_git_credential_environment_is_launch_scoped_and_authoritative():
+def test_git_credential_environment_is_launch_scoped_and_authoritative() -> None:
     assert container_shims.git_credential_environment() == {
         "GIT_CONFIG_COUNT": "2",
         "GIT_CONFIG_KEY_0": "credential.helper",
@@ -23,7 +23,7 @@ def test_git_credential_environment_is_launch_scoped_and_authoritative():
     }
 
 
-def test_relay_client_serves_github_from_launch_token(tmp_path):
+def test_relay_client_serves_github_from_launch_token(tmp_path: Path) -> None:
     client = tmp_path / "credential-relay-client.py"
     client.write_text(container_shims.RELAY_CLIENT, encoding="utf-8")
     token = "test-" + "github-token"
@@ -43,8 +43,8 @@ def test_relay_client_serves_github_from_launch_token(tmp_path):
     assert fields["password"] == token
 
 
-def test_deploy_includes_git_credential_helper_by_default(monkeypatch):
-    written = []
+def test_deploy_includes_git_credential_helper_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    written: list[str] = []
     monkeypatch.setattr(
         container_shims,
         "_docker_write",
@@ -58,7 +58,7 @@ def test_deploy_includes_git_credential_helper_by_default(monkeypatch):
     assert container_shims.ADO_HELPER_PATH in written
 
 
-def test_ensure_agent_worktrees_is_noop_when_already_ready(monkeypatch):
+def test_ensure_agent_worktrees_is_noop_when_already_ready(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(container_shims, "_agent_worktrees_ready", lambda *a, **k: True)
     monkeypatch.setattr(
         container_shims, "_agent_worktrees_payload_ready", lambda *a, **k: True
@@ -78,7 +78,7 @@ def test_ensure_agent_worktrees_is_noop_when_already_ready(monkeypatch):
     container_shims.ensure_agent_worktrees("repo-1", user="vscode")
 
 
-def test_agent_worktrees_ready_requires_the_launch_script_too(monkeypatch):
+def test_agent_worktrees_ready_requires_the_launch_script_too(monkeypatch: pytest.MonkeyPatch) -> None:
     # A live-confirmed bug: `agent-worktrees --version` succeeding is NOT
     # sufficient -- the lean `install.sh provision` mode deploys only the CLI,
     # never `scripts/launch-command.sh`, which `embody`'s own detached-launch
@@ -87,16 +87,15 @@ def test_agent_worktrees_ready_requires_the_launch_script_too(monkeypatch):
     exec_calls: list[str] = []
     exists_checks: list[str] = []
 
-    monkeypatch.setattr(
-        container_shims,
-        "_docker_exec",
-        lambda container, command, *, user, env=None, timeout=30.0: (
-            exec_calls.append(command)
-            or types.SimpleNamespace(returncode=0, stdout="", stderr="")
-        ),
-    )
+    def fake_exec(
+        container: str, command: str, *, user: str, env: dict[str, str] | None = None, timeout: float = 30.0,
+    ) -> types.SimpleNamespace:
+        exec_calls.append(command)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    def fake_exists(container, path, *, user="0", timeout=30.0):
+    monkeypatch.setattr(container_shims, "_docker_exec", fake_exec)
+
+    def fake_exists(container: str, path: str, *, user: str = "0", timeout: float = 30.0) -> bool:
         exists_checks.append(path)
         return "launch-command.sh" in path
 
@@ -109,11 +108,12 @@ def test_agent_worktrees_ready_requires_the_launch_script_too(monkeypatch):
     assert "/home/vscode/.agent-worktrees/scripts/launch-command.sh" in exists_checks
 
 
-def test_agent_worktrees_ready_false_when_launch_script_missing():
-    exists_calls: list[str] = []
+def test_agent_worktrees_ready_false_when_launch_script_missing() -> None:
+    exists_calls: list[tuple[object, ...]] = []
 
-    class _Container:
-        pass
+    def fake_exists(*args: object, **kwargs: object) -> bool:
+        exists_calls.append(args)
+        return False
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(
@@ -121,11 +121,7 @@ def test_agent_worktrees_ready_false_when_launch_script_missing():
             "_docker_exec",
             lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="", stderr=""),
         )
-        mp.setattr(
-            container_shims,
-            "_docker_exists",
-            lambda *a, **k: exists_calls.append(a) or False,
-        )
+        mp.setattr(container_shims, "_docker_exists", fake_exists)
         ready = container_shims._agent_worktrees_ready(
             "repo-1", user="vscode", home="/home/vscode",
         )
@@ -134,8 +130,8 @@ def test_agent_worktrees_ready_false_when_launch_script_missing():
 
 
 def test_ensure_agent_worktrees_persists_local_payload_and_external_uv_sources(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     repo_root = tmp_path / "repo"
     payload_root = repo_root / "plugins" / "agent-worktrees"
     libs_root = repo_root / "libs"
@@ -160,19 +156,18 @@ agent-procutil = { path = "libs/agent-procutil" }
     cp_calls: list[tuple[Path, str]] = []
     wrappers: list[tuple[str, str | None]] = []
 
+    def fake_exec(
+        container: str, command: str, *, user: str, env: dict[str, str] | None = None, timeout: float = 30.0,
+    ) -> types.SimpleNamespace:
+        exec_calls.append((user, command))
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
     monkeypatch.setattr(container_shims, "_agent_worktrees_payload_root", lambda: payload_root)
     monkeypatch.setattr(container_shims, "_agent_worktrees_ready", lambda *a, **k: next(ready))
     monkeypatch.setattr(container_shims, "_container_home", lambda *a, **k: "/home/vscode")
     monkeypatch.setattr(container_shims, "_docker_exists", lambda *a, **k: False)
     monkeypatch.setattr(container_shims, "_host_uv_index", lambda: "https://feed/simple/")
-    monkeypatch.setattr(
-        container_shims,
-        "_docker_exec",
-        lambda container, command, *, user, env=None, timeout=30.0: (
-            exec_calls.append((user, command))
-            or types.SimpleNamespace(returncode=0, stdout="", stderr="")
-        ),
-    )
+    monkeypatch.setattr(container_shims, "_docker_exec", fake_exec)
     monkeypatch.setattr(
         container_shims,
         "_docker_cp",
@@ -206,8 +201,8 @@ agent-procutil = { path = "libs/agent-procutil" }
     assert any(".payload-sync-complete" in command for _, command in exec_calls)
 
 
-def test_ensure_agent_worktrees_surfaces_install_failures(monkeypatch):
-    exec_calls = []
+def test_ensure_agent_worktrees_surfaces_install_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    exec_calls: list[str] = []
 
     monkeypatch.setattr(
         container_shims,
@@ -227,7 +222,9 @@ def test_ensure_agent_worktrees_surfaces_install_failures(monkeypatch):
 
     monkeypatch.setattr(container_shims, "_host_uv_index", lambda: "https://feed/simple/")
 
-    def fake_exec(container, command, *, user, env=None, timeout=30.0):
+    def fake_exec(
+        container: str, command: str, *, user: str, env: dict[str, str] | None = None, timeout: float = 30.0,
+    ) -> types.SimpleNamespace:
         exec_calls.append(command)
         if "bash scripts/install.sh install" in command:
             return types.SimpleNamespace(returncode=23, stdout="", stderr="network down")
@@ -244,10 +241,18 @@ def test_ensure_agent_worktrees_surfaces_install_failures(monkeypatch):
     )
 
 
-def test_ensure_agent_worktrees_repairs_old_ready_install_without_reinstall(monkeypatch):
+def test_ensure_agent_worktrees_repairs_old_ready_install_without_reinstall(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     ready = iter([True, True])
     exec_calls: list[str] = []
     wrappers: list[tuple[str, str | None]] = []
+
+    def fake_exec(
+        container: str, command: str, *, user: str, env: dict[str, str] | None = None, timeout: float = 30.0,
+    ) -> types.SimpleNamespace:
+        exec_calls.append(command)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(container_shims, "_agent_worktrees_ready", lambda *a, **k: next(ready))
     monkeypatch.setattr(container_shims, "_agent_worktrees_payload_ready", lambda *a, **k: False)
@@ -268,14 +273,7 @@ def test_ensure_agent_worktrees_repairs_old_ready_install_without_reinstall(monk
         "_deploy_agent_worktrees_wrapper",
         lambda container, payload_root=None: wrappers.append((container, payload_root)),
     )
-    monkeypatch.setattr(
-        container_shims,
-        "_docker_exec",
-        lambda container, command, *, user, env=None, timeout=30.0: (
-            exec_calls.append(command)
-            or types.SimpleNamespace(returncode=0, stdout="", stderr="")
-        ),
-    )
+    monkeypatch.setattr(container_shims, "_docker_exec", fake_exec)
 
     container_shims.ensure_agent_worktrees("repo-1", user="vscode")
 
