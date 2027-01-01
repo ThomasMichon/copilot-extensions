@@ -1,0 +1,9 @@
+{
+  "comment": "Carry owner-selected writer epochs into exact managed supervisor lane launches",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
