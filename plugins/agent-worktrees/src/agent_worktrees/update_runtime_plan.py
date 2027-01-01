@@ -799,31 +799,26 @@ def _run_partitioned_plan(
     return tuple(results[idx] for idx in range(len(entries)))
 
 
-def plan_modules(
-    plugin_dir: Path, platform_name: str, skip_modules: list[str] | None,
-    *, force: bool = False, targets: Mapping[str, _RegisteredPluginTarget] | None = None,
-    force_runtimes: Collection[str] = (),
-    sources: Mapping[str, PreparedRuntimeSource] | None = None,
+def _collect_module_plan_entries(
+    plugin_dir: Path, platform_name: str, skip_modules: list[str] | None, *,
+    force: bool = False, targets: Mapping[str, _RegisteredPluginTarget] | None = None,
+    force_runtimes: Collection[str] = (), sources: Mapping[str, PreparedRuntimeSource] | None = None,
     selected_plugins: Collection[str] = (),
-) -> tuple[RuntimeUpdateStep, ...]:
+) -> tuple[tuple[RuntimeUpdateStep, ...] | None, list[tuple[str, bool, Callable[[], RuntimeUpdateStep]]]]:
     manifest = plugin_dir / "modules.json"
     if not manifest.exists():
-        return ()
+        return (), []
     try:
-        data = json.loads(manifest.read_text())
-        modules = data.get("modules", [])
+        modules = json.loads(manifest.read_text()).get("modules", [])
         if not isinstance(modules, list) or any(
-            not isinstance(mod, dict) or not isinstance(mod.get("name"), str)
-            or not isinstance(mod.get("source", mod["name"]), str)
-            for mod in modules
+            not isinstance(m, dict) or not isinstance(m.get("name"), str) or not isinstance(m.get("source", m["name"]), str)
+            for m in modules
         ):
             raise ValueError("modules must contain named source records")
     except (OSError, ValueError, AttributeError) as error:
-        return (RuntimeUpdateStep(
-            "modules.json", "module_update", plugin_dir, status=f"unreadable: {error}",
-        ),)
+        return (RuntimeUpdateStep("modules.json", "module_update", plugin_dir, status=f"unreadable: {error}"),), []
     if skip_modules is not None and not skip_modules:
-        return ()
+        return (), []
 
     def _plan_one_module(mod: dict[str, Any]) -> RuntimeUpdateStep:
         name = mod["name"]
@@ -833,26 +828,26 @@ def plan_modules(
         if skip_modules and name in skip_modules:
             return RuntimeUpdateStep(name, "module_update", pdir, status="SKIPPED")
         if targets is not None and (target is None or not target.required):
-            return RuntimeUpdateStep(
-                name, "module_update", pdir, status="SKIPPED (inactive inventory)", required=False,
-            )
+            return RuntimeUpdateStep(name, "module_update", pdir, status="SKIPPED (inactive inventory)", required=False)
         with _promoted_scope(target_ctx) as active_override:
             app_source = sources.get(name) if sources is not None else None
             app = _prepared_application(app_source)
             mod_pdir: Path | None = pdir
             live_kind = "inactive"
             if active_override is not None:
-                if _namespaced_cell_active(name):
-                    mod_pdir = reconcile.core_installed_payload_dir(name) or pdir
-                else:
-                    mod_pdir = active_override.plugin_dir(name) or (app.payload if app is not None else None)
+                mod_pdir = (
+                    reconcile.core_installed_payload_dir(name) or pdir
+                    if _namespaced_cell_active(name)
+                    else active_override.plugin_dir(name) or (app.payload if app is not None else None)
+                )
             else:
                 live_kind, live_pdir = _live_directory_lookup(name, target_ctx)
                 if live_kind != "inactive":
-                    if live_kind == "remote" or _namespaced_cell_active(name):
-                        mod_pdir = reconcile.core_installed_payload_dir(name) or pdir
-                    else:
-                        mod_pdir = live_pdir if live_pdir is not None else (app.payload if app is not None else None)
+                    mod_pdir = (
+                        reconcile.core_installed_payload_dir(name) or pdir
+                        if live_kind == "remote" or _namespaced_cell_active(name)
+                        else (live_pdir if live_pdir is not None else (app.payload if app is not None else None))
+                    )
             if mod_pdir is None:
                 missing_status, missing_req = (
                     ("SKIPPED (not in live marketplace)", False) if active_override is None and live_kind == "absent"
@@ -865,129 +860,135 @@ def plan_modules(
                 repository_contexts=target.planning_contexts(name) if target else (),
             )
 
-    selected_mods = [
-        mod for mod in modules
-        if not selected_plugins or mod["name"] in selected_plugins
+    selected_mods = [m for m in modules if not selected_plugins or m["name"] in selected_plugins]
+    return None, [
+        (m["name"], _can_parallelize_plan(m["name"], sources.get(m["name"]) if sources is not None else None), functools.partial(_plan_one_module, m))
+        for m in selected_mods
     ]
-    return _run_partitioned_plan([
-        (
-            _can_parallelize_plan(
-                mod["name"], sources.get(mod["name"]) if sources is not None else None,
-            ),
-            functools.partial(_plan_one_module, mod),
-        )
-        for mod in selected_mods
-    ])
+
+
+def plan_modules(
+    plugin_dir: Path, platform_name: str, skip_modules: list[str] | None, *,
+    force: bool = False, targets: Mapping[str, _RegisteredPluginTarget] | None = None,
+    force_runtimes: Collection[str] = (), sources: Mapping[str, PreparedRuntimeSource] | None = None,
+    selected_plugins: Collection[str] = (),
+) -> tuple[RuntimeUpdateStep, ...]:
+    immediate, entries = _collect_module_plan_entries(
+        plugin_dir, platform_name, skip_modules, force=force, targets=targets,
+        force_runtimes=force_runtimes, sources=sources, selected_plugins=selected_plugins,
+    )
+    return immediate if immediate is not None else _run_partitioned_plan([(ok, fn) for _n, ok, fn in entries])
+
+
+_DEFAULT_PLAN_MODULES = plan_modules
 
 
 def plan_portfolio(
     plugin_dir: Path, platform_name: str, skip_modules: list[str] | None, *,
     force: bool, targets: Mapping[str, _RegisteredPluginTarget],
     force_runtimes: Collection[str], sources: Mapping[str, PreparedRuntimeSource] | None = None,
-    selected_plugins: Collection[str] = (),
-    isolated_engine: bool = False,
+    selected_plugins: Collection[str] = (), isolated_engine: bool = False,
 ) -> tuple[RuntimeUpdateStep | None, tuple[RuntimeUpdateStep, ...], tuple[RuntimeUpdateStep, ...]]:
     """Collect the engine, module and remaining active registered runtime owners."""
     with _promoted_scope(None, inherit_repo=True):
-        engine = plan_engine(
-            plugin_dir, platform_name, force=force or "agent-worktrees" in force_runtimes,
-            source=sources.get("agent-worktrees") if sources is not None else None,
-        ) if not selected_plugins or "agent-worktrees" in selected_plugins else None
-        if (
-            isolated_engine
-            and engine is not None
-            and not engine.blocked
-            and _prepared_application(engine.source) is None
-        ):
-            from .installation_updates import isolated_engine_step
+        want_engine = not selected_plugins or "agent-worktrees" in selected_plugins
 
-            isolate: Callable[[RuntimeUpdateStep], RuntimeUpdateStep] = isolated_engine_step
-            try:
-                engine = isolate(engine)
-            except (OSError, ValueError) as error:
-                engine = dataclasses.replace(engine, status=f"isolated engine update blocked: {error}")
-        modules = () if set(selected_plugins) == {"agent-worktrees"} else plan_modules(
-            plugin_dir, platform_name, skip_modules, force=force,
-            targets=targets, force_runtimes=force_runtimes,
-            sources=sources, selected_plugins=selected_plugins,
-        )
-        excluded = {step.name for step in modules} | {"agent-worktrees"} | set(skip_modules or ())
-        registered_entries = [
-            (
-                _can_parallelize_plan(name, sources.get(name) if sources is not None else None),
-                functools.partial(
-                    plan_registered,
-                    name, platform_name, force=force or name in force_runtimes,
-                    gate_context=target.context,
-                    repository_contexts=target.planning_contexts(name),
-                    source=sources.get(name) if sources is not None else None,
-                ),
+        def _run_engine_plan() -> RuntimeUpdateStep:
+            step = plan_engine(
+                plugin_dir, platform_name, force=force or "agent-worktrees" in force_runtimes,
+                source=sources.get("agent-worktrees") if sources is not None else None,
             )
-            for name, target in sorted(targets.items())
-            if target.required and name not in excluded
-            and not (skip_modules is not None and not skip_modules)
-        ]
-        registered = _run_partitioned_plan(registered_entries)
-        return engine, modules, registered
+            if isolated_engine and not step.blocked and _prepared_application(step.source) is None:
+                from .installation_updates import isolated_engine_step
+                isolate: Callable[[RuntimeUpdateStep], RuntimeUpdateStep] = isolated_engine_step
+                try:
+                    step = isolate(step)
+                except (OSError, ValueError) as error:
+                    step = dataclasses.replace(step, status=f"isolated engine update blocked: {error}")
+            return step
+
+        def _reg_entries(excluded_names: set[str]) -> list[tuple[bool, Callable[[], RuntimeUpdateStep]]]:
+            if skip_modules is not None and not skip_modules:
+                return []
+            return [
+                (
+                    _can_parallelize_plan(name, sources.get(name) if sources is not None else None),
+                    functools.partial(
+                        plan_registered, name, platform_name, force=force or name in force_runtimes,
+                        gate_context=target.context, repository_contexts=target.planning_contexts(name),
+                        source=sources.get(name) if sources is not None else None,
+                    ),
+                )
+                for name, target in sorted(targets.items())
+                if target.required and name not in excluded_names
+            ]
+
+        if plan_modules is _DEFAULT_PLAN_MODULES:
+            immediate_modules, module_entries = (
+                ((), []) if set(selected_plugins) == {"agent-worktrees"}
+                else _collect_module_plan_entries(
+                    plugin_dir, platform_name, skip_modules, force=force, targets=targets,
+                    force_runtimes=force_runtimes, sources=sources, selected_plugins=selected_plugins,
+                )
+            )
+            mod_names = {s.name for s in immediate_modules} if immediate_modules is not None else {n for n, _, _ in module_entries}
+            combined: list[tuple[bool, Callable[[], RuntimeUpdateStep]]] = [
+                *([(_can_parallelize_plan("agent-worktrees", sources.get("agent-worktrees") if sources else None), _run_engine_plan)] if want_engine else []),
+                *((ok, fn) for _, ok, fn in module_entries),
+                *_reg_entries(mod_names | {"agent-worktrees"} | set(skip_modules or ())),
+            ]
+            planned = _run_partitioned_plan(combined)
+            cursor = 1 if want_engine else 0
+            engine = planned[0] if want_engine else None
+            modules = immediate_modules if immediate_modules is not None else planned[cursor:cursor + len(module_entries)]
+            if immediate_modules is None:
+                cursor += len(module_entries)
+            return engine, modules, planned[cursor:]
+
+        engine = _run_engine_plan() if want_engine else None
+        modules = () if set(selected_plugins) == {"agent-worktrees"} else plan_modules(
+            plugin_dir, platform_name, skip_modules, force=force, targets=targets,
+            force_runtimes=force_runtimes, sources=sources, selected_plugins=selected_plugins,
+        )
+        return engine, modules, _run_partitioned_plan(_reg_entries({s.name for s in modules} | {"agent-worktrees"} | set(skip_modules or ())))
 
 
 def plan_engine(
     plugin_dir: Path, platform_name: str, *, force: bool,
     source: PreparedRuntimeSource | None = None, project_root: Path | None = None,
-    check_footprint: bool = True,
-    action: str = "update",
+    check_footprint: bool = True, action: str = "update",
 ) -> RuntimeUpdateStep:
-
-    step = RuntimeUpdateStep("agent-worktrees", "engine_runtime", plugin_dir, eligible=True)
-    step = _select_inputs(step, source, project_root)
+    step = _select_inputs(RuntimeUpdateStep("agent-worktrees", "engine_runtime", plugin_dir, eligible=True), source, project_root)
     if step.status:
         return step
     plugin_dir, root = step.artifact, step.runtime_root
-    environment = dict(step.environment)
-    environment["AGENT_WORKTREES_DEFER_LOCAL_INTEGRATION"] = "1"
+    environment = {**step.environment, "AGENT_WORKTREES_DEFER_LOCAL_INTEGRATION": "1"}
     step = dataclasses.replace(step, environment=environment)
     pver = step.target_version
     try:
         dver = _deployed_version(step)
     except (OSError, ValueError) as error:
         return dataclasses.replace(step, status=f"source deployment receipt invalid: {error}")
-    if (not force and pver and pver == dver
-            and (
-                not check_footprint
-                or (source is not None and source.application is not None)
-                or _runtime_footprint_current(step)
-            )):
+    if (not force and pver and pver == dver and (
+        not check_footprint or (source is not None and source.application is not None) or _runtime_footprint_current(step)
+    )):
         if "COPILOT_EXTENSIONS_CONTEXT" in environment or not reconcile.hook_shims_drifted(plugin_dir):
             return dataclasses.replace(step, status="SKIPPED (current)")
     if action not in {"install", "update", "repair"}:
         raise ValueError("Unsupported native engine installation action")
     if source is not None and source.application is not None:
         return _application_step(step, force=force or action == "repair")
-    if (
-        check_footprint
-        and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None
-        and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new"
-    ):
-        return dataclasses.replace(
-            step, status="application footprint requires prepared application packet (run worktree-manager update)",
-        )
-    prefix = _shell_prefix(
-        plugin_dir, platform_name,
-        prepared=source is not None and source.install_source is not None,
-    )
+    if check_footprint and environment.get("COPILOT_EXTENSIONS_CONTEXT") is None and getattr(reconcile, "install_footprint", lambda: "legacy")() == "new":
+        return dataclasses.replace(step, status="application footprint requires prepared application packet (run worktree-manager update)")
+    prefix = _shell_prefix(plugin_dir, platform_name, prepared=source is not None and source.install_source is not None)
     if isinstance(prefix, str):
         return dataclasses.replace(step, status=prefix)
     shell_prefix, _ = prefix
-    argv = [*shell_prefix, action, "-InstallDir" if platform_name == "windows" else "--install-dir",
-            str(root)]
+    argv = [*shell_prefix, action, "-InstallDir" if platform_name == "windows" else "--install-dir", str(root)]
     if source is not None:
         argv += source.installer_arguments(platform_name)
     try:
-        deadline = max(
-            600, _installer_timeout("update_cli", "agent-worktrees", environment, plugin_dir),
-        )
+        deadline = max(600, _installer_timeout("update_cli", "agent-worktrees", environment, plugin_dir))
     except (OSError, ValueError) as error:
         return dataclasses.replace(step, status=_installer_deadline_status("update_cli", error))
-    return _apply_promoted_command_binding(
-        dataclasses.replace(step, argv=tuple(argv), deadline_s=deadline)
-    )
+    return _apply_promoted_command_binding(dataclasses.replace(step, argv=tuple(argv), deadline_s=deadline))

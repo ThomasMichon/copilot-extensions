@@ -359,3 +359,39 @@ def test_queued_manager_to_worktrees_round_trip_preserves_promoted_footprint_env
     with worktrees_boundary._execution_context(captured):
         assert os.environ["COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"] == override_path
     assert "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT" not in os.environ
+
+
+def test_require_context_reuses_verified_inventory_without_duplicate_engine_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager.engine_toolchain_context import require_context
+
+    monkeypatch.setattr(
+        engine_client, "run_json",
+        lambda *_a, **_k: pytest.fail("require_context must not re-probe inventory when verified_inventory is supplied"),
+    )
+    valid_inventory = {
+        "toolchain_request_context": {
+            "schema": "copilot-extensions.toolchain-request-context",
+            "version": 1,
+        },
+        "promoted_footprint_request_context": {
+            "schema": "copilot-extensions.promoted-footprint-request-context",
+            "version": 1,
+        },
+    }
+    require_context(
+        None, ["update", "--no-manager"], ["selected-engine"],
+        {
+            "COPILOT_EXTENSIONS_TOOLCHAIN_REQUEST": "1",
+            "COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG": "/selected/toolchain.conf",
+            "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT": "/local/promoted",
+        },
+        inventory=valid_inventory,
+    )
+    with pytest.raises(engine_client.EngineError, match="lacks promoted-footprint request context v1"):
+        require_context(
+            None, ["update", "--no-manager"], ["selected-engine"],
+            {"COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT": "/local/promoted"},
+            inventory={"toolchain_request_context": valid_inventory["toolchain_request_context"]},
+        )

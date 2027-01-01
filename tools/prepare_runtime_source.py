@@ -153,17 +153,21 @@ def _private_output_directory(path: Path) -> None:
         owner.mkdir_private(directory)
 
 
-def _archive(source: Path, commit: str, archive: Path, *, deadline: float | None = None) -> None:
+def _archive(
+    source: Path, commit: str, archive: Path, *,
+    deadline: float | None = None, paths: tuple[str, ...] | None = None,
+) -> None:
     from source_preparation_process import procutil_module
 
     archive = archive.absolute()
     _check_ordinary_directory_chain(archive.parent)
     file_owner = procutil_module("_daemon_instance_owner")
     descriptor = file_owner.open_private(archive, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    extra = ("--", *paths) if paths else ()
     with os.fdopen(descriptor, "wb") as output:
         _git(
             source, "-c", "tar.umask=0022", "-c", "core.eol=lf",
-            "archive", "--format=tar", commit, deadline=deadline, output=output,
+            "archive", "--format=tar", commit, *extra, deadline=deadline, output=output,
         )
 
 
@@ -300,23 +304,14 @@ def _extract_archive(
         for member in source:
             _remaining(deadline)
             name = PurePosixPath(member.name)
-            if (
-                name.is_absolute() or ".." in name.parts or not name.parts
-                or "\\" in member.name or ":" in member.name
-            ):
+            if name.is_absolute() or ".." in name.parts or not name.parts or "\\" in member.name or ":" in member.name:
                 raise SourcePreparationError("Source archive contains an unsafe path")
             if not (member.isdir() or member.isfile()):
                 raise SourcePreparationError("Source archive links and special files are unsupported")
             target = destination.joinpath(*name.parts)
             if selected is not None:
-                parents = [
-                    destination.joinpath(*name.parts[:index])
-                    for index in range(1, len(name.parts))
-                ]
-                if (
-                    target in files or any(parent in files for parent in parents)
-                    or member.isfile() and target in directories
-                ):
+                parents = [destination.joinpath(*name.parts[:i]) for i in range(1, len(name.parts))]
+                if target in files or any(p in files for p in parents) or (member.isfile() and target in directories):
                     raise SourcePreparationError("Source archive contains colliding paths")
                 directories.update(parents)
                 (directories if member.isdir() else files).add(target)
@@ -326,15 +321,11 @@ def _extract_archive(
                 target.mkdir(parents=True, exist_ok=True)
             elif member.isfile():
                 if target.parent != previous_parent:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    previous_parent = target.parent
+                    target.parent.mkdir(parents=True, exist_ok=True); previous_parent = target.parent
                 content = source.extractfile(member)
                 if content is None:
                     raise SourcePreparationError("Source archive file has no readable content")
                 with content, target.open("xb") as output:
-                    # The anchored file-pointer grammar starts with "<". Inspect
-                    # the buffered archive bytes before copying, not thousands
-                    # of freshly extracted files through another filesystem open.
                     if file_pointer_candidates is not None and cast(io.BufferedReader, content).peek(1).startswith(b"<"):
                         file_pointer_candidates.append(target)
                     _copy(content, output, deadline=deadline)
@@ -369,35 +360,21 @@ def materialize_consumer(
 ) -> None:
     """Close one consumer through the same native owners, copied or in-place."""
     _remaining(deadline)
-    for metadata in (SOURCE_FILE, "snapshot-provenance.json"):
-        if (destination / metadata).exists() or (destination / metadata).is_symlink():
-            raise SourcePreparationError("Source payload already contains reserved deployment metadata")
-    retired = materializer.find_retired_directory_pointers_in_plugin(destination)
-    if retired:
+    if any((destination / m).exists() or (destination / m).is_symlink() for m in (SOURCE_FILE, "snapshot-provenance.json")):
+        raise SourcePreparationError("Source payload already contains reserved deployment metadata")
+    if materializer.find_retired_directory_pointers_in_plugin(destination):
         raise SourcePreparationError("Source payload contains retired directory vendor pointers")
-    log = materializer.materialize_file_pointers(
-        destination, canonical_root=snapshot, candidates=file_pointer_candidates,
-    )
-    log.extend(materializer.materialize_uv_editable_ref_into(
-        source_consumer_dir=source, dest_consumer_dir=destination, canonical_root=snapshot,
-        dest_root=snapshot if destination.is_relative_to(snapshot) else destination,
-    ))
-    log.extend(materializer.materialize_installer_engine_ref_into(
-        source_consumer_dir=source, dest_consumer_dir=destination, canonical_root=snapshot,
-        dest_root=snapshot if destination.is_relative_to(snapshot) else destination,
-    ))
-    log.extend(materializer.materialize_launch_wrapper_assets_into(
-        source_consumer_dir=source, dest_consumer_dir=destination, canonical_root=snapshot,
-        dest_root=snapshot if destination.is_relative_to(snapshot) else destination,
-        reuse_existing=True,
-    ))
-    log.extend(materializer.materialize_payload_invocation_into(
-        source_consumer_dir=source, dest_consumer_dir=destination, canonical_root=snapshot,
-    ))
-    log.extend(
-        f"SKIP {problem}"
-        for problem in uv_editable_ref.materialized_local_source_problems(destination)
-    )
+    dest_root = snapshot if destination.is_relative_to(snapshot) else destination
+    log = materializer.materialize_file_pointers(destination, canonical_root=snapshot, candidates=file_pointer_candidates)
+    common = {"source_consumer_dir": source, "dest_consumer_dir": destination, "canonical_root": snapshot}
+    for fn, extra in (
+        (materializer.materialize_uv_editable_ref_into, {"dest_root": dest_root}),
+        (materializer.materialize_installer_engine_ref_into, {"dest_root": dest_root}),
+        (materializer.materialize_launch_wrapper_assets_into, {"dest_root": dest_root, "reuse_existing": True}),
+        (materializer.materialize_payload_invocation_into, {}),
+    ):
+        log.extend(fn(**common, **extra))
+    log.extend(f"SKIP {problem}" for problem in uv_editable_ref.materialized_local_source_problems(destination))
     refusals = [entry for entry in log if entry.startswith("SKIP ")]
     _remaining(deadline)
     if refusals:
@@ -410,32 +387,26 @@ def prepare(
 ) -> PreparedSource:
     _remaining(deadline)
     git_command = _git if deadline is None else partial(_git, deadline=deadline)
-    source = source.resolve(strict=True)
-    output = output.resolve()
+    source, output = source.resolve(strict=True), output.resolve()
     if not _PLUGIN.fullmatch(plugin):
         raise SourcePreparationError("Plugin must be one portable plugin identifier")
-    publication_root = (output / plugin).resolve()
-    if output == source or source in output.parents or (
-        publication_root == source or source in publication_root.parents
-    ):
+    pub = (output / plugin).resolve()
+    if output == source or source in output.parents or pub == source or source in pub.parents:
         raise SourcePreparationError("Source preparation output must be outside the checkout")
     head, tree = _admit(source, commit, branch, deadline=deadline)
     if os.name == "nt":
-        # Prefix the existing volume root before creating a long missing path.
-        native_path = cast(Callable[[str], str], getattr(os.path, "_getfinalpathname"))
-        output = Path(native_path(output.anchor)).joinpath(*output.parts[1:])
-    _private_output_directory(output)
-    if os.name == "nt":
-        native_path = cast(Callable[[str], str], getattr(os.path, "_getfinalpathname"))
-        output = Path(native_path(str(output)))
+        final = cast(Callable[[str], str], getattr(os.path, "_getfinalpathname"))
+        output = Path(final(output.anchor)).joinpath(*output.parts[1:])
+        _private_output_directory(output)
+        output = Path(final(str(output)))
+    else:
+        _private_output_directory(output)
     prefix = f".prepare-{plugin}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-"
     with _private_work_directory(output, prefix) as work:
-        archive = work / "source.tar"
+        archive, snapshot, payload = work / "source.tar", work / "source", work / plugin
         _archive(source, commit, archive, deadline=deadline)
-        snapshot = work / "source"
         snapshot.mkdir()
         _extract_archive(archive, snapshot, deadline=deadline)
-        payload = work / plugin
         _materialize(snapshot, plugin, payload, deadline=deadline)
         if git_command(source, "rev-parse", "--verify", "HEAD") != head or git_command(
             source, "status", "--porcelain=v1", "--untracked-files=all", "--ignored",
@@ -446,32 +417,22 @@ def prepare(
         except SourceIdentityError as error:
             raise SourcePreparationError(str(error)) from error
         digest = _assembly_hash(payload)
-        identity = SourceIdentity(
-            plugin, version, commit, tree, digest, runtime_version(version, commit, digest),
-        )
-        (payload / SOURCE_FILE).write_text(
-            json.dumps(identity.document(), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8", newline="\n",
-        )
+        identity = SourceIdentity(plugin, version, commit, tree, digest, runtime_version(version, commit, digest))
+        (payload / SOURCE_FILE).write_text(json.dumps(identity.document(), indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
         read_source_identity(payload, version, plugin=plugin)
         destination = output / plugin / identity.runtime_version
         destination.parent.mkdir(parents=True, exist_ok=True)
-        with construction_lease(
-            destination.parent, identity.runtime_version, timeout=_remaining(deadline, 60),
-        ):
+        with construction_lease(destination.parent, identity.runtime_version, timeout=_remaining(deadline, 60)):
             if destination.exists() or destination.is_symlink():
                 if destination.is_symlink():
                     raise SourcePreparationError("Prepared runtime generation must not be linked")
+                conflict = "Existing prepared generation conflicts with selected inputs"
                 try:
                     existing = read_source_identity(destination, version, plugin=plugin)
                 except SourceIdentityError as error:
-                    raise SourcePreparationError(
-                        f"Existing prepared generation conflicts with selected inputs: {error}"
-                    ) from error
+                    raise SourcePreparationError(f"{conflict}: {error}") from error
                 if existing != identity:
-                    raise SourcePreparationError(
-                        "Existing prepared generation conflicts with selected inputs"
-                    )
+                    raise SourcePreparationError(conflict)
                 return PreparedSource(destination, identity, reused=True)
             _rename_prepared(payload, destination, deadline=deadline)
             return PreparedSource(destination, identity, reused=False)

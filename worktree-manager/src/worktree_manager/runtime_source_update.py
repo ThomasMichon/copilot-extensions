@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import uuid
@@ -20,13 +21,18 @@ from .runtime_application_update import MANAGER_SELF_UPDATE_BUDGET_S
 from .runtime_source import ResolvedSource, SourceAcquisitionError, _git, acquire
 from .runtime_source_config import RuntimeSource, configured_source
 from .runtime_source_prepare import (
+    _prepare_applications,
     _preparation_heartbeat,
     prepare_applications,
+    prepare_footprint,
     prepare_local_applications,
     preparer as _preparer,
     resolve_leased_promoted_override,
 )
 from .self_install import default_root
+
+_DEFAULT_PREPARE_APPLICATIONS = prepare_applications
+_DEFAULT_PREPARE_FOOTPRINT = prepare_footprint
 
 SCHEMA = "copilot-extensions.prepared-runtime-sources"
 CONTRACT = 2
@@ -66,6 +72,10 @@ class PreparedSuite:
     all_runtimes_current: bool = False
     reused_bridge_slot: Path | None = None
     mirror_publication_deferred: bool = False
+    verified_inventory: dict[str, Any] | None = None
+    manager_already_current: bool = False
+    manager_prepared_footprint: tuple[Path, str, str, float] | None = None
+    manager_preparation_error: str | None = None
     _custody: ExitStack | None = field(default=None, repr=False, compare=False)
 
     def close(self) -> None:
@@ -468,9 +478,27 @@ def _local_main_seed(
     return seed if isinstance(seed, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", seed) else expected_commit
 
 
+def _manager_matches_suite(root: Path, effective: RuntimeSource) -> bool:
+    """True only when both Manager and the suite track the same floating ``main`` repository."""
+    from . import runtime_application_update, self_install, source_config
+
+    if effective.channel != "main" or bool(effective.ref):
+        return False
+    if not runtime_application_update.is_application(root):
+        return False
+    try:
+        mgr_repo = source_config.absolute_local_source(self_install.manager_repo(root))
+        suite_repo = source_config.absolute_local_source(effective.repo)
+        mgr_ref = self_install.manager_ref(root)
+    except (OSError, ValueError):
+        return False
+    return mgr_repo == suite_repo and mgr_ref == "main"
+
+
 def prepare_suite(
     project: str | None, arguments: list[str], *, environment: dict[str, str] | None = None,
     runtime_source: ResolvedSource | None = None,
+    include_manager: bool = False,
 ) -> PreparedSuite:
     """Default to marketplace; otherwise qualify and pin before either update stage."""
     selection = configured_source()
@@ -527,18 +555,23 @@ def prepare_suite(
     healed_mirror = False
     recovered_source: ResolvedSource | None = None
     recovered_marketplace: Path | None = None
+    recovered_lifecycle_deadline: float | None = None
     recovery_stack = ExitStack()
     try:
         def _heal_interrupted_mirror() -> bool:
-            nonlocal healed_mirror, recovered_source, recovered_marketplace
+            nonlocal healed_mirror, recovered_source, recovered_marketplace, recovered_lifecycle_deadline
             if not can_heal_mirror or healed_mirror:
                 return False
-            heal_deadline = time.monotonic() + SUITE_PREPARATION_FLOOR_S
+            now_heal = time.monotonic()
+            heal_deadline = now_heal + SUITE_PREPARATION_FLOOR_S
+            heal_lifecycle_deadline = (
+                now_heal + SUITE_PREPARATION_MAX_S + (MANAGER_SELF_UPDATE_BUDGET_S if include_manager else 0.0)
+            )
             healed_source = (
                 runtime_source
                 if runtime_source is not None
                 else recovery_stack.enter_context(
-                    _acquire_with_heartbeat(eff, environment=environment, deadline=heal_deadline)
+                    _acquire_with_heartbeat(eff, environment=environment, deadline=heal_lifecycle_deadline)
                 )
             )
             with _preparation_heartbeat("sync-main-marketplace"):
@@ -553,6 +586,7 @@ def prepare_suite(
                     )
                     return False
             recovered_source = healed_source
+            recovered_lifecycle_deadline = heal_lifecycle_deadline
             healed_mirror = True
             return True
 
@@ -577,9 +611,6 @@ def prepare_suite(
 
         inventory_env: dict[str, str] | None = environment
         if can_heal_mirror and not healed_mirror:
-            # Allow a retry of `worktree-manager update` to read engine inventory and reach
-            # `sync_main_marketplace()` below to self-heal an interrupted or missing Manager-owned
-            # mirror, without relaxing validation for ordinary readers or explicit overrides.
             base_env = dict(os.environ) if environment is None else dict(environment)
             base_env[_pf.OVERRIDE_DISABLE_ENV] = "1"
             inventory_env = base_env
@@ -611,6 +642,9 @@ def prepare_suite(
         tool = _preparer()
         output = default_root().absolute() / "runtime-sources" / "applications" / uuid.uuid4().hex
         deadline = time.monotonic() + _preparation_budget_seconds(len(names))
+        lifecycle_deadline = deadline + (MANAGER_SELF_UPDATE_BUDGET_S if include_manager else 0.0)
+        if recovered_lifecycle_deadline is not None:
+            lifecycle_deadline = min(lifecycle_deadline, recovered_lifecycle_deadline)
         if runtime_source is None and recovered_source is None:
             custody = ExitStack()
             try:
@@ -654,6 +688,7 @@ def prepare_suite(
                             [*arguments, "--runtime-sources", packet],
                             command,
                             promoted_footprint=selected_footprint,
+                            verified_inventory=inventory,
                             _custody=custody.pop_all(),
                         )
                     effective = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
@@ -667,6 +702,7 @@ def prepare_suite(
             _is_indirect,
             append_skip_modules,
             find_reusable_applications,
+            installed_slot_if_reusable,
             parse_reuse_exclusions,
         )
 
@@ -676,9 +712,12 @@ def prepare_suite(
         to_prepare: list[str] = []
         all_runtimes_current = False
         reused_bridge_slot: Path | None = None
+        manager_already_current = False
+        manager_prepared_footprint: tuple[Path, str, str, float] | None = None
+        manager_preparation_error: str | None = None
         pinned_source = runtime_source if runtime_source is not None else recovered_source
         with (nullcontext(pinned_source) if pinned_source is not None else _acquire_with_heartbeat(
-            effective, environment=environment, deadline=deadline,
+            effective, environment=environment, deadline=lifecycle_deadline,
         )) as resolved:
             prepared_names = _active_source_targets(
                 names, resolved, deadline=deadline, environment=environment,
@@ -689,9 +728,6 @@ def prepare_suite(
             effective_env = environment if environment is not None else os.environ
             if effective_env.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
                 reuse_allowed = False
-            # Global launchers always export WORKTREE_MANAGER_ROOT pointing at the
-            # canonical profile root; only non-canonical or redirected overrides
-            # disable sibling-slot reuse.
             env_wm_root = effective_env.get("WORKTREE_MANAGER_ROOT", "").strip()
             if env_wm_root:
                 try:
@@ -755,6 +791,21 @@ def prepare_suite(
             )
             if "agent-bridge" in reusable_apps:
                 reused_bridge_slot = apps_parent / "agent-bridge" / "versions" / reusable_apps["agent-bridge"]
+            prepare_manager_in_suite = (
+                include_manager
+                and selected_footprint is None
+                and _on_profile_new_footprint()
+                and not effective_env.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
+                and "--dry-run" not in arguments
+                and _manager_matches_suite(wm_root.resolve(), effective)
+            )
+            using_shared_toolkit = (
+                not all_runtimes_current
+                and prepare_manager_in_suite
+                and prepare_applications is _DEFAULT_PREPARE_APPLICATIONS
+                and prepare_footprint is _DEFAULT_PREPARE_FOOTPRINT
+            )
+            shared_toolkit_cm: Any = nullcontext(tool)
             if not all_runtimes_current:
                 skip_unchanged = [
                     name for name in prepared_names
@@ -766,14 +817,68 @@ def prepare_suite(
                     for name in to_prepare
                     if name in prepared_extras
                 }
-                try:
-                    snapshots = prepare_applications(
-                        tool, resolved, tuple(to_prepare), output, deadline=deadline,
-                        environment=environment,
-                        extras=prepare_extras,
+                if using_shared_toolkit:
+                    from .runtime_build_toolkit import application_builders, release_preparer
+
+                    shared_toolkit_cm = release_preparer(
+                        tool, resolved, output.parent, deadline=lifecycle_deadline,
+                        owners=application_builders(tuple(to_prepare)),
                     )
-                except ValueError as error:
-                    raise SuitePreparationError(str(error)) from error
+            with shared_toolkit_cm as selected_tool:
+                if not all_runtimes_current:
+                    try:
+                        prep_fn = _prepare_applications if using_shared_toolkit else prepare_applications
+                        snapshots = prep_fn(
+                            selected_tool, resolved, tuple(to_prepare), output, deadline=deadline,
+                            environment=environment,
+                            extras=prepare_extras,
+                        )
+                    except ValueError as error:
+                        raise SuitePreparationError(str(error)) from error
+                if prepare_manager_in_suite:
+                    from . import self_install as _self_install
+
+                    manager_deadline = min(
+                        lifecycle_deadline - 30.0,
+                        time.monotonic() + MANAGER_SELF_UPDATE_BUDGET_S,
+                    )
+                    wm_resolved_root = wm_root.resolve()
+                    wm_previous = _self_install.current_version(wm_resolved_root)
+                    try:
+                        if wm_previous is not None and "--force" not in arguments:
+                            wm_reusable = installed_slot_if_reusable(
+                                wm_resolved_root, "worktree-manager",
+                                resolved=resolved, deadline=manager_deadline, environment=environment,
+                            )
+                            if (
+                                wm_reusable is not None
+                                and wm_reusable == wm_previous
+                                and not _self_install._binstubs_are_stale(
+                                    application_slot=wm_resolved_root / "versions" / wm_reusable,
+                                    root=wm_resolved_root,
+                                )
+                            ):
+                                manager_already_current = True
+                        if not manager_already_current:
+                            if effective.channel == "main":
+                                _pf.validate_promoted_commit(
+                                    resolved.checkout, resolved.commit, deadline=manager_deadline,
+                                )
+                            apps_reuse = wm_resolved_root / "runtime-sources" / "applications"
+                            reuse_root = apps_reuse if apps_reuse.is_dir() else None
+                            fp_kwargs: dict[str, Any] = {
+                                "deadline": manager_deadline,
+                                "environment": environment,
+                            }
+                            if reuse_root is not None:
+                                fp_kwargs["reuse_root"] = reuse_root
+                            fp = prepare_footprint(
+                                selected_tool, resolved, output / "manager-footprint",
+                                **fp_kwargs,
+                            )
+                            manager_prepared_footprint = (fp, resolved.commit, resolved.tree, manager_deadline)
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, TimeoutError) as error:
+                        manager_preparation_error = f"Manager application update failed: {error}"
         if all_runtimes_current:
             return PreparedSuite(
                 list(arguments),
@@ -783,6 +888,10 @@ def prepare_suite(
                 all_runtimes_current=True,
                 reused_bridge_slot=reused_bridge_slot,
                 mirror_publication_deferred=mirror_deferred,
+                verified_inventory=inventory,
+                manager_already_current=manager_already_current,
+                manager_prepared_footprint=manager_prepared_footprint,
+                manager_preparation_error=manager_preparation_error,
             )
         forwarded_args = append_skip_modules(arguments, skip_unchanged)
         records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in to_prepare}
@@ -798,6 +907,10 @@ def prepare_suite(
             payload_marketplace=payload_marketplace,
             reused_bridge_slot=reused_bridge_slot,
             mirror_publication_deferred=mirror_deferred,
+            verified_inventory=inventory,
+            manager_already_current=manager_already_current,
+            manager_prepared_footprint=manager_prepared_footprint,
+            manager_preparation_error=manager_preparation_error,
         )
     finally:
         recovery_stack.close()
