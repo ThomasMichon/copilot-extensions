@@ -2726,13 +2726,14 @@ def test_http_bridge_client_uses_create_timeout_for_session_creation_and_resume(
     ]
 
     # Default create_timeout_s never falls below an explicitly larger timeout_s.
+    assert _CREATE_TIMEOUT_S == 300.0
     large_client = HttpKeyedBridgeClient(
         base_url="http://127.0.0.1:1",
         token="tok",
-        timeout_s=240.0,
+        timeout_s=360.0,
         http_opener=_opener,
     )
-    assert large_client._create_timeout_s == 240.0
+    assert large_client._create_timeout_s == 360.0
 
 
 
