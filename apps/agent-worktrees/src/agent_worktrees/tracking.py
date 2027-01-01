@@ -3050,20 +3050,11 @@ def find_worktree_id_by_cwd(cwd: str, *, project: str | None = None, directory: 
     tracking_path = directory if directory is not None else (cfg.project_dir(project) / "worktrees" if project else cfg.tracking_dir())
     if not tracking_path.exists():
         return None
+    from . import tracking_lookup_index
 
-    norm = os.path.normcase(os.path.normpath(cwd)).rstrip("/\\")
-    best_id: str | None = None
-    best_len = -1
-    for rec in list_records(tracking_path, copy_records=False):
-        wp = rec.worktree_path
-        if not wp:
-            continue
-        wnorm = os.path.normcase(os.path.normpath(wp)).rstrip("/\\")
-        if norm == wnorm or norm.startswith(wnorm + os.sep):
-            if len(wnorm) > best_len:
-                best_len = len(wnorm)
-                best_id = rec.worktree_id
-    return best_id
+    if getattr(load_record, "__module__", "").endswith(".tracking") and getattr(list_records, "__module__", "").endswith(".tracking"):
+        return tracking_lookup_index.find_worktree_id_by_cwd(tracking_path, cwd)
+    return tracking_lookup_index.find_worktree_id_by_cwd_records(list_records(tracking_path, copy_records=False), cwd)
 
 
 def retire_record(record: WorktreeRecord, tracking_path: Path, *, retain_pair_history: bool = False) -> bool:
@@ -3255,11 +3246,13 @@ def find_worktree_id_by_session(session_id: str, *, project: str | None = None) 
     if not session_id:
         return None
     tracking_path = cfg.project_dir(project) / "worktrees" if project else cfg.tracking_dir()
-    matches = {
-        rec.worktree_id
-        for rec in list_records(tracking_path, copy_records=False)
-        if any(s.session_id == session_id for s in (rec.sessions or ()))
-    }
+    if not tracking_path.exists():
+        return None
+    if getattr(load_record, "__module__", "").endswith(".tracking") and getattr(list_records, "__module__", "").endswith(".tracking"):
+        from . import tracking_lookup_index
+
+        return tracking_lookup_index.find_worktree_id_by_session(tracking_path, session_id)
+    matches = {rec.worktree_id for rec in list_records(tracking_path, copy_records=False) if any(s.session_id == session_id for s in (rec.sessions or ()))}
     return next(iter(matches)) if len(matches) == 1 else None
 
 

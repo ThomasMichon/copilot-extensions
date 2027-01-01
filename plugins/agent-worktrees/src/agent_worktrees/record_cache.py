@@ -240,3 +240,6 @@ def clear() -> None:
     """Drop every cached entry (tests only)."""
     with _cache_lock:
         _cache.clear()
+    from . import tracking_lookup_index
+
+    tracking_lookup_index.clear_memory_cache()
