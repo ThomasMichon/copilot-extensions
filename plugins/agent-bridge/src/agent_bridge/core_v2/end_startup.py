@@ -18,6 +18,9 @@ from .operations import OperationRecord, OperationStatus, OperationStore
 from .transports import TransportUnavailableError
 
 if TYPE_CHECKING:
+    from agent_bridge.db import Database
+    from agent_bridge.db_end_retirement import EndRecoveryWriteGuard
+
     from .facade import CoreV2SessionFacade
     from .session_view import CoreV2SessionRecord
 
@@ -193,7 +196,8 @@ async def startup_receipt_sessions(
         with registry._lock:
             rows = registry._conn.execute(
                 "SELECT DISTINCT t.session_id FROM json_each(?) wanted JOIN v2_turns t "
-                "ON t.session_id = wanted.value AND t.status = 'pending_receipt'", (json.dumps(dormant),),
+                "ON t.session_id = wanted.value AND t.status IN ('pending_receipt', 'dispatched')",
+                (json.dumps(dormant),),
             ).fetchall()
         return {str(row[0]) for row in rows}
 
@@ -313,11 +317,11 @@ def reconcile_startup_receipts_locked(
         return True
     if restore_progress:
         facade._restore_progress_from_events(sid)
-        for turn in facade._registry.list_turns_by_status(sid, "dispatched"):
-            facade._registry.update_turn_status(sid, int(turn["turn_index"]), "unknown_interrupted")
-            facade._event_log_for(sid).append("turn_recovery_unknown", {
-                "turn_index": int(turn["turn_index"]), "dedup_key": turn.get("dedup_key"),
-            })
+    for turn in facade._registry.list_turns_by_status(sid, "dispatched"):
+        facade._registry.update_turn_status(sid, int(turn["turn_index"]), "unknown_interrupted")
+        facade._event_log_for(sid).append("turn_recovery_unknown", {
+            "turn_index": int(turn["turn_index"]), "dedup_key": turn.get("dedup_key"),
+        })
     facade._reconcile_pending_receipt_turns(sid, schedule_drain=False)
     debt.pop(sid, None)
     return True
@@ -346,17 +350,21 @@ async def reconcile_startup_receipts(
 
 async def wait_startup_end_record(
     facade: CoreV2SessionFacade, record: CoreV2SessionRecord, *, timeout: float,
+    write_guard: EndRecoveryWriteGuard | None = None,
 ) -> CoreV2SessionRecord | None:
     if facade._closed or timeout <= 0:
         raise TransportUnavailableError("session-end-startup-recovery-deferred")
-    workers: dict[str, asyncio.Task[tuple[CoreV2SessionRecord | None] | None]] = facade.__dict__.setdefault(
-        "_startup_end_workers", {},
-    )
     sid = record.session_id
-    if (worker := workers.get(sid)) is None:
-        worker = workers[sid] = asyncio.create_task(_prepare(facade, sid))
-        worker.add_done_callback(lambda _: workers.pop(sid, None))
-    outcome = await asyncio.wait_for(asyncio.shield(worker), timeout)
+    if write_guard is not None:
+        outcome = await asyncio.wait_for(_prepare(facade, sid, write_guard=write_guard), timeout)
+    else:
+        workers: dict[str, asyncio.Task[tuple[CoreV2SessionRecord | None] | None]] = facade.__dict__.setdefault(
+            "_startup_end_workers", {},
+        )
+        if (worker := workers.get(sid)) is None:
+            worker = workers[sid] = asyncio.create_task(_prepare(facade, sid))
+            worker.add_done_callback(lambda _: workers.pop(sid, None))
+        outcome = await asyncio.wait_for(asyncio.shield(worker), timeout)
     if outcome is None:
         raise TransportUnavailableError("session-end-startup-recovery-deferred")
     return outcome[0]
@@ -373,6 +381,7 @@ async def drain_startup_end_workers(facade: CoreV2SessionFacade) -> None:
 
 async def _finish_split_end(
     facade: CoreV2SessionFacade, record: CoreV2SessionRecord, still_owner: Callable[[], Awaitable[bool]],
+    write_guard: EndRecoveryWriteGuard | None,
 ) -> None:
     sid = record.session_id
     async with facade._end_turn_scope(sid):
@@ -383,12 +392,14 @@ async def _finish_split_end(
             db is not None and current is not None and current.created_at == record.created_at
             and current.exact_end_phase == "deleting" and db.get_session(sid) is None
         ):
-            facade._complete_end_retirement(sid)
+            with (write_guard or contextlib.nullcontext)():
+                facade._complete_end_retirement(sid)
 
 
 async def recover_startup_end_fences(
     facade: CoreV2SessionFacade, *, timeout: float = 1.0, split_only: bool = False,
     still_owner: Callable[[], Awaitable[bool]] | None = None,
+    write_guard: EndRecoveryWriteGuard | None = None,
 ) -> bool:
     """Revisit exact-end custody without attaching Hosts."""
     loop = asyncio.get_running_loop()
@@ -403,7 +414,7 @@ async def recover_startup_end_fences(
             )
             if candidates:
                 results = await asyncio.wait_for(asyncio.gather(*(
-                    _finish_split_end(facade, rec, still_owner) for rec in candidates
+                    _finish_split_end(facade, rec, still_owner, write_guard) for rec in candidates
                 ), return_exceptions=True), max(0.0, deadline - loop.time()))
                 if any(isinstance(result, BaseException) for result in results):
                     return False
@@ -416,7 +427,8 @@ async def recover_startup_end_fences(
             return False
         candidates = [rec for rec in records if rec.exact_end_phase is not None or rec.session_id in preparations]
         outcomes = await asyncio.gather(*(
-            wait_startup_end_record(facade, rec, timeout=deadline - loop.time()) for rec in candidates
+            wait_startup_end_record(facade, rec, timeout=deadline - loop.time(), write_guard=write_guard)
+            for rec in candidates
         ), return_exceptions=True)
         if any(isinstance(outcome, BaseException) for outcome in outcomes):
             return False
@@ -439,25 +451,35 @@ async def recover_startup_end_fences(
         return False
 
 
+def _withdraw_end_hold(db: Database, sid: str, revision: int, write_guard: EndRecoveryWriteGuard | None) -> None:
+    if write_guard is None:
+        db.withdraw_exact_end_worktree_hold(sid, revision)
+    else:
+        db.withdraw_exact_end_worktree_hold(sid, revision, write_guard=write_guard)
+
+
 def _finish_transferred(
     facade: CoreV2SessionFacade, sid: str, op: OperationRecord, owner: str,
+    write_guard: EndRecoveryWriteGuard | None = None,
 ) -> bool:
     db = facade._legacy_db()
     fence = read_fence(facade._registry, sid)
     if fence is not None:
         if db is None or fence.phase != "stopping" or fence.receipt != (op.scope, op.dedup_key):
             return False
-        db.withdraw_exact_end_worktree_hold(sid, fence.revision)
+        _withdraw_end_hold(db, sid, fence.revision, write_guard)
         if db.exact_end_worktree_held(sid):
-            return False
-        persist_fence(facade._registry, sid, None, expected_revision=fence.revision)
-        if read_fence(facade._registry, sid) is not None:
             return False
     elif db is not None and db.exact_end_worktree_held(sid):
         return False
-    return facade._engine._coordinator._store.clear_end_preparation(
-        scope=op.scope, dedup_key=op.dedup_key, owner=owner,
-    )
+    with (write_guard or contextlib.nullcontext)():
+        if fence is not None:
+            persist_fence(facade._registry, sid, None, expected_revision=fence.revision)
+            if read_fence(facade._registry, sid) is not None:
+                return False
+        return facade._engine._coordinator._store.clear_end_preparation(
+            scope=op.scope, dedup_key=op.dedup_key, owner=owner,
+        )
 
 
 async def retry_transferred_end(
@@ -498,7 +520,9 @@ async def retry_transferred_end(
     return result
 
 
-def _claim_dead_preparation(store: OperationStore, op: OperationRecord, venue_id: str | None) -> str | None:
+def _claim_dead_preparation(
+    store: OperationStore, op: OperationRecord, venue_id: str | None, write_guard: EndRecoveryWriteGuard | None = None,
+) -> str | None:
     from .stop_forward_custody import (
         capture_reattach_owner, capture_stop_preparer, reattach_owner_absent, stop_forward_absent,
         stop_preparer_absent, stop_preparer_boot_changed,
@@ -529,15 +553,18 @@ def _claim_dead_preparation(store: OperationStore, op: OperationRecord, venue_id
         if pending:
             return None
     replacement = uuid.uuid4().hex
-    if birth is None or not store.transfer_unsent_end_preparation(
-        scope=op.scope, dedup_key=op.dedup_key, owner=owner, replacement=replacement,
-        expected=payload, birth=birth,
-    ):
+    if birth is None:
         return None
-    return replacement
+    with (write_guard or contextlib.nullcontext)():
+        return replacement if store.transfer_unsent_end_preparation(
+            scope=op.scope, dedup_key=op.dedup_key, owner=owner, replacement=replacement,
+            expected=payload, birth=birth,
+        ) else None
 
 
-async def _prepare(facade: CoreV2SessionFacade, sid: str) -> tuple[CoreV2SessionRecord | None] | None:
+async def _prepare(
+    facade: CoreV2SessionFacade, sid: str, *, write_guard: EndRecoveryWriteGuard | None = None,
+) -> tuple[CoreV2SessionRecord | None] | None:
     db = facade._legacy_db()
     coordinator = facade._engine._coordinator
 
@@ -551,8 +578,8 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> tuple[CoreV2Session
             if db is not None and db.exact_end_worktree_held(sid):
                 return None
             for orphan in coordinator._store.read_end_preparations(scope, alternate):
-                replacement = _claim_dead_preparation(coordinator._store, orphan, current.venue_id)
-                if replacement is None or not _finish_transferred(facade, sid, orphan, replacement):
+                replacement = _claim_dead_preparation(coordinator._store, orphan, current.venue_id, write_guard)
+                if replacement is None or not _finish_transferred(facade, sid, orphan, replacement, write_guard):
                     return None
             return current
         if (
@@ -570,17 +597,18 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> tuple[CoreV2Session
                         if not current.venue_id.startswith("local"):
                             return current
                     else:
-                        replacement = _claim_dead_preparation(coordinator._store, op, current.venue_id)
+                        replacement = _claim_dead_preparation(coordinator._store, op, current.venue_id, write_guard)
                         if replacement is None:
                             return current
-                        if _finish_transferred(facade, sid, op, replacement):
+                        if _finish_transferred(facade, sid, op, replacement, write_guard):
                             return facade._registry.get(sid)
                         return None
-                    db.withdraw_exact_end_worktree_hold(sid, fence.revision)
+                    _withdraw_end_hold(db, sid, fence.revision, write_guard)
                     if not db.exact_end_worktree_held(sid):
-                        persist_fence(
-                            facade._registry, sid, None, expected_revision=fence.revision,
-                        )
+                        with (write_guard or contextlib.nullcontext)():
+                            persist_fence(
+                                facade._registry, sid, None, expected_revision=fence.revision,
+                            )
         return facade._registry.get(sid)
 
     async def reopen() -> tuple[CoreV2SessionRecord | None]:
@@ -600,7 +628,8 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> tuple[CoreV2Session
                 current.exact_end_phase == "deleting"
                 and db is not None and db.get_session(sid) is None
             ):
-                facade._complete_end_retirement(sid)
+                with (write_guard or contextlib.nullcontext)():
+                    facade._complete_end_retirement(sid)
                 return (None,)
             if current.exact_end_phase not in (None, "stopping") or coordinator.has_pending_end_stop():
                 return (current if current.exact_end_phase is not None else None,)

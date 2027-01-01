@@ -39,7 +39,7 @@ from .legacy_inflight import (
     resume_in_flight_legacy_session,
     start_legacy_session,
 )
-from .session_lineage import require_resolved_reap_origin
+from .session_lineage import unresolved_launch_origin
 from .session_view import (
     STATE_TO_STATUS,
     CoreV2SessionRecord,
@@ -874,7 +874,7 @@ class CoreV2SessionFacade(
                         self._admit_stop_turn(sid, cancel_turn=cancel_turn, ending=False)
 
                     snap = await actor.stop(dedup_key=dedup_key, on_stop=admit_reap,
-                                            verify_settled=lambda: require_resolved_reap_origin(self._registry, sid))
+                                            reap_origin=lambda: unresolved_launch_origin(self._registry, sid))
                 if _require_end_stop:
                     self._require_stopped_end_snapshot(snap, actor)
                 self._event_log_for(sid).append("host_child_retired", {"launch_id": record.launch_id})

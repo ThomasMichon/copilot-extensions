@@ -8,7 +8,8 @@ import logging
 import os
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +20,7 @@ from zdd.routing import Endpoint
 from .relay_recovery import adopt_relay_after_exit, arm_pending_relay
 
 if TYPE_CHECKING:
+    from .db_end_retirement import EndRecoveryWriteGuard
     from .session_manager import SessionManager
     from .session_host.host_index import HostIndex
 
@@ -226,6 +228,15 @@ async def source_self_retire_ready(
         return False
 
 
+def _cold_owner_current(app: FastAPI, manager: SessionManager, owner: Endpoint, table: dict[str, Any] | None) -> bool:
+    return (
+        table is not None and table.get("active") == owner.to_dict() and not getattr(app.state, "shutting_down", False)
+        and not getattr(getattr(app.state, "uvicorn_server", None), "should_exit", False)
+        and bool(getattr(app.state, "ready", False)) and getattr(app.state, "session_manager", None) is manager
+        and not manager.is_draining
+    )
+
+
 async def cold_owner_routes(app: FastAPI, manager: SessionManager, owner: Endpoint) -> dict[str, Any] | None:
     from .config import config_dir
     from zdd import routing
@@ -234,14 +245,7 @@ async def cold_owner_routes(app: FastAPI, manager: SessionManager, owner: Endpoi
         table = await asyncio.to_thread(routing.read_table, config_dir(), strict=True)
     except (OSError, ValueError):
         return None
-    if (
-        table is None or table.get("active") != owner.to_dict() or getattr(app.state, "shutting_down", False)
-        or getattr(getattr(app.state, "uvicorn_server", None), "should_exit", False)
-        or not getattr(app.state, "ready", False) or getattr(app.state, "session_manager", None) is not manager
-        or manager.is_draining
-    ):
-        return None
-    return table
+    return table if _cold_owner_current(app, manager, owner, table) else None
 
 
 def cold_resume_owner_check(app: FastAPI, manager: SessionManager, owner: Endpoint) -> Callable[[], Awaitable[bool]]:
@@ -249,6 +253,23 @@ def cold_resume_owner_check(app: FastAPI, manager: SessionManager, owner: Endpoi
         return await cold_owner_routes(app, manager, owner) is not None
 
     return check
+
+
+def _cold_end_write_guard(app: FastAPI, manager: SessionManager, owner: Endpoint) -> EndRecoveryWriteGuard:
+    from .config import config_dir
+    from .core_v2.transports import TransportUnavailableError
+    from zdd import routing
+
+    root = config_dir()
+
+    @contextmanager
+    def guard() -> Iterator[None]:
+        with routing.routing_lock(root, deadline=time.monotonic() + 1):
+            if not _cold_owner_current(app, manager, owner, routing.read_table(root, strict=True)):
+                raise TransportUnavailableError("session-end-recovery-writer-demoted")
+            yield
+
+    return guard
 
 
 async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, owner: Endpoint) -> bool | None:
@@ -275,18 +296,20 @@ async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, 
         table = await cold_owner_routes(app, manager, owner)
         if table is None:
             return None
+        write_guard = _cold_end_write_guard(app, manager, owner)
         if independent_source or expected is None:
             previous = table.get("previous")
             if previous is None or (expected is not None and previous == expected.to_dict()):
                 await recover_startup_end_fences(
                     manager, split_only=True, still_owner=cold_resume_owner_check(app, manager, owner),
+                    write_guard=write_guard,
                 )
             return full_pass
         if getattr(app.state, "exact_end_exit_recovery", None) == expected:
             return full_pass
         app.state.exact_end_exit_recovery = expected
         try:
-            if await recover_startup_end_fences(manager):
+            if await recover_startup_end_fences(manager, write_guard=write_guard):
                 return full_pass
         except BaseException:
             if app.state.exact_end_exit_recovery == expected:

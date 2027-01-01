@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import ExitStack
 import sqlite3
 import time
 from typing import TYPE_CHECKING, Any, cast
@@ -13,6 +14,7 @@ from .creation_writer_schema import METADATA_RECOVERY_HELD, RETAINED_RECOVERY_HE
 
 if TYPE_CHECKING:
     from .db import Database
+    from .db_end_retirement import EndRecoveryWriteGuard
     from .session_host.host_index import HostRecord
 
 
@@ -338,12 +340,18 @@ class _SessionsMixin:
         with self._runtime_transaction(write=True, full_sync=True, membership=True) as conn:
             return retain_assignment(conn, session_id, revision=prepare() if prepare is not None else revision)
 
-    def withdraw_exact_end_worktree_hold(self, session_id: str, revision: int) -> None:
+    def withdraw_exact_end_worktree_hold(
+        self, session_id: str, revision: int, *, write_guard: EndRecoveryWriteGuard | None = None,
+    ) -> None:
         from .db_end_retirement import withdraw_assignment
 
         self = cast("Database", self)
-        with self._runtime_transaction(write=True, full_sync=True, membership=True) as conn:
-            withdraw_assignment(conn, session_id, revision)
+        with ExitStack() as guard:
+            with self._runtime_transaction(write=True, full_sync=True, membership=True) as conn:
+                # Take the route lock after the legacy write lock and hold it through commit.
+                if write_guard is not None:
+                    guard.enter_context(write_guard())
+                withdraw_assignment(conn, session_id, revision)
 
     def exact_end_worktree_held(self, session_id: str) -> bool:
         from .db_end_retirement import retirement_held

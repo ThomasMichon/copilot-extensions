@@ -17,7 +17,7 @@ from .actor_types import (
     invoke_driver_interrupt,
 )
 from .operations import OperationStatus, payload_hash
-from .session_lineage import settle_after_ordinary_stop
+from .session_lineage import require_resolved_reap_origin, settle_after_ordinary_stop
 from .transports import HostRegistration, TransportUnavailableError
 from .transports import select_registration
 
@@ -94,7 +94,7 @@ class _SessionActorLifecycleMixin:
 
     async def stop(
         self, *, dedup_key: str | None = None, retry_failed: bool = False, on_stop: Callable[[], None] | None = None,
-        verify_settled: Callable[[], None] | None = None,
+        reap_origin: Callable[[], str | None] | None = None,
     ) -> SessionSnapshot:
         """Idempotently stop the SessionHost and transition to ``STOPPED``."""
         from agent_bridge.session_manager import SessionBusyError
@@ -103,14 +103,8 @@ class _SessionActorLifecycleMixin:
         if actor._closing:
             raise RuntimeError(f"SessionActor {actor.session_id!r} is shutting down")
 
-        async def stop_and_verify() -> SessionSnapshot:
-            snap = await actor._stop_impl(on_stop=on_stop)
-            if verify_settled is not None:
-                verify_settled()
-            return snap
-
         async def _do_stop() -> dict[str, Any]:
-            snap = await stop_and_verify()
+            snap = await actor._stop_impl(on_stop=on_stop, reap_origin=reap_origin)
             return {"session_id": snap.session_id, "state": snap.state.value}
 
         if dedup_key is not None:
@@ -121,7 +115,7 @@ class _SessionActorLifecycleMixin:
                 payload={},
                 fn=_do_stop,
                 retry_failed=retry_failed,
-                defer_on=(SessionBusyError,) if on_stop is not None or verify_settled is not None else (),
+                defer_on=(SessionBusyError,) if on_stop is not None or reap_origin is not None else (),
             )
             if res.record.status is OperationStatus.FAILED:
                 raise RuntimeError(res.record.error or "stop failed")
@@ -136,8 +130,8 @@ class _SessionActorLifecycleMixin:
                             dedup_key=dedup_key,
                         )
                         if fresh is not None and fresh.status is OperationStatus.SUCCEEDED:
-                            if verify_settled is not None:
-                                verify_settled()
+                            if reap_origin is not None:
+                                require_resolved_reap_origin(reap_origin(), actor.session_id)
                             return actor.snapshot()
                         actor._active_stops += 1
                         actor._stop_settled_event.clear()
@@ -147,9 +141,7 @@ class _SessionActorLifecycleMixin:
                                 on_stop()
                             actor._stop_generation += 1
                             actor._state = SessionState.STOPPED
-                            snap = await actor._stop_locked()
-                            if verify_settled is not None:
-                                verify_settled()
+                            snap = await actor._stop_locked(reap_origin=reap_origin)
                             if actor._closing:
                                 raise RuntimeError(
                                     f"SessionActor {actor.session_id!r} is shutting down"
@@ -172,11 +164,11 @@ class _SessionActorLifecycleMixin:
                 actor._pending_stop_tasks.add(recovery_task)
                 recovery_task.add_done_callback(actor._pending_stop_tasks.discard)
                 return await recovery_task
-            if not res.executed and verify_settled is not None:
-                verify_settled()
+            if not res.executed and reap_origin is not None:
+                require_resolved_reap_origin(reap_origin(), actor.session_id)
             return actor.snapshot()
 
-        return await stop_and_verify()
+        return await actor._stop_impl(on_stop=on_stop, reap_origin=reap_origin)
 
     async def _stop_for_end(
         self, *, dedup_key: str | None, launch_id: str | None,
@@ -853,7 +845,9 @@ class _SessionActorLifecycleMixin:
                 actor._stop_settled_event.set()
         return actor.snapshot()
 
-    async def _stop_impl(self, *, on_stop: Callable[[], None] | None = None) -> SessionSnapshot:
+    async def _stop_impl(
+        self, *, on_stop: Callable[[], None] | None = None, reap_origin: Callable[[], str | None] | None = None,
+    ) -> SessionSnapshot:
         actor = cast("SessionActor", self)
         actor._active_stops += 1
         actor._stop_settled_event.clear()
@@ -864,7 +858,7 @@ class _SessionActorLifecycleMixin:
                     on_stop()
                 actor._stop_generation += 1
                 actor._state = SessionState.STOPPED
-                await actor._stop_locked()
+                await actor._stop_locked(reap_origin=reap_origin)
         finally:
             actor._active_stops -= 1
             if not actor.is_stopping:
@@ -883,6 +877,7 @@ class _SessionActorLifecycleMixin:
         before_dispatch: StopDispatch | None = None,
         forward_custody: Callable[[dict[str, object] | None], Awaitable[None]] | None = None,
         before_local_teardown: Callable[[], Awaitable[None]] | None = None,
+        reap_origin: Callable[[], str | None] | None = None,
     ) -> SessionSnapshot:
         actor = cast("SessionActor", self)
 
@@ -894,6 +889,8 @@ class _SessionActorLifecycleMixin:
             actor._drain_task = None
             actor._fail_queued(SessionStoppedError(f"Session {actor.session_id!r} stopped"))
 
+        if reap_origin is not None:
+            actor._state = SessionState.DISCONNECTED
         if end_registration is None:
             await quiesce()
             if actor._in_flight_launch is not None:
@@ -902,7 +899,18 @@ class _SessionActorLifecycleMixin:
         reg = actor._registration if end_registration is None else end_registration[0]
         if end_registration is None:
             await actor._close_local_connection()
-        if end_registration is None and reg is None and (
+        origin = reap_origin() if reap_origin is not None else None
+        if origin is not None:
+            actor._confirmed_stopped = False
+            if reg is None or reg.launch_id != origin:
+                matches = [
+                    candidate for candidate in await actor._list_end_registrations()
+                    if candidate.session_id == actor.session_id and candidate.launch_id == origin
+                ]
+                if len(matches) != 1:
+                    require_resolved_reap_origin(origin, actor.session_id)
+                reg = matches[0]
+        elif end_registration is None and reg is None and (
             actor._launch_id is not None or actor._ensure_lock.locked() or not actor._confirmed_stopped
         ):
             regs = await actor._transport.list_registrations(actor.session_id)
@@ -914,6 +922,9 @@ class _SessionActorLifecycleMixin:
         if reg is not None:
             generation = actor._stop_generation
             try:
+                if reap_origin is not None and (remaining := reap_origin()) is not None and remaining != origin:
+                    actor._confirmed_stopped = False
+                    require_resolved_reap_origin(remaining, actor.session_id)
                 if end_registration is not None:
                     from .driver_transport import DriverRemoteVenueTransport
 
@@ -943,6 +954,9 @@ class _SessionActorLifecycleMixin:
                 raise TransportUnavailableError(
                     f"SessionHost stop was not confirmed for launch {reg.launch_id}"
                 )
+        if reap_origin is not None and (remaining := reap_origin()) is not None:
+            actor._confirmed_stopped = False
+            require_resolved_reap_origin(remaining, actor.session_id)
         if end_registration is not None:
             if before_local_teardown is not None:
                 await before_local_teardown()

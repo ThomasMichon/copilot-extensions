@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 import sqlite3
 import time
 import os
 
 _HOLD_PATH = "$.exact_end_retirement"
+EndRecoveryWriteGuard = Callable[[], AbstractContextManager[None]]
 
 
 @contextmanager

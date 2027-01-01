@@ -679,6 +679,8 @@ class _FacadeOpsMixin:
                         or bool(getattr(client, "adopted_hosted_turn", False))
                         or actor.reattached_host
                     )
+                    if expected_gate is not None and not facade._legacy.ordinary_drain_gate_matches(expected_gate):
+                        return drain_gate_changed()
                     try:
                         await actor.interrupt(force=force_adopted)
                     except Exception as exc:

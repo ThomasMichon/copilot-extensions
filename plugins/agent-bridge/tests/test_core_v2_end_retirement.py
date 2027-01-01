@@ -193,9 +193,10 @@ async def test_real_legacy_drain_does_not_reopen_gate_after_release_in_v2_wait(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_turns", [False, True])
 async def test_overlapping_drain_refuses_success_after_gate_owner_rolls_back(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, cancel_turns: bool,
 ) -> None:
     facade, db = reopen_facade(_FakeTransport())
     legacy = facade.legacy_manager
@@ -213,6 +214,25 @@ async def test_overlapping_drain_refuses_success_after_gate_owner_rolls_back(
             await leave_other.wait()
         return {}
 
+    async def interrupt_first(*, force: bool) -> None:
+        assert not force
+        other_entered.set()
+        await leave_other.wait()
+
+    second_interrupt = AsyncMock()
+    if cancel_turns:
+        get_actor = facade.engine.get_actor
+        actors = {
+            "first": SimpleNamespace(driver=None, reattached_host=False, interrupt=interrupt_first),
+            "second": SimpleNamespace(driver=None, reattached_host=False, interrupt=second_interrupt),
+        }
+        monkeypatch.setattr(legacy, "_cancel_turns_on_redeploy", True)
+        monkeypatch.setattr(facade.engine, "get_actor", lambda sid: actors.get(sid) or get_actor(sid))
+
+        async def running(**_kwargs: Any) -> list[str]:
+            return ["first", "second"] if asyncio.current_task() is other and not leave_other.is_set() else []
+
+        monkeypatch.setattr(facade, "_v2_running_session_ids_async", running)
     monkeypatch.setattr(legacy, "graceful_cancel_for_redeploy", graceful)
     monkeypatch.setattr(facade, "exact_end_cutover_blocked", lambda: blocked and asyncio.current_task() is owner)
     try:
@@ -227,6 +247,7 @@ async def test_overlapping_drain_refuses_success_after_gate_owner_rolls_back(
         leave_other.set()
         result = await asyncio.wait_for(other, 2)
         assert result["drained"] is False and result["reason"] == "drain_gate_changed"
+        second_interrupt.assert_not_awaited()
         assert not legacy.is_draining
     finally:
         leave_owner.set()
@@ -2437,12 +2458,21 @@ async def test_reap_and_conditional_park_retain_an_unresolved_launch_assignment(
     tmp_path: Path, conditional: bool,
 ) -> None:
     class LostLaunch(_FakeTransport):
+        visible = False
+
         async def launch(self, **kwargs: Any) -> HostRegistration:
             await super().launch(**kwargs)
             raise TransportUnavailableError("fixture: lost launch reply")
 
         async def list_registrations(self, session_id: str | None = None) -> list[HostRegistration]:
-            return []
+            if not self.visible:
+                return []
+            found = await super().list_registrations(session_id)
+            return [*(replace(reg, launch_id="different-launch") for reg in found), *found]
+
+        async def stop_host(self, reg: HostRegistration, *, secret_hex: str = "") -> bool:
+            assert reg == self.registrations[reg.session_id]
+            return await super().stop_host(reg, secret_hex=secret_hex)
 
     transport = LostLaunch()
     sid, key = "unresolved-park-launch", "park"
@@ -2466,6 +2496,13 @@ async def test_reap_and_conditional_park_retain_an_unresolved_launch_assignment(
         receipt = after.engine._store.get(scope=f"session:{sid}", dedup_key=key)
         assert receipt is None or receipt.status.value == "pending"
         assert transport.stop_calls == 0 and sid in transport.registrations
+        if not conditional:
+            view = after.get_session(sid)
+            assert view.status.value != "stopped" and view.liveness_state() == "disconnected"
+            transport.visible = True
+            stopped = await after.stop_session(sid, reap_host=True, dedup_key=key)
+            assert stopped.status.value == "stopped" and sid not in transport.registrations
+            assert transport.stop_calls == 1 and db.get_worktree_ownership("retained") is None
     finally:
         await after.shutdown_core_v2()
         db.close()
@@ -3182,7 +3219,7 @@ async def test_demoted_daemon_does_not_run_cold_recovery_after_route_changes(
             demote()
         return True
 
-    async def cleanup(_facade: CoreV2SessionFacade) -> bool:
+    async def cleanup(_facade: CoreV2SessionFacade, **_kwargs: Any) -> bool:
         assert during == "cleanup"
         demote()
         return True
@@ -3200,6 +3237,68 @@ async def test_demoted_daemon_does_not_run_cold_recovery_after_route_changes(
         assert changed
         recover.assert_not_awaited()
     finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["stopping", "deleting"])
+async def test_post_exit_recovery_refuses_shared_writes_after_waiting_through_demotion(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    from fastapi import FastAPI
+    from zdd import diagnostics, process_exit, routing
+    from agent_bridge import app as bridge_app, cold_outages
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid, key = "retirement-waiting-for-demotion", "owned-before-demotion"
+    scope = f"session:{sid}"
+    route = tmp_path / "routing"
+    route.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(route))
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    first = routing.publish_active(route, bind="127.0.0.1", port=31000, pid=300, process_start_time="300")
+    owner, _ = routing.publish_active_with_previous(
+        route, bind="127.0.0.1", port=31001, pid=301, process_start_time="301", demote_existing=True,
+    )
+    monkeypatch.setattr(process_exit, "observe_original_exit", Mock(return_value=True))
+    recover = AsyncMock(return_value=0)
+    monkeypatch.setattr(cold_outages, "recover", recover)
+    app = FastAPI()
+    app.state.ready = True
+    app.state.session_manager = facade
+    app.state.cold_predecessor = first
+    running: asyncio.Task[int] | None = None
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        if phase == "deleting":
+            persist_fence(facade._registry, sid, phase)
+            db.delete_session(sid, release_ownership=True)
+        else:
+            facade.engine._store.acquire(scope=scope, dedup_key=key, kind="end-stop")
+            facade._retain_end_worktree(sid, receipt=(scope, key))
+        lock = facade._turn_lock_for(sid)
+        async with lock:
+            entered = asyncio.Event()
+            acquire = lock.acquire
+
+            async def waiting() -> bool:
+                entered.set()
+                return await acquire()
+
+            monkeypatch.setattr(lock, "acquire", waiting)
+            running = asyncio.create_task(bridge_app._recover_owned_cold(app, owner, predecessor_exited=True))
+            await asyncio.wait_for(entered.wait(), 2)
+            routing.publish_active(route, bind="127.0.0.1", port=31002, pid=302, process_start_time="302")
+        assert await running == 0
+        assert facade._require_record(sid).exact_end_phase == phase
+        assert db.exact_end_worktree_held(sid) == (phase == "stopping")
+        recover.assert_not_awaited()
+    finally:
+        if running is not None:
+            await asyncio.gather(running, return_exceptions=True)
         await facade.shutdown_core_v2()
         db.close()
 
@@ -3433,6 +3532,44 @@ async def test_heartbeat_reconciles_startup_turns_before_retrying_blocked_attach
         assert not after._registry.list_turns_by_status(sid, "dispatched")
         assert after._registry.list_turns_by_status(sid, "unknown_interrupted")
         assert transport.launch_calls == 1
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_marks_dispatched_turn_unknown_without_resuming_dormant_session(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid = "dormant-interrupted-startup"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        record = before._require_record(sid)
+        before._registry.allocate_turn_index(sid, prompt="sent", dedup_key="old", initial_status="dispatched")
+        before._registry.update_runtime(
+            sid, state=SessionState.STOPPED, launch_id=record.launch_id, last_acked=0,
+            background_recovery_enabled=False,
+        )
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        attach = AsyncMock()
+        restore = Mock()
+        monkeypatch.setattr(after.engine._reconciler, "_attach_fn", attach)
+        monkeypatch.setattr(after, "_restore_progress_from_events", restore)
+        assert await after.reattach_session_hosts() == 0
+        assert not after._registry.list_turns_by_status(sid, "dispatched")
+        interrupted, = after._registry.list_turns_by_status(sid, "unknown_interrupted")
+        assert interrupted["dedup_key"] == "old"
+        assert after._require_record(sid).state is SessionState.STOPPED
+        attach.assert_not_awaited()
+        restore.assert_not_called()
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
     finally:
         await after.shutdown_core_v2()
         db.close()

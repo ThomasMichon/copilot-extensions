@@ -37,6 +37,7 @@ _MACHINE = "3" * 32
 class _Manager:
     def __init__(self, *_args: Any, **_kwargs: Any) -> None:
         self.config: SSHConfig | None = None
+        self.disconnect = AsyncMock()
 
     async def ensure_connected(self, _key: str, source: Any, *_args: Any, **_kwargs: Any) -> None:
         self.config = source.get_ssh_config()
@@ -109,7 +110,7 @@ async def test_profile_swap_after_admission_cannot_change_commands_forward_or_re
 
 @pytest.mark.parametrize("options", [
     b"  RemoteForward 1234\n", b"  ForwardAgent yes\n", b"  ForkAfterAuthentication yes\n",
-    b"Match exec fixture\n", b"  ProxyCommand fixture\n", b"  Include fixture\n",
+    b"Match exec fixture\n", b"  ProxyCommand fixture\n", b"  ProxyJump fixture\n", b"  Include fixture\n",
     b"  HostName replacement.example.com\n",
 ])
 def test_unowned_directives_are_refused_before_config_creation(options: bytes) -> None:
@@ -298,6 +299,7 @@ async def test_driver_teardown_retains_profile_until_deferred_command_and_forwar
             await owner.aclose()
         assert copy.read_bytes() == _ORIGINAL
         forward.cancel.assert_not_awaited()
+        cast(_Manager, remote._manager).disconnect.assert_not_awaited()
         with pytest.raises(TransportUnavailableError, match="forward-owner-closing"):
             await owner.open_tunnel(reg)
     finally:
@@ -305,6 +307,9 @@ async def test_driver_teardown_retains_profile_until_deferred_command_and_forwar
         await close_remote()
     assert not copy.parent.exists()
     forward.cancel.assert_awaited_once()
+    cast(_Manager, remote._manager).disconnect.assert_awaited_once_with(
+        remote._key, redact_diagnostics=True, require_exit=True,
+    )
 
 
 @pytest.mark.asyncio
