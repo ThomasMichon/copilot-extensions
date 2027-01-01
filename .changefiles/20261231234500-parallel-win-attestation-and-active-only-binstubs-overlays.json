@@ -1,0 +1,13 @@
+{
+  "comment": "Parallelize Windows gh attestation verify via per-worker XDG_CACHE_HOME TUF isolation and scope update-time binstubs overlay refresh to anchors plus live projection worktrees",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

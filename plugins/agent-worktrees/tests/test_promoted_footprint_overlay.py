@@ -1687,6 +1687,139 @@ def test_refresh_managed_overlays_keeps_settings_and_ledger_consistent_on_concur
     assert gen1_market != gen2_market
 
 
+def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_falls_back_on_stale_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    import time as _time
+    from agent_worktrees import _promoted_overlay_discovery as disc, app_footprint, config as cfg, installer, repos, tracking
 
+    suite_root = tmp_path / "suite"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "promoted"
+    _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
+    _write_override_config(suite_root, footprint)
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
 
+    anchor = _init_git_repo(tmp_path / "demo-anchor")
+    live_wt = _init_git_repo(tmp_path / "live-wt")
+    live_idle_bridge_wt = _init_git_repo(tmp_path / "live-idle-bridge-wt")
+    unobserved_wt = _init_git_repo(tmp_path / "unobserved-wt")
+    foreign_wt = _init_git_repo(tmp_path / "foreign-wt")
+    missing_rec_wt = _init_git_repo(tmp_path / "missing-rec-wt")
+    exited_busy_wt = _init_git_repo(tmp_path / "exited-busy-wt")
+    dormant_wt = _init_git_repo(tmp_path / "dormant-wt")
 
+    tdir = tmp_path / "tracking"
+    tdir.mkdir()
+
+    def _rec(wid: str, path: Path) -> tracking.WorktreeRecord:
+        (tdir / f"{wid}.yaml").write_text(f"worktree_id: {wid}\n", encoding="utf-8")
+        return tracking.WorktreeRecord(
+            worktree_id=wid, branch=f"worktree/{wid}", worktree_path=str(path),
+            repo="demo", machine="test-host", platform="windows", status="active",
+            started_at="2026-12-31T00:00:00", last_resumed_at="2026-12-31T00:00:00",
+            resume_count=1, title=None, completed_at=None,
+        )
+
+    by_name = {
+        "wt-live.yaml": _rec("wt-live", live_wt),
+        "wt-live-bridge.yaml": _rec("wt-live-bridge", live_idle_bridge_wt),
+        "wt-unobserved.yaml": _rec("wt-unobserved", unobserved_wt),
+        "wt-foreign.yaml": _rec("wt-foreign", foreign_wt),
+    }
+
+    db_path = tmp_path / "worktrees-current.sqlite3"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE worktrees_projection_head "
+        "(project TEXT, schema_version INTEGER, generation TEXT, revision INTEGER, observed_at REAL, row_count INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE worktrees_projection_row (project TEXT, worktree_id TEXT, payload TEXT)"
+    )
+    now = _time.time()
+    # Resident production writer persists schema_version = 2 (NAMING_FREE_STORAGE_VERSION).
+    conn.execute("INSERT INTO worktrees_projection_head VALUES (?, 2, 'g', 1, ?, 8)", ("demo", now))
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-live", json.dumps({"status": "active", "session_lock_live": True, "path": str(live_wt)})),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-live-bridge", json.dumps({"status": "active", "session_bridge_live": True, "live_rest": "idle", "path": str(live_idle_bridge_wt)})),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-unobserved", json.dumps({"status": "active", "session_lock_live": None, "session_lock_observation_unavailable": True, "mux_observation_unavailable": True, "path": str(unobserved_wt)})),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-foreign", json.dumps({"status": "active", "session_lock_live": True, "path": str(foreign_wt)})),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-missing-rec", json.dumps({"status": "active", "session_lock_live": True, "path": str(missing_rec_wt)})),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-exited-busy", json.dumps({"status": "active", "session_lock_live": False, "session_bound_live": False, "session_bridge_live": False, "mux_session": False, "live_rest": "busy", "path": str(exited_busy_wt)})),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-dormant", json.dumps({"status": "active", "session_lock_live": False, "mux_session": False, "live_rest": "idle", "path": str(dormant_wt)})),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-archived", json.dumps({"status": "archived", "session_lock_live": True, "path": str(dormant_wt)})),
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(app_footprint, "projection_path", lambda _root: db_path)
+    monkeypatch.setattr(
+        installer, "read_projects_registry",
+        lambda strict=False: {"projects": {"demo": {"anchor": str(anchor)}}},
+    )
+    monkeypatch.setattr(repos, "list_repos", lambda strict=False: [])
+    monkeypatch.setattr(cfg, "tracking_dir", lambda _repo=None: tdir)
+    monkeypatch.setattr(
+        tracking, "list_records",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("active_only must not scan all YAMLs for covered repo")),
+    )
+    monkeypatch.setattr(tracking, "load_record", lambda path, **_kw: by_name[Path(path).name])
+    monkeypatch.setattr(disc, "load_config_cached", lambda _r, _c: object())
+    monkeypatch.setattr(disc, "is_local_admitted_record", lambda rec, _cfg: rec.worktree_id != "wt-foreign")
+    list_wt_calls: list[Path] = []
+
+    def _fake_list_wt(a: Path) -> list[Path]:
+        list_wt_calls.append(a)
+        return [anchor, live_wt, live_idle_bridge_wt, unobserved_wt, exited_busy_wt, dormant_wt]
+
+    monkeypatch.setattr(pfo, "_list_live_git_worktrees", _fake_list_wt)
+
+    report = pfo.refresh_managed_overlays(
+        suite_root=suite_root, env={}, ensure_trust=False, active_only=True,
+    )
+    assert report["errors"] == []
+    assert list_wt_calls == []
+    checked = {Path(item["checkout"]).resolve() for item in report["results"]}
+    assert checked == {anchor.resolve(), live_wt.resolve(), live_idle_bridge_wt.resolve(), unobserved_wt.resolve()}
+    assert not (foreign_wt / pfo._SETTINGS_REL).exists()
+    assert not (missing_rec_wt / pfo._SETTINGS_REL).exists()
+    assert not (dormant_wt / pfo._SETTINGS_REL).exists()
+    assert not (exited_busy_wt / pfo._SETTINGS_REL).exists()
+
+    # Stale projection (>24h) falls back to normal discovery including dormant worktrees.
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE worktrees_projection_head SET observed_at = ?", (now - 90000.0,))
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(tracking, "list_records", lambda *_a, **_kw: [])
+    fallback = pfo.refresh_managed_overlays(
+        suite_root=suite_root, env={}, ensure_trust=False, active_only=True,
+    )
+    assert fallback["errors"] == []
+    assert list_wt_calls == [anchor.resolve()]
+    assert dormant_wt.resolve() in {Path(item["checkout"]).resolve() for item in fallback["results"]}
