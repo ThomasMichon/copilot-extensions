@@ -75,6 +75,38 @@ def test_resolve_new_json_emits_sanitized_json_for_git_error(
     assert "core.longpaths" not in message
 
 
+def test_resolve_new_json_preserves_error_line_after_unquoted_and_multiline_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("EXAMPLE_MULTILINE_SECRET", "env-line-one\nenv-line-two")
+    exc = GitError(
+        ["git", "worktree", "add", str(tmp_path / "wt")],
+        128,
+        (
+            "TOKEN=synthetic-token\n"
+            'PASSWORD="quoted-secret-one\nquoted-secret-two"\n'
+            "env-line-one\nenv-line-two\n"
+            "fatal: cannot create worktree"
+        ),
+    )
+    args = _stub_new_resolve(monkeypatch, tmp_path, exc)
+    rc = resolve_cli.cmd_resolve(args)
+    assert rc == 1
+    payload = json.loads(capfd.readouterr().out)
+    message = payload["error"]
+    assert "git worktree failed (exit 128)" in message
+    assert "fatal: cannot create worktree" in message
+    for secret in (
+        "synthetic-token",
+        "quoted-secret-one",
+        "quoted-secret-two",
+        "env-line-one",
+        "env-line-two",
+    ):
+        assert secret not in message
+    assert "[REDACTED]" in message
+
+
 @pytest.mark.parametrize(
     ("exc", "expected"),
     [

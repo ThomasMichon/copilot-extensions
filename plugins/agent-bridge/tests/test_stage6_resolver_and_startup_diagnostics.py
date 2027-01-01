@@ -70,6 +70,24 @@ def test_unquoted_credential_line_redaction_preserves_subsequent_error_line() ->
     assert "fatal: worktree index locked" in detail
 
 
+@pytest.mark.contract("agent_bridge.transport.resolver_diagnostics")
+def test_multiline_quoted_and_env_credentials_are_redacted_while_preserving_error() -> None:
+    stderr = (
+        'TOKEN="first-secret-line\nsecond-secret-line"\n'
+        "env-secret-alpha\nenv-secret-beta\n"
+        "fatal: worktree creation aborted"
+    )
+    detail = resolver_failure_detail(
+        "",
+        stderr,
+        environment={"EXAMPLE_MULTILINE_TOKEN": "env-secret-alpha\nenv-secret-beta"},
+    )
+    for secret in ("first-secret-line", "second-secret-line", "env-secret-alpha", "env-secret-beta"):
+        assert secret not in detail
+    assert "[REDACTED]" in detail
+    assert "fatal: worktree creation aborted" in detail
+
+
 @pytest.mark.asyncio
 @pytest.mark.contract("agent_bridge.transport.resolver_diagnostics")
 async def test_local_launch_preparation_maps_stage6_tail_cause_to_typed_422() -> None:

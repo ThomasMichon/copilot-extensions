@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from typing import Any
 
-from agent_procutil.diagnostics import _INPUT_LIMIT, safe_diagnostic_text
+from agent_procutil.diagnostics import (
+    _ANSI,
+    _INPUT_LIMIT,
+    _SECRET_ASSIGNMENT,
+    _SECRET_ENV,
+    _normalized_text,
+)
 from agent_procutil.owned_process import OwnedCleanupError
 
 from .git_errors import GitError
@@ -37,12 +44,56 @@ def _git_subcommand(cmd: list[str]) -> str:
     return "command"
 
 
+def _normalize_multiline(text: str) -> str:
+    cleaned = _ANSI.sub("", text[:_INPUT_LIMIT]).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [
+        " ".join("".join(c for c in line if c.isprintable() or c in (" ", "\t")).split())
+        for line in cleaned.split("\n")
+    ]
+    return "\n".join(line for line in lines if line)
+
+
+def _redact_env_values(text: str, values: set[str]) -> str:
+    if not values:
+        return text
+    pattern = "|".join(re.escape(value) for value in sorted(values, key=len, reverse=True))
+    return re.sub(pattern, "[REDACTED]", text)
+
+
+def _sanitize_multiline(raw: str) -> str:
+    multiline = _normalize_multiline(raw)
+    if not multiline:
+        return ""
+    multiline = re.sub(r"(?i)\bBearer\s+[^\s,;\"']+", "Bearer [REDACTED]", multiline)
+    multiline = re.sub(r"://[^/\s@]+@", "://[REDACTED]@", multiline)
+    multiline = re.sub(
+        r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b",
+        "[REDACTED]",
+        multiline,
+    )
+    multiline = _SECRET_ASSIGNMENT.sub(r"\1[REDACTED]", multiline)
+    multiline_values = {
+        _normalize_multiline(value)
+        for name, value in os.environ.items()
+        if value and _SECRET_ENV.fullmatch(name)
+    } - {""}
+    multiline = _redact_env_values(multiline, multiline_values)
+    flattened = " ".join(multiline.split())
+    flat_values = {
+        _normalized_text(value)
+        for name, value in os.environ.items()
+        if value and _SECRET_ENV.fullmatch(name)
+    } - {""}
+    return _redact_env_values(flattened, flat_values)
+
+
 def _bounded_diagnostic(raw: str, limit: int) -> str:
     if not raw:
         return ""
     if len(raw) > _INPUT_LIMIT:
         return "details omitted: oversized"
-    return safe_diagnostic_text(raw, limit)
+    sanitized = _sanitize_multiline(raw)
+    return sanitized[:limit] + ("..." if len(sanitized) > limit else "")
 
 
 def format_creation_failure(exc: Exception) -> str:

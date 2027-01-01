@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping
 
 from agent_procutil.diagnostics import (
+    _ANSI,
     _INPUT_LIMIT,
+    _SECRET_ASSIGNMENT,
+    _SECRET_ENV,
     _normalized_text as _normalized_text,
     _safe_text as _safe_text,
     structured_resolver_error as structured_resolver_error,
@@ -20,6 +24,55 @@ _STDERR_WITH_STRUCTURED_ERROR_LIMIT = 400
 _STDERR_ONLY_LIMIT = 800
 _ELLIPSIS = " ... "
 _OVERSIZED_STDERR_NOTICE = "resolver stderr exceeded diagnostic size limit (omitted)"
+
+
+def _normalize_multiline(text: str) -> str:
+    """Strip ANSI and non-printable controls while preserving line breaks."""
+    cleaned = _ANSI.sub("", text[:_INPUT_LIMIT]).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [
+        " ".join("".join(c for c in line if c.isprintable() or c in (" ", "\t")).split())
+        for line in cleaned.split("\n")
+    ]
+    return "\n".join(line for line in lines if line)
+
+
+def _redact_env_values(text: str, values: set[str]) -> str:
+    if not values:
+        return text
+    pattern = "|".join(re.escape(value) for value in sorted(values, key=len, reverse=True))
+    return re.sub(pattern, "[REDACTED]", text)
+
+
+def _sanitize_multiline(
+    text: str, environment: Mapping[str, str] | None = None,
+) -> str:
+    """Redact multiline credentials and env secrets before flattening newlines."""
+    multiline = _normalize_multiline(text)
+    if not multiline:
+        return ""
+    multiline = re.sub(r"(?i)\bBearer\s+[^\s,;\"']+", "Bearer [REDACTED]", multiline)
+    multiline = re.sub(r"://[^/\s@]+@", "://[REDACTED]@", multiline)
+    multiline = re.sub(
+        r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b",
+        "[REDACTED]",
+        multiline,
+    )
+    multiline = _SECRET_ASSIGNMENT.sub(r"\1[REDACTED]", multiline)
+    multiline_values = {
+        _normalize_multiline(value)
+        for source in (os.environ, environment or {})
+        for name, value in source.items()
+        if value and _SECRET_ENV.fullmatch(name)
+    } - {""}
+    multiline = _redact_env_values(multiline, multiline_values)
+    flattened = " ".join(multiline.split())
+    flat_values = {
+        _normalized_text(value)
+        for source in (os.environ, environment or {})
+        for name, value in source.items()
+        if value and _SECRET_ENV.fullmatch(name)
+    } - {""}
+    return _redact_env_values(flattened, flat_values)
 
 
 def _clip_head_tail(text: str, limit: int) -> str:
@@ -39,20 +92,16 @@ def _bounded_stderr_detail(
 ) -> str:
     """Sanitize complete bounded stderr before clipping head and tail.
 
-    Sanitizes line-by-line so an unquoted assignment (e.g. ``TOKEN=...``)
-    cannot swallow subsequent diagnostic lines after newline flattening, and
-    never samples raw slices of oversized stderr before redaction.
+    Preserves line breaks through structural and environment secret redaction
+    so multiline quoted/environment secrets are fully redacted while unquoted
+    assignments cannot swallow subsequent diagnostic lines. Never samples raw
+    slices of oversized stderr before redaction.
     """
     if not stderr:
         return ""
     if len(stderr) > _INPUT_LIMIT:
         return _OVERSIZED_STDERR_NOTICE[:limit]
-    lines = [
-        cleaned
-        for line in stderr.splitlines()
-        if (cleaned := _safe_text(line, _INPUT_LIMIT, environment))
-    ]
-    sanitized = " ".join(lines)
+    sanitized = _sanitize_multiline(stderr, environment)
     if not sanitized:
         return ""
     return _clip_head_tail(sanitized, limit)
