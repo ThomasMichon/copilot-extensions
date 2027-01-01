@@ -389,31 +389,6 @@ def _run_footprint_json(
         raise
 
 
-def export_prepared_manager_footprint(
-    tool: Path, snapshot: Path, output: Path, *,
-    deadline: float, environment: dict[str, str] | None = None,
-) -> Path:
-    """Export an already-prepared ``worktree-manager`` snapshot into a footprint directory."""
-    remaining = deadline - time.monotonic()
-    if not math.isfinite(remaining) or not 0 < remaining <= 7200:
-        raise ValueError("Manager footprint export requires a live finite deadline")
-    provider = tool.parent / "application_footprint.py"
-    if not provider.is_file() or not output.is_absolute() or not snapshot.is_absolute():
-        raise ValueError("Manager footprint export requires available tooling and absolute paths")
-    engine = _runtime_installer().engine
-    native: Callable[[Path], str] = engine._native_retained_path
-    command = [
-        native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
-        "--export-snapshots", json.dumps({"worktree-manager": native(snapshot)}, sort_keys=True),
-        "--output", native(output / "footprint"), "--timeout", str(remaining),
-    ]
-    return _run_footprint_json(
-        engine, provider, command, output,
-        label="Manager footprint export", heartbeat="export-manager-footprint",
-        remaining=remaining, deadline=deadline, environment=environment,
-    )
-
-
 def _load_local_promoted_fs(tool: Path) -> Any | None:
     fs_helper = tool.parent / "_local_promoted_footprint_fs.py"
     if not fs_helper.is_file():

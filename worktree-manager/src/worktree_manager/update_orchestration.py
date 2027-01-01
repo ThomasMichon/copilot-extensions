@@ -43,10 +43,18 @@ def _run_pinned_self_update(
         if prepared.manager_already_current:
             return result_cls(action="already-current", version=version)
         if prepared.manager_prepared_footprint is not None:
-            fp, commit, tree = prepared.manager_prepared_footprint
+            fp, commit, tree, manager_deadline = prepared.manager_prepared_footprint
             return runtime_application_update.install_prepared_footprint(
                 self_install.default_root().resolve(), fp,
                 expected_commit=commit, expected_tree=tree, dry_run=False,
+                deadline=manager_deadline,
+            )
+        if prepared.manager_preparation_error is not None:
+            return result_cls(
+                action="error",
+                previous=self_install.current_version(self_install.default_root().resolve()),
+                version=None,
+                reason=prepared.manager_preparation_error,
             )
 
     pin_key: str | None = None

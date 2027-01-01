@@ -21,7 +21,6 @@ from .runtime_source import ResolvedSource, SourceAcquisitionError, _git, acquir
 from .runtime_source_config import RuntimeSource, configured_source
 from .runtime_source_prepare import (
     _preparation_heartbeat,
-    export_prepared_manager_footprint,
     prepare_applications,
     prepare_footprint,
     prepare_local_applications,
@@ -69,7 +68,8 @@ class PreparedSuite:
     reused_bridge_slot: Path | None = None
     verified_inventory: dict[str, Any] | None = None
     manager_already_current: bool = False
-    manager_prepared_footprint: tuple[Path, str, str] | None = None
+    manager_prepared_footprint: tuple[Path, str, str, float] | None = None
+    manager_preparation_error: str | None = None
     _custody: ExitStack | None = field(default=None, repr=False, compare=False)
 
     def close(self) -> None:
@@ -643,7 +643,8 @@ def prepare_suite(
     all_runtimes_current = False
     reused_bridge_slot: Path | None = None
     manager_already_current = False
-    manager_prepared_footprint: tuple[Path, str, str] | None = None
+    manager_prepared_footprint: tuple[Path, str, str, float] | None = None
+    manager_preparation_error: str | None = None
     with (nullcontext(runtime_source) if runtime_source is not None else _acquire_with_heartbeat(
         effective, environment=environment, deadline=deadline,
     )) as resolved:
@@ -752,57 +753,27 @@ def prepare_suite(
                 for name in to_prepare
                 if name in prepared_extras
             }
-            batch_names = (
-                tuple([*to_prepare, "worktree-manager"])
-                if prepare_manager_in_suite and not manager_already_current and "worktree-manager" not in to_prepare
-                else tuple(to_prepare)
-            )
-            enlarged_batch = "worktree-manager" in batch_names and "worktree-manager" not in to_prepare
-            now = time.monotonic()
-            # Reserve half of the remaining preparation window for a managed-only retry so
-            # enlarged + fallback attempts never exceed the outer SUITE_PREPARATION_MAX_S budget.
-            batch_deadline = now + max(0.0, deadline - now) * 0.5 if enlarged_batch else deadline
             try:
                 snapshots = prepare_applications(
-                    tool, resolved, batch_names, output, deadline=batch_deadline,
+                    tool, resolved, tuple(to_prepare), output, deadline=deadline,
                     environment=environment,
                     extras=prepare_extras,
                 )
-            except (ValueError, RuntimeError, subprocess.SubprocessError, TimeoutError) as error:
-                if enlarged_batch:
-                    retry_output = output.parent / uuid.uuid4().hex
-                    try:
-                        snapshots = prepare_applications(
-                            tool, resolved, tuple(to_prepare), retry_output,
-                            deadline=deadline,
-                            environment=environment,
-                            extras=prepare_extras,
-                        )
-                    except ValueError as retry_error:
-                        raise SuitePreparationError(str(retry_error)) from retry_error
-                elif isinstance(error, ValueError):
-                    raise SuitePreparationError(str(error)) from error
-                else:
-                    raise
-            manager_snapshot = snapshots.pop("worktree-manager", None)
-            if manager_snapshot is not None:
-                try:
-                    fp = export_prepared_manager_footprint(
-                        tool, manager_snapshot, output / "manager-footprint",
-                        deadline=deadline, environment=environment,
-                    )
-                    manager_prepared_footprint = (fp, resolved.commit, resolved.tree)
-                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                    manager_prepared_footprint = None
-        elif prepare_manager_in_suite and not manager_already_current:
+            except ValueError as error:
+                raise SuitePreparationError(str(error)) from error
+        if prepare_manager_in_suite and not manager_already_current:
+            # Prepare Manager on the already-acquired suite checkout under Manager's own
+            # MANAGER_SELF_UPDATE_BUDGET_S so managed-runtime budgets and SUITE_RUNNER_TIMEOUT_S
+            # remain isolated and exact.
+            manager_deadline = time.monotonic() + MANAGER_SELF_UPDATE_BUDGET_S
             try:
                 fp = prepare_footprint(
                     tool, resolved, output / "manager-footprint",
-                    deadline=deadline, environment=environment,
+                    deadline=manager_deadline, environment=environment,
                 )
-                manager_prepared_footprint = (fp, resolved.commit, resolved.tree)
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                manager_prepared_footprint = None
+                manager_prepared_footprint = (fp, resolved.commit, resolved.tree, manager_deadline)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, TimeoutError) as error:
+                manager_preparation_error = f"Manager application update failed: {error}"
     if all_runtimes_current:
         return PreparedSuite(
             list(arguments),
@@ -814,6 +785,7 @@ def prepare_suite(
             verified_inventory=inventory,
             manager_already_current=manager_already_current,
             manager_prepared_footprint=manager_prepared_footprint,
+            manager_preparation_error=manager_preparation_error,
         )
     forwarded_args = append_skip_modules(arguments, skip_unchanged)
     records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in to_prepare}
@@ -831,4 +803,5 @@ def prepare_suite(
         verified_inventory=inventory,
         manager_already_current=manager_already_current,
         manager_prepared_footprint=manager_prepared_footprint,
+        manager_preparation_error=manager_preparation_error,
     )
