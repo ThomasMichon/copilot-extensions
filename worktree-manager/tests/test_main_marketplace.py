@@ -4669,7 +4669,7 @@ def test_engine_origin_rejects_duplicate_keys_in_user_settings(tmp_path: Path) -
     ).replace("}}}}", "}}}")
     (copilot / "settings.json").write_text(dup_json, encoding="utf-8")
 
-    with pytest.raises(ValueError, match="Duplicate JSON key"):
+    with pytest.raises(ValueError, match="(?i)duplicate"):
         eo._registrations(copilot)
 
     assert (

@@ -107,15 +107,23 @@ def _error(operation: str, source: str, detail: str) -> RuntimeError:
 
 
 def _read_user_settings(path: Path) -> dict[str, Any]:
-    """Read a user settings file with the bounded, duplicate-rejecting parser."""
-    from . import _promoted_user_settings_rollback as rb
-
-    try:
-        _prefix, value, existed = rb._read_settings_bounded(path)
-    except rb.UserSettingsRollbackError as exc:
-        raise ValueError(str(exc)) from exc
-    if not existed:
+    """Read a user settings file with installation-context's bounded, duplicate-rejecting parser."""
+    ic = _bundled_ic()
+    if not os.path.lexists(path):
         return {}
+    if not path.is_file() or ic._lj(path) or not ic._ochain(path):
+        raise ValueError(f"User settings '{path}' unreadable.")
+    t1 = ic._ALLOW_JSON_BANNER.set(True)
+    t2 = ic._MAX_JSON_BYTES.set(ic._MAX_SET_B)
+    try:
+        value = ic.read_json(path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError(str(exc)) from exc
+    finally:
+        ic._ALLOW_JSON_BANNER.reset(t1)
+        ic._MAX_JSON_BYTES.reset(t2)
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected JSON object: {path}")
     for key in ("enabledPlugins", "extraKnownMarketplaces"):
         if any(k != key and k.lower() == key.lower() for k in value):
             raise ValueError(f"Case-conflicting {key} key in {path}")
