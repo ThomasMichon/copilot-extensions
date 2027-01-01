@@ -10,7 +10,7 @@ import stat
 import sys
 import time
 from collections.abc import Iterator, Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import promoted_footprint
@@ -602,3 +602,78 @@ def mirror_ready_for_restamp(
     if issue is not None:
         return issue
     return verify_profile_cache_for_restamp(copilot_home, deadline=deadline)
+
+
+def validate_marketplace_entries(
+    dirs: set[Path], files: dict[Path, tuple[bytes, bool]],
+) -> None:
+    """Validate extracted marketplace tar entries in memory using the same rules as _validate_marketplace_directory."""
+    if Path(".changefiles") in dirs or Path(".changefiles") in files or any(
+        p.parts and p.parts[0] == ".changefiles" for p in (*dirs, *files)
+    ):
+        raise promoted_footprint.PromotedFootprintError(
+            "Refusing to publish raw source tree (.changefiles present) to main-marketplace"
+        )
+    manifest_key = next(
+        (Path(*PurePosixPath(rel).parts) for rel in promoted_footprint._MARKETPLACE_JSON_CANDIDATES
+         if Path(*PurePosixPath(rel).parts) in files or Path(*PurePosixPath(rel).parts) in dirs),
+        None,
+    )
+    if manifest_key is None:
+        raise promoted_footprint.PromotedFootprintError(
+            "Promoted-footprint marketplace directory is missing marketplace.json"
+        )
+    if manifest_key not in files:
+        raise promoted_footprint.PromotedFootprintError(
+            f"marketplace.json must be an ordinary regular file: {manifest_key}"
+        )
+    raw_manifest = files[manifest_key][0]
+    if len(raw_manifest) > promoted_footprint.MAX_METADATA_BYTES:
+        raise promoted_footprint.PromotedFootprintError(
+            "marketplace.json exceeds its 1 MiB metadata budget"
+        )
+    try:
+        parsed = json.loads(
+            raw_manifest.decode("utf-8"),
+            object_pairs_hook=promoted_footprint._unique_object_pairs,
+        )
+    except (UnicodeError, ValueError) as exc:
+        raise promoted_footprint.PromotedFootprintError(
+            f"Promoted-footprint marketplace.json is invalid JSON: {exc}"
+        ) from exc
+    plugins = parsed.get("plugins") if isinstance(parsed, dict) else None
+    if not isinstance(plugins, list) or not plugins:
+        raise promoted_footprint.PromotedFootprintError(
+            "Promoted-footprint marketplace.json must declare a non-empty plugins list"
+        )
+    for index, entry in enumerate(plugins):
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"].strip():
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace.json plugins[{index}] is malformed"
+            )
+        raw_source = entry.get("source")
+        if (
+            not isinstance(raw_source, str) or not raw_source or raw_source != raw_source.strip()
+            or raw_source.startswith(("/", "\\")) or "\\" in raw_source or ":" in raw_source
+        ):
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace.json plugin {entry['name']!r} lacks a valid relative source"
+            )
+        source_rel = PurePosixPath(raw_source)
+        parts = tuple(part for part in source_rel.parts if part != ".")
+        if source_rel.is_absolute() or any(part == ".." for part in source_rel.parts) or not parts:
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace.json plugin {entry['name']!r} escapes marketplace root"
+            )
+        plugin_rel = Path(*parts)
+        if plugin_rel not in dirs:
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace is missing plugin directory for {entry['name']!r}"
+            )
+        if not any(
+            plugin_rel.joinpath(*PurePosixPath(rel).parts) in files
+            for rel in promoted_footprint._PLUGIN_JSON_CANDIDATES
+        ):
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace plugin {entry['name']!r} is missing plugin.json"
+            )

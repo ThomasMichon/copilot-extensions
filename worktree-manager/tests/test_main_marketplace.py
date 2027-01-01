@@ -4482,5 +4482,92 @@ def test_undo_journal_hardening_reapply_cli_migration_scoping_lock_free_rollback
         assert aw_diff["action"] == "pending_unavailable_settings" and ledger.is_file()
 
 
+def test_deferred_mirror_publication_disables_promoted_footprint_on_engine_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When main-marketplace sync is deferred while an interruption marker remains,
+    prepare_suite() sets mirror_publication_deferred=True and update_orchestration passes
+    COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE=1 to the engine invocation."""
+    from contextlib import nullcontext
+    from typing import Any
+    from worktree_manager import (
+        engine_client,
+        manager_update_check,
+        promoted_footprint as pf_mod,
+        runtime_source_update as rsu,
+        self_install,
+        update_orchestration as uo,
+    )
+
+    repo, (c1, t1), _ = _make_promoted_repo(tmp_path)
+    resolved = ResolvedSource(RuntimeSource("main", repo="https://github.com/OtherOrg/copilot-extensions.git"), repo, c1, t1, c1, c1)
+    suite = tmp_path / "suite"
+    (suite / "main-marketplace").mkdir(parents=True)
+    (suite / "main-marketplace" / main_marketplace.IN_PROGRESS_MARKER_NAME).write_text("{}", encoding="utf-8")
+
+    # 1. prepare_suite sets mirror_publication_deferred=True when sync_main_marketplace raises MirrorSyncDeferredError.
+    monkeypatch.setattr(rsu, "effective_selection", lambda _s: resolved.selection)
+    monkeypatch.setattr(rsu, "configured_source", lambda: resolved.selection)
+    monkeypatch.setattr(rsu, "_on_profile_new_footprint", lambda: True)
+    monkeypatch.setattr(rsu, "_preparer", lambda: tmp_path / "preparer")
+    monkeypatch.setattr(rsu, "default_root", lambda: suite / "apps" / "worktree-manager")
+    monkeypatch.setattr(rsu, "resolve_leased_promoted_override", lambda *_a, **_kw: nullcontext(None))
+    monkeypatch.setattr(rsu, "_acquire_with_heartbeat", lambda *_a, **_kw: nullcontext(resolved))
+    monkeypatch.setattr(rsu, "_targets", lambda *_a, **_kw: ["agent-worktrees"])
+    monkeypatch.setattr(rsu, "_active_source_targets", lambda *_a, **_kw: ["agent-worktrees"])
+    monkeypatch.setattr(rsu, "_profiles_and_extras", lambda *_a, **_kw: ({"agent-worktrees": {}}, {}))
+    monkeypatch.setattr(rsu, "prepare_applications", lambda *_a, **_kw: {"agent-worktrees": tmp_path / "snap"})
+    monkeypatch.setattr(engine_client, "engine_base_command", lambda: ["agent-worktrees"])
+    monkeypatch.setattr(engine_client, "installed_engine_command", lambda _env: ["agent-worktrees"])
+    monkeypatch.setattr(engine_client, "run_json", lambda *_a, **_kw: {"plugins": [{"name": "agent-worktrees"}]})
+    monkeypatch.setattr(
+        main_marketplace,
+        "sync_main_marketplace",
+        lambda *_a, **_kw: (_ for _ in ()).throw(main_marketplace.MirrorSyncDeferredError("mismatched repository")),
+    )
+    prepared = rsu.prepare_suite(None, [], environment={"HOME": str(tmp_path)})
+    assert prepared.payload_marketplace is None
+    assert prepared.mirror_publication_deferred is True
+
+    # 2. update_orchestration.run_update_steps passes COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE=1 to the engine handoff.
+    captured_envs: list[dict[str, str] | None] = []
+
+    class _FakeRun:
+        def child_environment(self, env: dict[str, str] | None) -> dict[str, str]:
+            return dict(env or {})
+        def self_update_phase(self) -> Any:
+            return nullcontext(None)
+        def say(self, *_a: Any, **_kw: Any) -> None:
+            pass
+        def record_self_update(self, *_a: Any, **_kw: Any) -> None:
+            pass
+        def record_engine_error(self, *_a: Any, **_kw: Any) -> None:
+            pass
+        def record_engine_exit(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+    monkeypatch.setattr(uo, "preflight_runtime_source", lambda *_a, **_kw: True)
+    monkeypatch.setattr(uo, "_run_pinned_self_update", lambda *_a, **_kw: self_install.SelfUpdateResult(action="already-current", version="1.0.0"))
+    monkeypatch.setattr(rsu, "prepare_suite", lambda *_a, **_kw: prepared)
+    monkeypatch.setattr(manager_update_check, "invalidate", lambda: None)
+
+    def _fake_run_passthrough(_project: Any, _argv: Any, **options: Any) -> int:
+        captured_envs.append(options.get("environment"))
+        return 0
+
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", _fake_run_passthrough)
+    monkeypatch.setattr(uo, "reconcile_post_update", lambda *_a, **_kw: None)
+    rc = uo.run_update_steps(
+        [],
+        _FakeRun(),  # type: ignore[arg-type]
+        version="1.0.0",
+        environment={"HOME": str(tmp_path)},
+    )
+    assert rc == 0
+    assert len(captured_envs) == 1 and captured_envs[0] is not None
+    assert captured_envs[0].get(pf_mod.OVERRIDE_DISABLE_ENV) == "1"
+    assert "COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF" not in captured_envs[0]
+
+
 
 

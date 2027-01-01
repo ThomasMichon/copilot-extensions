@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 LIB = Path(__file__).resolve().parent.parent
+REPO = LIB.parent.parent
 COMMIT = "a" * 40
 
 
@@ -150,14 +151,16 @@ def _make_counting_path_shim(bash: str, shim_dir: Path, log_file: Path) -> str:
     return _to_sh(bash, shim_dir)
 
 
-def _measure_python(fx: dict[str, Any], *, warm_runs: int) -> dict[str, Any]:
+def _measure_python(fx: dict[str, Any], *, warm_runs: int, subcommand: str = "resolve") -> dict[str, Any]:
     cmd = [
-        sys.executable, str(LIB / "installation_context.py"), "resolve",
+        sys.executable, str(LIB / "installation_context.py"), subcommand,
         "--payload-root", str(fx["payload"]),
         "--plugin-id", "agent-worktrees",
         "--copilot-home", str(fx["copilot"]),
         "--durable-home", str(fx["durable"]),
     ]
+    if subcommand == "status":
+        cmd.extend(["--legacy-root", str(Path(fx["env"]["HOME"]) / ".agent-worktrees")])
     if fx["project"] is not None:
         cmd.extend(["--project-root", str(fx["project"])])
     t0 = time.perf_counter()
@@ -189,34 +192,59 @@ def _measure_python(fx: dict[str, Any], *, warm_runs: int) -> dict[str, Any]:
 
     setattr(subprocess, "Popen", _counting_popen)
     try:
-        ic_mod.resolve_payload_source(
-            payload_root=fx["payload"], plugin_id="agent-worktrees",
-            copilot_home=fx["copilot"], durable_home=fx["durable"],
-            project_root=fx["project"], environment=fx["env"],
-        )
+        if subcommand == "status":
+            ic_mod.resolve_installation_mode(
+                payload_root=fx["payload"], plugin_id="agent-worktrees",
+                legacy_root=Path(fx["env"]["HOME"]) / ".agent-worktrees",
+                copilot_home=fx["copilot"], durable_home=fx["durable"],
+                project_root=fx["project"], environment=fx["env"],
+            )
+        else:
+            ic_mod.resolve_payload_source(
+                payload_root=fx["payload"], plugin_id="agent-worktrees",
+                copilot_home=fx["copilot"], durable_home=fx["durable"],
+                project_root=fx["project"], environment=fx["env"],
+            )
     finally:
         setattr(subprocess, "Popen", orig_popen)
-    return {
+    doc = json.loads(res0.stdout)
+    out: dict[str, Any] = {
         "cold_ms": round(cold_ms, 2),
         "warm_median_ms": round(statistics.median(warm_ms), 2),
         "warm_min_ms": round(min(warm_ms), 2),
         "warm_max_ms": round(max(warm_ms), 2),
         "child_processes": popen_calls,
-        "resolved_canonical": json.loads(res0.stdout)["source"]["canonical"],
     }
+    if isinstance(doc.get("source"), dict) and "canonical" in doc["source"]:
+        out["resolved_canonical"] = doc["source"]["canonical"]
+    elif "status" in doc:
+        out["status"] = doc["status"]
+    return out
 
 
-def _measure_bash(bash: str, fx: dict[str, Any], *, warm_runs: int, work_dir: Path) -> dict[str, Any]:
+def _measure_bash(
+    bash: str, fx: dict[str, Any], *, warm_runs: int, work_dir: Path, subcommand: str = "resolve",
+) -> dict[str, Any]:
     sh_env = dict(fx["env"])
     if os.name == "nt":
         sh_env["HOME"] = _to_sh(bash, Path(fx["env"]["HOME"]))
-    cmd = [
-        bash, _to_sh(bash, LIB / "installation-context.sh"), "resolve",
-        "--payload-root", _to_sh(bash, fx["payload"]),
-        "--plugin-id", "agent-worktrees",
-        "--copilot-home", _to_sh(bash, fx["copilot"]),
-        "--durable-home", _to_sh(bash, fx["durable"]),
-    ]
+    if subcommand == "status":
+        sh_env["COPILOT_HOME"] = _to_sh(bash, fx["copilot"])
+        cmd = [
+            bash, _to_sh(bash, LIB / "installation-context.sh"), "status",
+            "--payload-root", _to_sh(bash, fx["payload"]),
+            "--plugin-id", "agent-worktrees",
+            "--legacy-root", _to_sh(bash, Path(fx["env"]["HOME"]) / ".agent-worktrees"),
+            "--durable-home", _to_sh(bash, fx["durable"]),
+        ]
+    else:
+        cmd = [
+            bash, _to_sh(bash, LIB / "installation-context.sh"), subcommand,
+            "--payload-root", _to_sh(bash, fx["payload"]),
+            "--plugin-id", "agent-worktrees",
+            "--copilot-home", _to_sh(bash, fx["copilot"]),
+            "--durable-home", _to_sh(bash, fx["durable"]),
+        ]
     if fx["project"] is not None:
         cmd.extend(["--project-root", _to_sh(bash, fx["project"])])
     t0 = time.perf_counter()
@@ -251,24 +279,87 @@ def _measure_bash(bash: str, fx: dict[str, Any], *, warm_runs: int, work_dir: Pa
     counts: dict[str, int] = {}
     for ln in lines:
         counts[ln] = counts.get(ln, 0) + 1
-    return {
+    doc = json.loads(res0.stdout)
+    out: dict[str, Any] = {
         "cold_ms": round(cold_ms, 2),
         "warm_median_ms": round(statistics.median(warm_ms), 2),
         "warm_min_ms": round(min(warm_ms), 2),
         "warm_max_ms": round(max(warm_ms), 2),
         "external_child_processes": len(lines),
         "external_child_breakdown": counts,
-        "resolved_canonical": json.loads(res0.stdout)["source"]["canonical"],
+    }
+    if isinstance(doc.get("source"), dict) and "canonical" in doc["source"]:
+        out["resolved_canonical"] = doc["source"]["canonical"]
+    elif "status" in doc:
+        out["status"] = doc["status"]
+    return out
+
+
+def _measure_invoke_payload_runtime(bash: str, fx: dict[str, Any], *, warm_runs: int, work_dir: Path) -> dict[str, Any]:
+    """Measure the shipped ``invoke-payload-runtime.sh`` launcher cold/warm startup and child counts on POSIX."""
+    payload = Path(fx["payload"])
+    src_plugin = REPO / "plugins" / "agent-worktrees"
+    for sub in ("bin", "scripts"):
+        dst_sub = payload / sub
+        if not dst_sub.exists():
+            shutil.copytree(src_plugin / sub, dst_sub)
+    inv_env = dict(fx["env"])
+    inv_env["AGENT_WORKTREES_PAYLOAD_ROOT"] = _to_sh(bash, payload)
+    inv_env["AGENT_WORKTREES_NO_SELFPROVISION"] = "1"
+    inv_env["COPILOT_HOME"] = _to_sh(bash, Path(fx["copilot"]))
+    inv_env["COPILOT_EXTENSIONS_DURABLE_HOME"] = _to_sh(bash, Path(fx["durable"]))
+    cwd = str(fx["project"]) if fx["project"] is not None else str(Path(fx["env"]["HOME"]))
+    script_sh = _to_sh(bash, payload / "scripts" / "invoke-payload-runtime.sh")
+    cmd = [bash, script_sh, "invocation-contract"]
+    t0 = time.perf_counter()
+    res0 = subprocess.run(
+        cmd, env=inv_env, cwd=cwd, capture_output=True, text=True, encoding="utf-8", check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    cold_ms = (time.perf_counter() - t0) * 1000.0
+    warm_ms: list[float] = []
+    for _ in range(warm_runs):
+        t = time.perf_counter()
+        subprocess.run(
+            cmd, env=inv_env, cwd=cwd, capture_output=True, text=True, encoding="utf-8", check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        warm_ms.append((time.perf_counter() - t) * 1000.0)
+    shim_dir = work_dir / "shim"
+    log_file = work_dir / "children.log"
+    shim_sh = _make_counting_path_shim(bash, shim_dir, log_file)
+    count_cmd = [
+        bash, "--noprofile", "--norc", "-c",
+        'export PATH="$1:$PATH"; shift; exec bash "$@"',
+        "_", shim_sh, script_sh, "invocation-contract",
+    ]
+    subprocess.run(
+        count_cmd, env=inv_env, cwd=cwd, capture_output=True, text=True, encoding="utf-8", check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    lines = [ln.strip() for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()] if log_file.is_file() else []
+    counts: dict[str, int] = {}
+    for ln in lines:
+        counts[ln] = counts.get(ln, 0) + 1
+    return {
+        "exit_code": res0.returncode,
+        "cold_ms": round(cold_ms, 2),
+        "warm_median_ms": round(statistics.median(warm_ms), 2),
+        "warm_min_ms": round(min(warm_ms), 2),
+        "warm_max_ms": round(max(warm_ms), 2),
+        "external_child_processes": len(lines),
+        "external_child_breakdown": counts,
     }
 
 
 def main() -> int:
-    warm_runs = 5
+    warm_runs = 3
     bash = _find_bash()
     unavailable: list[str] = []
     if os.name == "nt":
         unavailable.append("OS page-cache drop (requires elevated/kernel flush; cold numbers measure fresh temp fixture + first process start)")
         unavailable.append("strace/execve kernel fork count for Bash subshells (unavailable on Windows; external command counts measured via PATH shim)")
+        unavailable.append("invoke-payload-runtime.sh and installation-context.sh status (POSIX-only account database lookup via getent//etc/passwd; measured installation_context.py status and installation-context.sh resolve on Windows)")
     elif shutil.which("strace") is None:
         unavailable.append("strace kernel fork count (strace not installed; external command counts measured via PATH shim)")
     if bash is None:
@@ -292,9 +383,17 @@ def main() -> int:
         base = Path(tmp)
         for name, stamped, with_checkout in scenarios:
             fx = _seed_fixture(base / name, stamped=stamped, with_checkout=with_checkout)
-            entry: dict[str, Any] = {"python": _measure_python(fx, warm_runs=warm_runs)}
+            entry: dict[str, Any] = {
+                "python_resolve": _measure_python(fx, warm_runs=warm_runs, subcommand="resolve"),
+                "python_status": _measure_python(fx, warm_runs=warm_runs, subcommand="status"),
+            }
             if bash is not None:
-                entry["bash"] = _measure_bash(bash, fx, warm_runs=warm_runs, work_dir=base / f"{name}-count")
+                entry["bash_resolve"] = _measure_bash(bash, fx, warm_runs=warm_runs, work_dir=base / f"{name}-count", subcommand="resolve")
+                if os.name != "nt":
+                    entry["bash_status"] = _measure_bash(bash, fx, warm_runs=warm_runs, work_dir=base / f"{name}-st-count", subcommand="status")
+                    entry["invoke_payload_runtime_sh"] = _measure_invoke_payload_runtime(
+                        bash, fx, warm_runs=warm_runs, work_dir=base / f"{name}-inv-count",
+                    )
             report["scenarios"][name] = entry
     print(json.dumps(report, indent=2))
     return 0

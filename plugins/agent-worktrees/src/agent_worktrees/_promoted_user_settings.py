@@ -100,69 +100,45 @@ else:
         fcntl.lockf(stream.fileno(), fcntl.LOCK_UN, 1, 0)
 
 
-def _is_fully_qualified(raw: str) -> bool:
-    if os.name == "nt":
-        return bool(_ABS_WIN_RE.match(raw))
-    return raw.startswith("/")
+def _is_fully_qualified(raw: str) -> bool: return bool(_ABS_WIN_RE.match(raw)) if os.name == "nt" else raw.startswith("/")
 
 
 def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in out:
-            raise PromotedFootprintOverlayError(f"Duplicate JSON key in settings: {key!r}")
-        out[key] = value
+    for k, v in pairs:
+        if k in out: raise PromotedFootprintOverlayError(f"Duplicate JSON key: {k!r}")
+        out[k] = v
     return out
 
 
 def _read_settings_bounded(path: Path) -> tuple[str, dict[str, Any], bool]:
-    """Read ``settings.json`` fail-closed, preserving leading ``//`` banner lines."""
     _require_plain_ancestors_and_leaf(path, allow_missing=True)
-    if not os.path.lexists(path):
-        return "", {}, False
-    try:
-        st = path.lstat()
-    except FileNotFoundError as exc:
-        raise _ConcurrentSettingsReplacement(f"Settings disappeared: {path}") from exc
-    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SETTINGS_BYTES:
-        raise PromotedFootprintOverlayError(f"Invalid or oversized settings file: {path}")
+    if not os.path.lexists(path): return "", {}, False
+    try: st = path.lstat()
+    except FileNotFoundError as exc: raise _ConcurrentSettingsReplacement(f"Settings disappeared: {path}") from exc
+    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SETTINGS_BYTES: raise PromotedFootprintOverlayError(f"Invalid or oversized settings: {path}")
     try:
         with open_binary_shared(path) as stream:
             fst = os.fstat(stream.fileno())
-            if not stat.S_ISREG(fst.st_mode):
-                raise PromotedFootprintOverlayError(f"Settings target is not a regular file: {path}")
-            if (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino):
-                raise _ConcurrentSettingsReplacement(f"Settings identity changed: {path}")
+            if not stat.S_ISREG(fst.st_mode): raise PromotedFootprintOverlayError(f"Not a regular file: {path}")
+            if (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino): raise _ConcurrentSettingsReplacement(f"Settings identity changed: {path}")
             raw_bytes = stream.read(MAX_SETTINGS_BYTES + 1)
-    except FileNotFoundError as exc:
-        raise _ConcurrentSettingsReplacement(f"Settings disappeared: {path}") from exc
-    if len(raw_bytes) > MAX_SETTINGS_BYTES:
-        raise PromotedFootprintOverlayError(f"Settings file exceeds {MAX_SETTINGS_BYTES} byte limit: {path}")
-    try:
-        text = raw_bytes.decode("utf-8-sig")
-    except UnicodeError as exc:
-        raise PromotedFootprintOverlayError(f"Invalid UTF-8 in {path}: {exc}") from exc
+    except FileNotFoundError as exc: raise _ConcurrentSettingsReplacement(f"Settings disappeared: {path}") from exc
+    if len(raw_bytes) > MAX_SETTINGS_BYTES: raise PromotedFootprintOverlayError(f"Settings exceeds {MAX_SETTINGS_BYTES} bytes: {path}")
+    try: text = raw_bytes.decode("utf-8-sig")
+    except UnicodeError as exc: raise PromotedFootprintOverlayError(f"Invalid UTF-8 in {path}: {exc}") from exc
     prefix, body = _split_leading_banner(text)
-    if not body.strip():
-        return prefix, {}, True
-    try:
-        parsed = json.loads(body, object_pairs_hook=_unique_object_pairs)
-    except (ValueError, RecursionError) as exc:
-        raise PromotedFootprintOverlayError(f"Malformed JSON in {path}: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise PromotedFootprintOverlayError(f"Expected a JSON object in {path}")
+    if not body.strip(): return prefix, {}, True
+    try: parsed = json.loads(body, object_pairs_hook=_unique_object_pairs)
+    except (ValueError, RecursionError) as exc: raise PromotedFootprintOverlayError(f"Malformed JSON in {path}: {exc}") from exc
+    if not isinstance(parsed, dict): raise PromotedFootprintOverlayError(f"Expected JSON object in {path}")
     return prefix, parsed, True
 
 
 def _render_settings(path: Path, prefix: str, data: dict[str, Any]) -> bytes:
-    try:
-        serialized = json.dumps(data, indent=2, allow_nan=False)
-    except ValueError as exc:
-        raise PromotedFootprintOverlayError(
-            f"Refusing to write non-finite JSON values to {path}: {exc}"
-        ) from exc
-    if prefix and not prefix.endswith(("\n", "\r")):
-        prefix = prefix + "\n"
+    try: serialized = json.dumps(data, indent=2, allow_nan=False)
+    except ValueError as exc: raise PromotedFootprintOverlayError(f"Non-finite JSON for {path}: {exc}") from exc
+    if prefix and not prefix.endswith(("\n", "\r")): prefix = prefix + "\n"
     rendered = (prefix + serialized + "\n").encode("utf-8")
     if len(rendered) > MAX_SETTINGS_BYTES:
         raise PromotedFootprintOverlayError(
@@ -205,81 +181,56 @@ def _file_mutation_lock(target_path: Path, thread_lock: threading.Lock, *, timeo
     _require_plain_ancestors_and_leaf(target_path.parent, allow_missing=False)
     _require_plain_ancestors_and_leaf(lp, allow_missing=True)
     dl = time.monotonic() + timeout
-    if not thread_lock.acquire(timeout=timeout):
-        raise PromotedFootprintOverlayError(f"Timed out waiting for lock: {lp}")
+    if not thread_lock.acquire(timeout=timeout): raise PromotedFootprintOverlayError(f"Timed out waiting for lock: {lp}")
     stream: BinaryIO | None = None
     locked = False
     try:
-        if os.path.lexists(lp) and not stat.S_ISREG(lp.lstat().st_mode):
-            raise PromotedFootprintOverlayError(f"Lock target is not a regular file: {lp}")
+        if os.path.lexists(lp) and not stat.S_ISREG(lp.lstat().st_mode): raise PromotedFootprintOverlayError(f"Lock target is not a regular file: {lp}")
         stream = lp.open("a+b")
         while True:
-            try:
-                _lock_byte(stream)
-                locked = True
-                break
+            try: _lock_byte(stream); locked = True; break
             except OSError as exc:
-                if time.monotonic() >= dl:
-                    raise PromotedFootprintOverlayError(f"Timed out waiting for lock: {lp}") from exc
+                if time.monotonic() >= dl: raise PromotedFootprintOverlayError(f"Timed out waiting for lock: {lp}") from exc
                 time.sleep(0.02)
         yield
     finally:
         if locked and stream is not None:
-            try:
-                _unlock_byte(stream)
-            except OSError:
-                pass
+            try: _unlock_byte(stream)
+            except OSError: pass
         if stream is not None:
-            try:
-                stream.close()
-            except OSError:
-                pass
+            try: stream.close()
+            except OSError: pass
         thread_lock.release()
 
 
 @contextmanager
 def _settings_mutation_lock(settings_path: Path, *, timeout: float = 5.0) -> Iterator[None]:
     try:
-        with _shared_settings_mutation_lock(settings_path, timeout=timeout):
-            yield
-    except PluginStateError as exc:
-        raise PromotedFootprintOverlayError(str(exc)) from exc
+        with _shared_settings_mutation_lock(settings_path, timeout=timeout): yield
+    except PluginStateError as exc: raise PromotedFootprintOverlayError(str(exc)) from exc
 
 
-def _user_ledger_path(suite_root: Path) -> Path:
-    return suite_root / "agent-worktrees" / USER_LEDGER_FILE_NAME
-
-
-def _normalize_settings_key(settings_path: Path) -> str:
-    return os.path.normcase(os.path.normpath(os.path.abspath(str(settings_path))))
+def _user_ledger_path(suite_root: Path) -> Path: return suite_root / "agent-worktrees" / USER_LEDGER_FILE_NAME
+def _normalize_settings_key(settings_path: Path) -> str: return os.path.normcase(os.path.normpath(os.path.abspath(str(settings_path))))
 
 
 def _read_regular_json_bounded(path: Path, *, max_bytes: int, label: str) -> dict[str, Any]:
     _require_plain_ancestors_and_leaf(path, allow_missing=False)
     try:
         st = path.lstat()
-        if not stat.S_ISREG(st.st_mode):
-            raise PromotedFootprintOverlayError(f"{label} is not a regular file: {path}")
-        if st.st_size > max_bytes:
-            raise PromotedFootprintOverlayError(f"{label} exceeds size limit: {path}")
+        if not stat.S_ISREG(st.st_mode): raise PromotedFootprintOverlayError(f"{label} is not a regular file: {path}")
+        if st.st_size > max_bytes: raise PromotedFootprintOverlayError(f"{label} exceeds size limit: {path}")
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
         with os.fdopen(os.open(path, flags), "rb") as s:
             fst = os.fstat(s.fileno())
-            if not stat.S_ISREG(fst.st_mode) or (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino):
-                raise PromotedFootprintOverlayError(f"{label} identity changed during read: {path}")
+            if not stat.S_ISREG(fst.st_mode) or (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino): raise PromotedFootprintOverlayError(f"{label} identity changed during read: {path}")
             raw = s.read(max_bytes + 1)
-    except PromotedFootprintOverlayError:
-        raise
-    except OSError as exc:
-        raise PromotedFootprintOverlayError(f"Failed to read {label} {path}: {exc}") from exc
-    if len(raw) > max_bytes:
-        raise PromotedFootprintOverlayError(f"{label} exceeds size limit: {path}")
-    try:
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object_pairs)
-    except (UnicodeError, ValueError, RecursionError) as exc:
-        raise PromotedFootprintOverlayError(f"Malformed {label} JSON in {path}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise PromotedFootprintOverlayError(f"Invalid {label}: expected JSON object in {path}")
+    except PromotedFootprintOverlayError: raise
+    except OSError as exc: raise PromotedFootprintOverlayError(f"Failed to read {label} {path}: {exc}") from exc
+    if len(raw) > max_bytes: raise PromotedFootprintOverlayError(f"{label} exceeds size limit: {path}")
+    try: data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object_pairs)
+    except (UnicodeError, ValueError, RecursionError) as exc: raise PromotedFootprintOverlayError(f"Malformed {label} JSON in {path}: {exc}") from exc
+    if not isinstance(data, dict): raise PromotedFootprintOverlayError(f"Invalid {label}: expected JSON object in {path}")
     return data
 
 

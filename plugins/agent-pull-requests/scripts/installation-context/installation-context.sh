@@ -1608,7 +1608,8 @@ _mroot() { local h="" c u="${HOME:-}"; _is_win_shell && [[ -n "${USERPROFILE:-}"
 _sel_new() { local LC_ALL=C s="${1:-$DURABLE_HOME}/install-footprint" v="" sz; _pu "$s" && _rf "$s" && sz="$(wc -c < "$s")" && ((sz <= 32)) || return 1; IFS= read -r -d '' v < "$s" || true; ((${#v} == sz)) || return 1; v="${v#$'\xef\xbb\xbf'}"; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"; _lc_into v "$v"; [[ "$v" == new ]]; }
 _sch1() { local sc=""; _js sc "$1" schema; [[ "$sc" == "$2" && "$(_jt "$1" version)" == number && "$(_jp "$1" version)" == 1 ]]; }
 _ord_pr() { _pu "$1" && [[ -d "$1" ]] && _ne "$1/.changefiles" && { [[ "${2:-}" == true ]] || _ne "$1/.local-promotion-in-progress.json"; }; }
-_vpipe() { local r="$1" pp="$1/.github/release-pipeline-state.json" dh=""; [[ ! -L "$r/.github" ]] && _rf "$pp" && _sch1 "$pp" copilot-extensions.release-pipeline-state || return 1; _js dh "$pp" "last_promotion${SEP}dev_head"; [[ "$dh" =~ ^[0-9a-f]{40}$ ]] && _vmp "$r" "${2:-}"; }
+_vpipe_hdr() { local r="$1" pp="$1/.github/release-pipeline-state.json" dh=""; [[ ! -L "$r/.github" ]] && _rf "$pp" && _sch1 "$pp" copilot-extensions.release-pipeline-state || return 1; _js dh "$pp" "last_promotion${SEP}dev_head"; [[ "$dh" =~ ^[0-9a-f]{40}$ ]]; }
+_vpipe() { _vpipe_hdr "$1" && _vmp "$1" "${2:-}"; }
 _vpo() {
     local d="$1" sp="$2" rd="$3"
     (
@@ -1658,7 +1659,7 @@ resolve_standing_main_logical_source() {
     local _ns _nk _nc _nr; _ns="$(normalize_source "@_UJ" "" "$ch" 2>/dev/null && printf '%s\n%s\n%s.\n' "$SOURCE_KIND" "$SOURCE_CANONICAL" "$SOURCE_REF")" || return 1
     { IFS= read -r _nk; IFS= read -r _nc; IFS= read -r _nr || true; } <<<"$_ns"; SOURCE_KIND="$_nk"; SOURCE_CANONICAL="$_nc"; SOURCE_REF="${_nr%.}"; return 0
 }
-_chk_usp() { [[ ! -L "$1" && -f "$1" && -r "$1" ]] || fail "User settings '$1' is unreadable or not a regular file."; local m s; m="$(stat_file_metadata "$1")" && s="$(metadata_size "$m")" && [[ "$s" =~ ^[0-9]+$ ]] || fail "Cannot stat user settings '$1'."; ((s <= 2097152)) || fail "User settings '$1' exceeds 2097152 bytes."; }
+_chk_usp() { [[ ! -L "$1" && -f "$1" && -r "$1" ]] || fail "User settings '$1' unreadable."; local m s; m="$(stat_file_metadata "$1")" && s="$(metadata_size "$m")" && [[ "$s" =~ ^[0-9]+$ ]] || fail "Cannot stat '$1'."; ((s <= 2097152)) || fail "User settings '$1' exceeds 2097152 bytes."; }
 resolve_installed_evidence() {
     local pl="$1" ch="$2" pr="$3" inst rel k pn fi="" sid sp dp pfx dt hc=false is_st is_hp ddir rdp ap=true rk rc rr vsr u
     local -a sps=("$ch/settings.json" "$ch/settings.local.json") lb=(user user-local) bs=("$ch" "$ch") lo=(false false) dk=() dc=() dr=() dl=() dpth=() dloc=() drp=() dst=() dhp=()
@@ -1668,13 +1669,17 @@ resolve_installed_evidence() {
     if [[ -n "$pr" ]]; then local q="project:$pr"; sps+=("$pr/.claude/settings.json" "$pr/.claude/settings.local.json" "$pr/.github/copilot/settings.json" "$pr/.github/copilot/settings.local.json"); lb+=("$q" "$q" "$q" "$q"); bs+=("$pr" "$pr" "$pr" "$pr"); lo+=(false false false true); fi
     for ((i=0;i<${#sps[@]};i++)); do
         sp="${sps[i]}"; u=0; [[ "${lb[i]}" == user* ]] && u=1
-        if ((u)); then [[ -e "$sp" || -L "$sp" ]] || continue; _chk_usp "$sp"; else [[ -f "$sp" ]] || continue; fi
-        dp="extraKnownMarketplaces${SEP}${k}"; JSON_ALLOW_BANNER=$u
-        dt="$(_jt "$sp" "$dp")" || { JSON_ALLOW_BANNER=0; return 1; }; if [[ -z "$dt" ]]; then JSON_ALLOW_BANNER=0; continue; fi; pfx="${dp}${SEP}source"
-        [[ "$(_jt "$sp" "$pfx")" == object ]] || { JSON_ALLOW_BANNER=0; fail "Marketplace '$k' has no source in '$sp'."; }
-        rdp=""; ((u)) || [[ "${lo[i]}" == true ]] && { _js rdp "$sp" "${pfx}${SEP}path"; _wp rdp "$rdp"; [[ -n "$rdp" && "$rdp" != /* ]] && rdp="${bs[i]}/$rdp"; }
-        normalize_source "$sp" "$pfx" "${bs[i]}" || { JSON_ALLOW_BANNER=0; return 1; }; JSON_ALLOW_BANNER=0; is_st=false; is_hp=false
-        ((u)) && [[ "$k" == copilot-extensions && "$SOURCE_KIND" == directory && -z "$SOURCE_REF" && "$SOURCE_CANONICAL" == directory:* ]] && { ddir="${SOURCE_CANONICAL#directory:}"; if [[ -n "${_SM_C_SP:-}" && "$sp" == "$_SM_C_SP" ]] && _pe "$ddir" "$_SM_C_DIR" 2>/dev/null; then SOURCE_KIND="$_SM_C_K"; SOURCE_CANONICAL="$_SM_C_C"; SOURCE_REF="$_SM_C_R"; is_st=true; is_hp="$_SM_C_HP"; else vsr="$(_vsmr "$ddir" "$rdp" false)" && resolve_standing_main_logical_source "$ddir" "$sp" "$ch" "$vsr" "$pn" && { is_st=true; is_hp="$_SM_HP"; } || true; fi; }
+        if [[ -n "${_SM_C_SP:-}" && "$sp" == "$_SM_C_SP" ]]; then
+            SOURCE_KIND="$_SM_C_K"; SOURCE_CANONICAL="$_SM_C_C"; SOURCE_REF="$_SM_C_R"; is_st=true; is_hp="$_SM_C_HP"; rdp=""
+        else
+            if ((u)); then [[ -e "$sp" || -L "$sp" ]] || continue; _chk_usp "$sp"; else [[ -f "$sp" ]] || continue; fi
+            dp="extraKnownMarketplaces${SEP}${k}"; JSON_ALLOW_BANNER=$u
+            dt="$(_jt "$sp" "$dp")" || { JSON_ALLOW_BANNER=0; return 1; }; if [[ -z "$dt" ]]; then JSON_ALLOW_BANNER=0; continue; fi; pfx="${dp}${SEP}source"
+            [[ "$(_jt "$sp" "$pfx")" == object ]] || { JSON_ALLOW_BANNER=0; fail "Marketplace '$k' has no source in '$sp'."; }
+            rdp=""; ((u)) || [[ "${lo[i]}" == true ]] && { _js rdp "$sp" "${pfx}${SEP}path"; _wp rdp "$rdp"; [[ -n "$rdp" && "$rdp" != /* ]] && rdp="${bs[i]}/$rdp"; }
+            normalize_source "$sp" "$pfx" "${bs[i]}" || { JSON_ALLOW_BANNER=0; return 1; }; JSON_ALLOW_BANNER=0; is_st=false; is_hp=false
+            ((u)) && [[ "$k" == copilot-extensions && "$SOURCE_KIND" == directory && -z "$SOURCE_REF" && "$SOURCE_CANONICAL" == directory:* ]] && { ddir="${SOURCE_CANONICAL#directory:}"; vsr="$(_vsmr "$ddir" "$rdp" false)" && resolve_standing_main_logical_source "$ddir" "$sp" "$ch" "$vsr" "$pn" && { is_st=true; is_hp="$_SM_HP"; } || true; }
+        fi
         sid="$SOURCE_KIND"$'\n'"$SOURCE_CANONICAL"$'\n'"$SOURCE_REF"; dk+=("$SOURCE_KIND"); dc+=("$SOURCE_CANONICAL"); dr+=("$SOURCE_REF"); dl+=("${lb[i]}"); dpth+=("$sp"); dloc+=("${lo[i]}"); drp+=("$rdp"); dst+=("$is_st"); dhp+=("$is_hp")
         if [[ -z "$fi" ]]; then fi="$sid"; rk="$SOURCE_KIND"; rc="$SOURCE_CANONICAL"; rr="$SOURCE_REF"; elif [[ "$sid" != "$fi" ]]; then hc=true; fi
     done
@@ -1761,15 +1766,13 @@ resolve_legacy_snapshot_evidence() {
     EVIDENCE_FOUND=true
 }
 
+_any_own() { local dr prf; for dr in "$1" "$DURABLE_HOME"; do prf="${dr%/*}"; : "${prf:=/}"; [[ -d "$dr/marketplaces" ]] || { [[ -n "$2" && -f "$prf/.$2/deploy-manifest.json" ]]; } && return 0; done; return 1; }
 _has_dir_spec() {
     local nm="$1" sr="$2" pid="$3" ref="${4:-}" dr fp mid ns dm prf
-    (SOURCE_KIND=directory; SOURCE_CANONICAL="directory:$nm"; SOURCE_REF="$ref"; derive_identity copilot-extensions || exit 1; fp="$SOURCE_FINGERPRINT"; mid="$MARKETPLACE_ID"; for dr in "$sr" "$DURABLE_HOME"; do ns="$dr/marketplaces/$mid/namespace.json"; [[ -f "$ns" ]] && validate_namespace_receipt "$ns" "$dr" 2>/dev/null && [[ "$NS_FINGERPRINT" == "$fp" ]] && exit 0; [[ -n "$pid" ]] && dirname_into prf "$dr" 2>/dev/null && dm="$prf/.$pid/deploy-manifest.json" && _pu "$dm" && _rf "$dm" && [[ "$(_jstr "$dm" "commandBinding${SEP}sourceFingerprint")" == "$fp" && "$(_jstr "$dm" "commandBinding${SEP}pluginId")" == "$pid" ]] && exit 0; done; exit 1) 2>/dev/null
+    _any_own "$sr" "$pid" || return 1
+    (SOURCE_KIND=directory; SOURCE_CANONICAL="directory:$nm"; SOURCE_REF="$ref"; derive_identity copilot-extensions || exit 1; fp="$SOURCE_FINGERPRINT"; mid="$MARKETPLACE_ID"; for dr in "$sr" "$DURABLE_HOME"; do ns="$dr/marketplaces/$mid/namespace.json"; [[ -f "$ns" ]] && validate_namespace_receipt "$ns" "$dr" 2>/dev/null && [[ "$NS_FINGERPRINT" == "$fp" ]] && exit 0; prf="${dr%/*}"; : "${prf:=/}"; [[ -n "$pid" ]] && dm="$prf/.$pid/deploy-manifest.json" && _pu "$dm" && _rf "$dm" && [[ "$(_jstr "$dm" "commandBinding${SEP}sourceFingerprint")" == "$fp" && "$(_jstr "$dm" "commandBinding${SEP}pluginId")" == "$pid" ]] && exit 0; done; exit 1) 2>/dev/null
 }
-_has_dir_owner() {
-    local mr="$1" sr="$2" pid="$3" wn=""
-    _has_dir_spec "$mr" "$sr" "$pid" && return 0
-    _win_native_into wn "$mr"; [[ "$wn" != "$mr" ]] && _has_dir_spec "$wn" "$sr" "$pid"
-}
+_has_dir_owner() { local wn=""; _any_own "$2" "$3" || return 1; _has_dir_spec "$1" "$2" "$3" && return 0; _win_native_into wn "$1"; [[ "$wn" != "$1" ]] && _has_dir_spec "$wn" "$2" "$3"; }
 resolve_directory_evidence() {
     local payload="$1" requested_plugin_id="$2" copilot_home="${3:-}" project_root="${4:-}" cursor manifest relative plugin_root source_base
     local name source_path candidate matches matched_name manifest_name records kind encoded_name encoded_source
@@ -1832,37 +1835,39 @@ resolve_directory_evidence() {
             canonical_path_into LOCATOR_MARKETPLACE_ROOT "$cursor" true || return
             SOURCE_CANONICAL="directory:$LOCATOR_MARKETPLACE_ROOT"
             SOURCE_REF=""
-            local _is_sm=false
-            if [[ "$manifest_name" == copilot-extensions && "${LOCATOR_MARKETPLACE_ROOT##*/}" == main-marketplace && -n "$copilot_home" && ( -e "$copilot_home/settings.json" || -L "$copilot_home/settings.json" ) ]]; then
-            local _sp="$copilot_home/settings.json" _sc="" _mr2="" _okc=0
-            _mroot _sc 2>/dev/null || _sc="$DURABLE_HOME"
-            for _sc in "$_sc" "$DURABLE_HOME"; do _sel_new "$_sc" && _cp _mr2 "$_sc/main-marketplace" 2>/dev/null && _pe "$LOCATOR_MARKETPLACE_ROOT" "$_mr2" 2>/dev/null && { _okc=1; break; }; done
-            if ((_okc)); then
-            _chk_usp "$_sp"
-            local _p="extraKnownMarketplaces${SEP}copilot-extensions${SEP}source" _sf="" _rc=0 _ft _fk _fv _sk="" _r="" _nr="" _sid="" _ok=1 _v="" _nc="" _co _ck _cc _cr _g1 _g2
-            _sf="$({ head -c 2097153 -- "$_sp" 2>/dev/null && printf 'X'; } | LC_ALL=C awk -f "$JSON_QUERY" -v mode=source-fields -v allow_banner=1 -v query_path="$_p" 2>/dev/null)" || _rc=$?
-            case "$_rc" in 0) ;; 3) _sf="" ;; 6) fail "User settings '$_sp' exceeds 2097152 bytes." ;; 7) fail "Cannot read user settings '$_sp'." ;; *) fail "Invalid user settings '$_sp'." ;; esac
-            if [[ -n "$_sf" ]]; then
-            while IFS=$'\t' read -r _fk _ft _fv; do case "$_fk" in
-            source) [[ "$_ft" == string ]] && { decode_hex_into _sk "$_fv"; _lc_into _sk "$_sk"; } || _ok=0 ;;
-            path) [[ "$_ft" == string ]] && decode_hex_into _r "$_fv" || [[ "$_ft" == null ]] || _ok=0 ;;
-            ref) [[ "$_ft" == string ]] && decode_hex_into _nr "$_fv" || [[ "$_ft" == null ]] || _ok=0 ;;
-            stableId) [[ "$_ft" == string ]] && decode_hex_into _sid "$_fv" || [[ "$_ft" == null ]] || _ok=0 ;;
-            esac; done <<<"$_sf"
-            if ((_ok)) && [[ ("$_sk" == directory || "$_sk" == local) && -z "$_nr$_sid" && -n "$_r" ]]; then
-            _wp _r "$_r"; [[ "$_r" != /* ]] && _r="$copilot_home/$_r"
-            if canonical_path_into _nc "$_r" false 2>/dev/null && _pe "$_nc" "$LOCATOR_MARKETPLACE_ROOT" 2>/dev/null && _v="$(_vsmr "$LOCATOR_MARKETPLACE_ROOT" "$_r" true "$matched_name")" && ! _has_dir_owner "$LOCATOR_MARKETPLACE_ROOT" "$_v" "$matched_name" && resolve_standing_main_logical_source "$LOCATOR_MARKETPLACE_ROOT" "$_sp" "$copilot_home" "$_v" "$matched_name"; then
-            _is_sm=true
-            if [[ "$_SM_HP" != true && -n "$project_root" ]]; then
-            _SM_C_SP="$_sp" _SM_C_DIR="$LOCATOR_MARKETPLACE_ROOT" _SM_C_K="$SOURCE_KIND" _SM_C_C="$SOURCE_CANONICAL" _SM_C_R="$SOURCE_REF" _SM_C_HP="$_SM_HP"
-            _co="$(resolve_installed_evidence "$copilot_home/installed-plugins/copilot-extensions/$matched_name" "$copilot_home" "$project_root" 2>/dev/null && printf '%s\n%s\n%s.\n' "$SOURCE_KIND" "$SOURCE_CANONICAL" "$SOURCE_REF")" || _co=""
-            _SM_C_SP=""
-            [[ -n "$_co" ]] && { { IFS= read -r _ck; IFS= read -r _cc; IFS= read -r _cr || true; } <<<"$_co"; _cr="${_cr%.}"; _g1="$(_gh_repo "$SOURCE_KIND" "$SOURCE_CANONICAL" "$SOURCE_REF")" && _g2="$(_gh_repo "$_ck" "$_cc" "$_cr")" && [[ "$_g1" == "$_g2" ]] && { SOURCE_KIND="$_ck"; SOURCE_CANONICAL="$_cc"; SOURCE_REF="$_cr"; }; } || true
-            fi; fi; fi; fi; fi; fi
-            EVIDENCE_PLUGIN_ID="$matched_name"; EVIDENCE_READABLE_NAME="$manifest_name"
-            if [[ "$_is_sm" == true ]]; then
-                if [[ "$SOURCE_KIND" == directory && "$SOURCE_CANONICAL" == directory:* ]] && _has_dir_spec "${SOURCE_CANONICAL#directory:}" "$_v" "$matched_name" "$SOURCE_REF"; then LOCATOR_KIND=directory; LOCATOR_MARKETPLACE_ROOT="${SOURCE_CANONICAL#directory:}"; else LOCATOR_KIND=installed; LOCATOR_COPILOT_HOME="$copilot_home"; LOCATOR_MARKETPLACE_KEY=copilot-extensions; LOCATOR_DECLARED_IN=(user); fi
-            else LOCATOR_KIND=directory; fi
+local _is_sm=false _mr="$LOCATOR_MARKETPLACE_ROOT"
+if [[ "$manifest_name" == copilot-extensions && "${_mr##*/}" == main-marketplace && -n "$copilot_home" && ( -e "$copilot_home/settings.json" || -L "$copilot_home/settings.json" ) ]]; then
+local _sp="$copilot_home/settings.json" _sc="" _mr2="" _okc=0
+_mroot _sc 2>/dev/null || _sc="$DURABLE_HOME"
+for _sc in "$_sc" "$DURABLE_HOME"; do _sel_new "$_sc" && _cp _mr2 "$_sc/main-marketplace" 2>/dev/null && _pe "$_mr" "$_mr2" 2>/dev/null && { _okc=1; break; }; done
+if ((_okc)); then
+[[ ! -L "$_sp" && -f "$_sp" && -r "$_sp" ]] || fail "User settings '$_sp' unreadable."
+local _p="extraKnownMarketplaces${SEP}copilot-extensions${SEP}source" _sf="" _rc=0 _ft _fk _fv _sk="" _r="" _nr="" _sid="" _ok=1 _v="" _nc="" _co _ck _cc _cr _g1 _g2
+_sf="$({ head -c 2097153 -- "$_sp" 2>/dev/null && printf 'X'; } | LC_ALL=C awk -f "$JSON_QUERY" -v mode=source-fields -v allow_banner=1 -v query_path="$_p" 2>/dev/null)" || _rc=$?
+case "$_rc" in 0) ;; 3) _sf="" ;; 6) fail "User settings '$_sp' exceeds 2097152 bytes." ;; 7) fail "Cannot read '$_sp'." ;; *) fail "Invalid user settings '$_sp'." ;; esac
+if [[ -n "$_sf" ]]; then
+while IFS=$'\t' read -r _fk _ft _fv; do case "$_fk" in
+source) [[ "$_ft" == string ]] && { decode_hex_into _sk "$_fv"; _lc_into _sk "$_sk"; } || _ok=0 ;;
+path) [[ "$_ft" == string ]] && decode_hex_into _r "$_fv" || [[ "$_ft" == null ]] || _ok=0 ;;
+ref) [[ "$_ft" == string ]] && decode_hex_into _nr "$_fv" || [[ "$_ft" == null ]] || _ok=0 ;;
+stableId) [[ "$_ft" == string ]] && decode_hex_into _sid "$_fv" || [[ "$_ft" == null ]] || _ok=0 ;;
+esac; done <<<"$_sf"
+if ((_ok)) && [[ ("$_sk" == directory || "$_sk" == local) && -z "$_nr$_sid" && -n "$_r" ]]; then
+_wp _r "$_r"; [[ "$_r" != /* ]] && _r="$copilot_home/$_r"
+if _ord_pr "$_sc/main-marketplace" true && _unlinked_to "$_r" "$_sc/main-marketplace" "$_mr2" && _cp _nc "$_r" false 2>/dev/null && _pe "$_nc" "$_mr" 2>/dev/null && ! _has_dir_owner "$_mr" "$_sc" "$matched_name" && resolve_standing_main_logical_source "$_mr" "$_sp" "$copilot_home" "$_sc" "$matched_name"; then
+_v="$_sc"
+if ! _ne "$_mr/.local-promotion-in-progress.json" || ! _vpipe_hdr "$_mr" || ! { [[ "$relative" == .github/plugin/marketplace.json || "$relative" == .claude-plugin/marketplace.json ]] && _pu "$manifest" && _has_ordinary_plugin_json "$payload"; }; then fail "Standing mirror '$_mr' is being refreshed; retry."; fi
+_is_sm=true
+if [[ "$_SM_HP" != true && -n "$project_root" ]]; then
+_SM_C_SP="$_sp" _SM_C_DIR="$_mr" _SM_C_K="$SOURCE_KIND" _SM_C_C="$SOURCE_CANONICAL" _SM_C_R="$SOURCE_REF" _SM_C_HP="$_SM_HP"
+_co="$(resolve_installed_evidence "$copilot_home/installed-plugins/copilot-extensions/$matched_name" "$copilot_home" "$project_root" 2>/dev/null && printf '%s\n%s\n%s.\n' "$SOURCE_KIND" "$SOURCE_CANONICAL" "$SOURCE_REF")" || _co=""
+_SM_C_SP=""
+[[ -n "$_co" ]] && { { IFS= read -r _ck; IFS= read -r _cc; IFS= read -r _cr || true; } <<<"$_co"; _cr="${_cr%.}"; _g1="$(_gh_repo "$SOURCE_KIND" "$SOURCE_CANONICAL" "$SOURCE_REF")" && _g2="$(_gh_repo "$_ck" "$_cc" "$_cr")" && [[ "$_g1" == "$_g2" ]] && { SOURCE_KIND="$_ck"; SOURCE_CANONICAL="$_cc"; SOURCE_REF="$_cr"; }; } || true
+fi; fi; fi; fi; fi; fi
+EVIDENCE_PLUGIN_ID="$matched_name"; EVIDENCE_READABLE_NAME="$manifest_name"
+if [[ "$_is_sm" == true ]]; then
+if [[ "$SOURCE_KIND" == directory && "$SOURCE_CANONICAL" == directory:* ]] && _has_dir_spec "${SOURCE_CANONICAL#directory:}" "$_v" "$matched_name" "$SOURCE_REF"; then LOCATOR_KIND=directory; LOCATOR_MARKETPLACE_ROOT="${SOURCE_CANONICAL#directory:}"; else LOCATOR_KIND=installed; LOCATOR_COPILOT_HOME="$copilot_home"; LOCATOR_MARKETPLACE_KEY=copilot-extensions; LOCATOR_DECLARED_IN=(user); fi
+else LOCATOR_KIND=directory; fi
             EVIDENCE_FOUND=true
             return 0
         done

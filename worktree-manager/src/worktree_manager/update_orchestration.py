@@ -619,6 +619,13 @@ def run_update_steps(
             passthrough_env = {
                 k: v for k, v in os.environ.items() if k != "COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF"
             }
+        if engine_marketplace is None and prepared.mirror_publication_deferred:
+            from . import promoted_footprint as _pf
+
+            if passthrough_env is None:
+                passthrough_env = dict(os.environ)
+            if not passthrough_env.get(_pf.OVERRIDE_ENV):
+                passthrough_env[_pf.OVERRIDE_DISABLE_ENV] = "1"
         if passthrough_env is not None:
             options["environment"] = passthrough_env
         if prepared.engine_command is not None:

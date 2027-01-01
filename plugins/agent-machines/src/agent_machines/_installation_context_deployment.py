@@ -344,17 +344,14 @@ def _spdir(rt: Path, v: Any, *, mp: bool = True) -> Path | None:
 
 def _droot(env: Mapping[str, str] | None, dh: str | os.PathLike[str] | None, *, mgr: bool = False) -> Path | None:
     e = os.environ if env is None else env
-    ht = (e.get("USERPROFILE") or e.get("HOME")) if os.name == "nt" else e.get("HOME")
-    h = Path(ht) if ht else Path.home()
+    h = Path(ht) if (ht := (e.get("USERPROFILE") or e.get("HOME")) if os.name == "nt" else e.get("HOME")) else Path.home()
     try: return _cp((h / f".{_CE}") if mgr else _default_durable_home(dh, h, e))
     except _P_ERR: return None
 
 
 def _snew(d: Path) -> bool:
     s = d / "install-footprint"
-    try:
-        st = s.lstat()
-        return _ochain(s) and stat.S_ISREG(st.st_mode) and st.st_size <= 32 and s.read_text(encoding="utf-8-sig").strip().lower() == "new"
+    try: return _ochain(s) and stat.S_ISREG((st := s.lstat()).st_mode) and st.st_size <= 32 and s.read_text(encoding="utf-8-sig").strip().lower() == "new"
     except (OSError, UnicodeError): return False
 
 
@@ -393,22 +390,19 @@ def _poctx(env: Mapping[str, str] | None, dh: str | os.PathLike[str] | None) -> 
                 rt = _sp(doc, "path").strip() if isinstance(doc, Mapping) and _sv1(doc, f"{_CE}.{_PF}-override") else ""
             except _P_ERR: return em
         elif _snew(d) and _ex(d / _MM): rt = str(d / _MM)
-    fp = _opdir(Path(rt).expanduser()) if rt else None
-    if fp is None: return em
+    if (fp := _opdir(Path(rt).expanduser()) if rt else None) is None: return em
     rr, al = Path(rt).expanduser(), []
     try:
         if _ex(fp / f"{_PF}.json"):
             if (p := _rlpm(fp)) is None: return em
             mf, c, t = p
-            gr = _pr(mf, "generation_dir")
-            if gr is not None and ((gp := _spdir(fp, gr, mp=False)) is None or _pe(gp, fp)): return em
+            if (gr := _pr(mf, "generation_dir")) is not None and ((gp := _spdir(fp, gr, mp=False)) is None or _pe(gp, fp)): return em
             if (mp := _spdir(fp, _pr(mf, "marketplace_dir"))) is None or (gr is not None and _pe(mp, fp)): return em
             al.append(mp)
             if (pr := _pr(mf, "persistent_marketplace_dir")) is not None:
                 if (pp := _spdir(fp, pr)) is None or _pe(pp, fp): return em
                 al.append(pp)
-            rp = fp / "marketplace-manifest.json"
-            if _ex(rp) and not _lj(rp):
+            if _ex(rp := fp / "marketplace-manifest.json") and not _lj(rp):
                 try: rc = read_json(rp)
                 except _P_ERR: rc = None
                 if isinstance(rc, Mapping) and _pr(rc, "source_commit") == c and _pr(rc, "source_tree") == t and (cm := _spdir(fp, "marketplace")) is not None: al.append(cm)
@@ -452,7 +446,7 @@ def _read_ledger_json(p: Path, mb: int | None = None) -> Mapping[str, Any] | Non
         def _ep(ps: list[tuple[str, Any]]) -> dict[str, Any]:
             o: dict[str, Any] = {}
             for k, v in ps:
-                if k in o: _fail(f"Duplicate JSON key '{k}'.")
+                if k in o: _fail(f"Duplicate key '{k}'.")
                 o[k] = v
             return o
         def _cc(obj: Any, sk: bool = False) -> None:
@@ -460,12 +454,12 @@ def _read_ledger_json(p: Path, mb: int | None = None) -> Mapping[str, Any] | Non
                 if not sk:
                     sn: dict[str, str] = {}
                     for k in obj:
-                        if (lk := k.lower()) in sn and sn[lk] != k: _fail(f"Case-variant keys: '{sn[lk]}'/'{k}'.")
+                        if (lk := k.lower()) in sn and sn[lk] != k: _fail(f"Case conflict: '{k}'.")
                         sn[lk] = k
                 for k, v in obj.items(): _cc(v, os.name != "nt" and not sk and k == "entries")
             elif isinstance(obj, list):
                 for it in obj: _cc(it)
-        if not isinstance(doc := json.loads(raw.decode("utf-8"), object_pairs_hook=_ep), dict): return None
+        if not isinstance(doc := json.loads(raw.decode("utf-8"), object_pairs_hook=_ep, parse_constant=_no_const), dict): return None
         _cc(doc); return doc
     except (*_P_ERR, UnicodeError, ValueError, RecursionError): return None
 
@@ -478,10 +472,8 @@ def _fledg(dr: Path | None, rel: str, sch: str, sp: Any, *, flat: bool = False, 
     if not isinstance(doc, Mapping) or not _sv1(doc, sch): return None
     lk = _lkey(Path(sp)) if flat else ""
     def _m(c: str) -> bool: return (_lkey(Path(c)) == lk) if flat else _pe(c, sp)
-    if isinstance(es := _pr(doc, "entries"), Mapping):
-        return next((v for k, v in es.items() if isinstance(k, str) and _fq(k) and _m(k) and isinstance(v, Mapping)), None)
-    raw = _sp(doc, "settings_path") if flat else ""
-    return doc if raw and _fq(raw) and _m(raw) else None
+    if isinstance(es := _pr(doc, "entries"), Mapping): return next((v for k, v in es.items() if isinstance(k, str) and _fq(k) and _m(k) and isinstance(v, Mapping)), None)
+    return doc if flat and (raw := _sp(doc, "settings_path")) and _fq(raw) and _m(raw) else None
 
 
 def _sgh(a: NormalizedSource, b: NormalizedSource) -> bool:
@@ -498,8 +490,7 @@ def _msys_dirs(p: Path) -> tuple[str, ...]:
     for k in ("TMPDIR", "TEMP", "TMP"):
         if (tv := os.environ.get(k)):
             try:
-                tp = _cp(tv, must_exist=False)
-                if p.is_relative_to(tp): out.append("/tmp/" + p.relative_to(tp).as_posix())
+                if p.is_relative_to(tp := _cp(tv, must_exist=False)): out.append("/tmp/" + p.relative_to(tp).as_posix())
             except _P_ERR: pass
     return tuple(dict.fromkeys(out))
 
@@ -521,22 +512,18 @@ def _has_dir_spec(c: str, ref: str, sr: Path, env: Mapping[str, str] | None, dh:
 def _lsm(dd: Path, sp: Path, dr: Path | None, ch: Path, *, pid: str | None = None, env: Mapping[str, str] | None = None, dh: str | os.PathLike[str] | None = None) -> tuple[NormalizedSource, bool] | None:
     try:
         um = "promoted-user-marketplace"
-        rec = _fledg(dr, f"agent-worktrees/{um}.json", f"{_CE}.{um}", sp, flat=True, mb=65536)
-        if rec is None or not (_sdir(_pr(rec, "stamped_value"), dd) or (_pr(rec, "pending") is True and _sdir(_pr(rec, "pending_stamped_value"), dd))): return None
+        if (rec := _fledg(dr, f"agent-worktrees/{um}.json", f"{_CE}.{um}", sp, flat=True, mb=65536)) is None or not (_sdir(_pr(rec, "stamped_value"), dd) or (_pr(rec, "pending") is True and _sdir(_pr(rec, "pending_stamped_value"), dd))): return None
         hp, us = _pr(rec, "had_prior"), _pr(rec, "upstream_source")
         if us is not None:
-            uk = _sp(us, "source").strip().lower() if isinstance(us, Mapping) else ""
-            if uk in _DIRK:
-                up = _sp(us, "path").strip()
-                cp = _cp(up, must_exist=False) if up and _fq(up) and dr is not None and _ochain(Path(up)) else None
+            if (uk := _sp(us, "source").strip().lower() if isinstance(us, Mapping) else "") in _DIRK:
+                cp = _cp(up, must_exist=False) if (up := _sp(us, "path").strip()) and _fq(up) and dr is not None and _ochain(Path(up)) else None
                 if cp is None or dr is None or not _wi(cp, dr): return None
                 ref, nat = _sp(us, "ref"), f"directory:{cp}"
-                ms_hit = next((f"directory:{m}" for m in _msys_dirs(cp) if _has_dir_spec(f"directory:{m}", ref, dr, env, dh, pid)), None) if not _has_dir_spec(nat, ref, dr, env, dh, pid) else None
-                return NormalizedSource(kind="directory", canonical=ms_hit or nat, ref=ref), hp is True
+                ms = next((f"directory:{m}" for m in _msys_dirs(cp) if _has_dir_spec(f"directory:{m}", ref, dr, env, dh, pid)), None) if not _has_dir_spec(nat, ref, dr, env, dh, pid) else None
+                return NormalizedSource(kind="directory", canonical=ms or nat, ref=ref), hp is True
             return (normalize_source(us, ch), hp is True) if uk else None
         if hp is False: return _UPSTREAM_DEF, False
-        if hp is True and isinstance(pv := _pr(rec, "prior_value"), Mapping) and isinstance(ps := _pr(pv, "source"), Mapping) and _sp(ps, "source").strip().lower() not in {"", *_DIRK}:
-            return normalize_source(ps, ch), True
+        if hp is True and isinstance(pv := _pr(rec, "prior_value"), Mapping) and isinstance(ps := _pr(pv, "source"), Mapping) and _sp(ps, "source").strip().lower() not in {"", *_DIRK}: return normalize_source(ps, ch), True
     except _P_ERR: pass
     return None
 
@@ -550,42 +537,42 @@ def _has_dir_owner(mr: Path, sr: Path, env: Mapping[str, str] | None, dh: str | 
 
 
 def _read_mkt_src(p: Path, k: str, u: bool) -> Mapping[str, Any] | None:
-    if u:
-        if not _ex(p): return None
-        if _lj(p) or not p.is_file(): _fail(f"User settings '{p}' is unreadable or not a regular file.")
-    elif not p.is_file(): return None
-    tok, mtok = _ALLOW_JSON_BANNER.set(u), _MAX_JSON_BYTES.set(_MAX_SET_B if u else None)
+    if u and ((not p.is_file() and _ex(p)) or _lj(p)): _fail(f"User settings '{p}' unreadable.")
+    if not p.is_file(): return None
+    t1, t2 = _ALLOW_JSON_BANNER.set(u), _MAX_JSON_BYTES.set(_MAX_SET_B if u else None)
     try: doc = read_json(p)
-    finally: _ALLOW_JSON_BANNER.reset(tok); _MAX_JSON_BYTES.reset(mtok)
-    if not isinstance(doc, Mapping): _fail(f"Settings '{p}' must be a JSON object.")
+    finally: _ALLOW_JSON_BANNER.reset(t1); _MAX_JSON_BYTES.reset(t2)
+    if not isinstance(doc, Mapping): _fail(f"Settings '{p}' must be an object.")
     if (mps := _pr(doc, "extraKnownMarketplaces")) is None: return None
     if not isinstance(mps, Mapping):
-        if u: _fail(f"extraKnownMarketplaces must be an object in '{p}'.")
+        if u: _fail(f"extraKnownMarketplaces invalid in '{p}'.")
         return None
-    if any(c != k and c.casefold() == k.casefold() for c in mps): _fail(f"JSON property conflicts with exact case '{k}' in '{p}'.")
+    if any(c != k and c.casefold() == k.casefold() for c in mps): _fail(f"Case conflict '{k}' in '{p}'.")
     if k not in mps: return None
-    if not isinstance(decl := mps[k], Mapping) or not isinstance(d := _pr(decl, "source"), Mapping): _fail(f"Marketplace '{k}' has no source in '{p}'.")
+    if not isinstance(dl := mps[k], Mapping) or not isinstance(d := _pr(dl, "source"), Mapping): _fail(f"No source for '{k}' in '{p}'.")
     return _powershell_source_descriptor(d) if _POWERSHELL_PATHS.get() else d
 
 
 def _sminp(mr: Path, ch: Path, env: Mapping[str, str] | None, dh: str | os.PathLike[str] | None, pr: Path | None = None, pid: str | None = None) -> NormalizedSource | None:
     sp, sr0 = ch / "settings.json", (_droot(env, None, mgr=True), _droot(env, dh))
-    if mr.name != _MM or not _ex(sp) or not any(r is not None and _snew(r) and _pe(mr, r / _MM) for r in sr0): return None
+    if mr.name != _MM or (not sp.is_file() and not _ex(sp)) or not any(r is not None and _snew(r) and _pe(mr, r / _MM) for r in sr0): return None
     if (d := _read_mkt_src(sp, _PROMOTED_MARKETPLACE_KEY, True)) is None: return None
+    lr: tuple[NormalizedSource, bool] | None = None
+    it: dict[str, Any] | None = None
     try:
         rt = _sp(d, "path")
         src = normalize_source(d, ch) if _sp(d, "source").strip().lower() in _DIRK and rt.strip() else None
         if src is None or src.ref or not src.canonical.startswith("directory:") or not _pe(Path(src.canonical[10:]), mr): return None
         rp, csp = Path(rt), _cp(sp)
-        sr = _smroot({"source": src, "rawDeclaredPath": rp if rp.is_absolute() else ch / rp, "settingsPath": csp}, sr0, ready=True, pid=pid)
-        if sr is None or (lr := _lsm(mr, csp, sr, ch, pid=pid, env=env, dh=dh)) is None or _has_dir_owner(mr, sr, env, dh, pid): return None
-        if not lr[1] and pr is not None:
-            try:
-                ds = _get_declarations(_PROMOTED_MARKETPLACE_KEY, ch, pr, env, dh, pid)
-                if ds and _sgh(lr[0], ds[0]["source"]): return cast(NormalizedSource, ds[0]["source"])
-            except _P_ERR: pass
-        return lr[0]
+        it = {"source": src, "rawDeclaredPath": rp if rp.is_absolute() else ch / rp, "settingsPath": csp}
+        if (sr := _smroot(it, sr0, ready=False, pid=pid)) is None or (lr := _lsm(mr, csp, sr, ch, pid=pid, env=env, dh=dh)) is None or _has_dir_owner(mr, sr, env, dh, pid): return None
     except _P_ERR: return None
+    if _smroot(it, sr0, ready=True, pid=pid) is None: _fail(f"Standing mirror '{mr}' is being refreshed; retry.")
+    if not lr[1] and pr is not None:
+        try:
+            if (ds := _get_declarations(_PROMOTED_MARKETPLACE_KEY, ch, pr, env, dh, pid)) and _sgh(lr[0], ds[0]["source"]): return cast(NormalizedSource, ds[0]["source"])
+        except _P_ERR: pass
+    return lr[0]
 
 
 def _ivpo(it: Mapping[str, Any], rfp: Path | None, fp: Path | None, al: tuple[Path, ...], d: Path | None) -> bool:

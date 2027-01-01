@@ -65,6 +65,7 @@ class PreparedSuite:
     payload_marketplace: Path | None = None
     all_runtimes_current: bool = False
     reused_bridge_slot: Path | None = None
+    mirror_publication_deferred: bool = False
     _custody: ExitStack | None = field(default=None, repr=False, compare=False)
 
     def close(self) -> None:
@@ -661,6 +662,7 @@ def prepare_suite(
                 custody.close()
                 raise
         payload_marketplace: Path | None = None
+        mirror_deferred = False
         from ._unchanged_app_reuse import (
             _is_indirect,
             append_skip_modules,
@@ -745,6 +747,7 @@ def prepare_suite(
                                 file=sys.stderr,
                             )
                             payload_marketplace = None
+                            mirror_deferred = True
             all_runtimes_current = (
                 payload_marketplace is not None
                 and bool(prepared_names)
@@ -779,6 +782,7 @@ def prepare_suite(
                 payload_marketplace=payload_marketplace,
                 all_runtimes_current=True,
                 reused_bridge_slot=reused_bridge_slot,
+                mirror_publication_deferred=mirror_deferred,
             )
         forwarded_args = append_skip_modules(arguments, skip_unchanged)
         records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in to_prepare}
@@ -793,6 +797,7 @@ def prepare_suite(
             promoted_footprint=selected_footprint,
             payload_marketplace=payload_marketplace,
             reused_bridge_slot=reused_bridge_slot,
+            mirror_publication_deferred=mirror_deferred,
         )
     finally:
         recovery_stack.close()

@@ -2442,7 +2442,8 @@ def test_standing_main_managed_prior_equivalent_checkout_and_inplace_guards_in_b
 
     # 1c. During an active mirror refresh (.local-promotion-in-progress.json present), cached installed
     #     plugins STILL resolve their ledger-owned stamp to the recorded upstream identity, while
-    #     in-place mirror reads keep the mirror readiness check (no upstream aliasing while mid-refresh).
+    #     direct in-place mirror launches fail closed with a retryable error instead of falling back
+    #     to directory identity and losing the upstream runtime binding.
     in_prog = main_mp / ".local-promotion-in-progress.json"
     in_prog.write_text("{}", encoding="utf-8")
     for runner, rc, out, err in _run_resolve_entrypoints(
@@ -2452,11 +2453,11 @@ def test_standing_main_managed_prior_equivalent_checkout_and_inplace_guards_in_b
         doc = json.loads(out)
         assert doc["source"]["kind"] == "github", runner
         assert doc["source"]["canonical"] == "github:thomasmichon/copilot-extensions", runner
-    for runner, rc, out, err in _run_resolve_entrypoints(
+    for runner, rc, _out, err in _run_resolve_entrypoints(
         payload=inplace_payload, copilot=copilot, durable=durable, project=None, env=env,
     ):
-        assert rc == 0, f"{runner} failed on in-place during mirror refresh: {err}"
-        assert json.loads(out)["source"]["kind"] == "directory", runner
+        assert rc != 0, f"{runner} fell back to directory identity on in-progress stamped mirror"
+        assert "retry" in err.lower() or "refreshed" in err.lower(), (runner, err)
     in_prog.unlink()
 
     # 1d. Launch-path resolution checks only the requested plugin (never walks unrelated catalog entries).
@@ -2941,6 +2942,34 @@ def test_oversized_and_unreadable_user_settings_fail_closed_in_python_and_bash(
     ):
         assert rc != 0, f"{runner} unexpectedly succeeded on malformed settings.json"
         assert "invalid" in err.lower(), (runner, err)
+
+    # 5. Non-finite JSON constants (NaN / Infinity / -Infinity) in bannered user settings.json
+    #    are rejected in BOTH Python and Bash.
+    for const_tok in ("NaN", "Infinity", "-Infinity"):
+        sp.write_text(
+            "// user settings banner\n"
+            f'{{"other": {const_tok}, "extraKnownMarketplaces": {{"copilot-extensions": {json.dumps(stamped)}}}}}\n',
+            encoding="utf-8",
+        )
+        for tgt in (inplace_payload, payload):
+            for runner, rc, _out, err in _run_resolve_entrypoints(
+                payload=tgt, copilot=copilot, durable=durable, project=None, env=env,
+            ):
+                assert rc != 0, f"{runner} accepted non-finite constant {const_tok} ({tgt})"
+
+    # 6. Null extraKnownMarketplaces is treated as no declaration (directory identity) in BOTH Python
+    #    and Bash, while other non-object values (e.g. array) are rejected in BOTH.
+    _write_json(sp, {"extraKnownMarketplaces": None})
+    for runner, rc, out, err in _run_resolve_entrypoints(
+        payload=inplace_payload, copilot=copilot, durable=durable, project=None, env=env,
+    ):
+        assert rc == 0, f"{runner} failed on extraKnownMarketplaces: null: {err}"
+        assert json.loads(out)["source"]["kind"] == "directory", runner
+    _write_json(sp, {"extraKnownMarketplaces": []})
+    for runner, rc, _out, _err in _run_resolve_entrypoints(
+        payload=inplace_payload, copilot=copilot, durable=durable, project=None, env=env,
+    ):
+        assert rc != 0, f"{runner} accepted non-object extraKnownMarketplaces: []"
 
 
 def test_bash_single_capped_ledger_read_fallback_reuse_and_launch_comparison(
