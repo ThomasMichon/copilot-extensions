@@ -1,0 +1,9 @@
+{
+  "comment": "Add stat-validated sibling lookup index for cold find_worktree_id_by_cwd and find_worktree_id_by_session queries to avoid reparsing YAML tombstones",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
