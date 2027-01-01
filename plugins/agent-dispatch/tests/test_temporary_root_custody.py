@@ -49,7 +49,34 @@ def _win_birth(api: Any, handle: int) -> int:
     return int((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
 
 
-def _wait_file(path: Path, *, seconds: float = 25.0) -> None:
+def _win_birth_token(api: Any, handle: int) -> str:
+    return f"windows:{_win_birth(api, handle)}"
+
+
+def _pin_recorded_process(
+    api: Any,
+    record: dict[str, str],
+    *,
+    birth_reader: Any = _win_birth_token,
+) -> int | None:
+    """Open a process handle only when observed PID birth matches the custody record."""
+    expected_pid = int(record["pid"])
+    expected_birth = record["birth"]
+    candidate = int(api.OpenProcess(0x00100000 | 0x1000 | 0x0001, False, expected_pid))
+    if not candidate:
+        return None
+    try:
+        observed_birth = str(birth_reader(api, candidate))
+    except BaseException:
+        api.CloseHandle(candidate)
+        raise
+    if observed_birth != expected_birth:
+        api.CloseHandle(candidate)
+        return None
+    return candidate
+
+
+def _wait_file(path: Path, *, seconds: float = 35.0) -> None:
     deadline = time.monotonic() + seconds
     while not path.exists():
         if time.monotonic() >= deadline:
@@ -75,12 +102,57 @@ def test_conftest_defaults_no_autostart_to_prevent_temp_root_spawns(
 ) -> None:
     """Autouse isolation must block accidental local coordinator autostart into tmp_path."""
     assert os.environ.get("AGENT_DISPATCH_NO_AUTOSTART") == "1"
+    monkeypatch.setattr("agent_dispatch.netinfo.is_wsl", lambda: False)
 
-    def _forbid_lazy_start(**_kwargs: Any) -> bool:
-        raise AssertionError("_lazy_start_coordinator must not run under default test isolation")
+    calls: list[dict[str, Any]] = []
 
-    monkeypatch.setattr(main_mod, "_lazy_start_coordinator", _forbid_lazy_start)
-    main_mod._ensure_local_coordinator(main_mod.build_parser().parse_args(["doctor"]))
+    def _record_lazy_start(**kwargs: Any) -> bool:
+        calls.append(kwargs)
+        return False
+
+    monkeypatch.setattr(main_mod, "_lazy_start_coordinator", _record_lazy_start)
+    args = main_mod.build_parser().parse_args(["doctor"])
+    main_mod._ensure_local_coordinator(args)
+    assert calls == [], "default test isolation must prevent _lazy_start_coordinator calls"
+
+    # Positive control: removing the opt-out reaches _lazy_start_coordinator,
+    # proving no unrelated bypass (such as WSL detection) masked the assertion.
+    monkeypatch.delenv("AGENT_DISPATCH_NO_AUTOSTART", raising=False)
+    main_mod._ensure_local_coordinator(args)
+    assert len(calls) == 1
+
+
+def test_pin_recorded_process_refuses_mismatched_birth_without_terminating() -> None:
+    """A recycled PID with a mismatched birth timestamp must be closed without termination."""
+
+    class _FakeKernel:
+        def __init__(self) -> None:
+            self.opened: list[tuple[int, bool, int]] = []
+            self.closed: list[int] = []
+            self.terminated: list[tuple[int, int]] = []
+
+        def OpenProcess(self, access: int, inherit: bool, pid: int) -> int:
+            self.opened.append((access, inherit, pid))
+            return 77
+
+        def CloseHandle(self, handle: int) -> int:
+            self.closed.append(handle)
+            return 1
+
+        def TerminateProcess(self, handle: int, code: int) -> int:
+            self.terminated.append((handle, code))
+            return 1
+
+    fake_api = _FakeKernel()
+    pinned = _pin_recorded_process(
+        fake_api,
+        {"pid": "4321", "birth": "windows:111111"},
+        birth_reader=lambda _api, _handle: "windows:999999",
+    )
+    assert pinned is None
+    assert fake_api.opened == [(0x00100000 | 0x1000 | 0x0001, False, 4321)]
+    assert fake_api.closed == [77]
+    assert fake_api.terminated == []
 
 
 def test_cmd_doctor_repo_unresolved_never_opens_client_even_with_autostart_enabled(
@@ -225,16 +297,16 @@ def test_windows_bounded_temp_root_daemon_settles_on_normal_teardown(
                 env=child_env,
                 console_children=False,
             )
-            _wait_file(ready_path, seconds=20.0)
+            _wait_file(ready_path, seconds=35.0)
             ready = _read_json(ready_path)
-            pid = int(ready["pid"])
-            handle = int(api.OpenProcess(0x00100000 | 0x1000 | 0x0001, False, pid))
-            assert handle, f"could not pin spawned test daemon pid {pid}"
             rows = inspect_instances(registry_root)
             matching = [row for row in rows if row.get("instance_id") == ready["instance_id"]]
             assert len(matching) == 1
             assert matching[0]["purpose"] == "unattended-test"
             assert matching[0]["owner"] == "temp-root-normal-teardown"
+            assert int(matching[0]["pid"]) == int(ready["pid"])
+            handle = _pin_recorded_process(api, matching[0])
+            assert handle is not None, f"could not identity-pin spawned test daemon {matching[0]}"
 
         assert handle is not None
         assert api.WaitForSingleObject(handle, 10_000) == 0, "bounded temp-root daemon survived lifecycle teardown"
@@ -284,6 +356,7 @@ def test_windows_bounded_temp_root_daemon_retires_after_abrupt_launcher_exit(
 
     api = _win_kernel()
     handle: int | None = None
+    launcher: subprocess.Popen[str] | None = None
     try:
         launcher = subprocess.Popen(
             [sys.executable, str(launcher_script)],
@@ -293,34 +366,40 @@ def test_windows_bounded_temp_root_daemon_retires_after_abrupt_launcher_exit(
             stderr=subprocess.PIPE,
             text=True,
         )
-        _wait_file(ready_path, seconds=25.0)
+        _wait_file(ready_path, seconds=35.0)
         ready = _read_json(ready_path)
-        pid = int(ready["pid"])
-        handle = int(api.OpenProcess(0x00100000 | 0x1000 | 0x0001, False, pid))
-        assert handle, f"could not pin daemon pid {pid}"
-        birth_before = _win_birth(api, handle)
-
-        stdout, stderr = launcher.communicate(timeout=20)
-        assert launcher.returncode == 0, f"launcher failed: stdout={stdout!r} stderr={stderr!r}"
-        assert launcher_done.exists()
-
         rows = inspect_instances(registry_root)
         matching = [row for row in rows if row.get("instance_id") == ready["instance_id"]]
         assert len(matching) == 1
         assert matching[0]["purpose"] == "unattended-test"
         assert matching[0]["owner"] == "abrupt-launcher-fixture"
+        assert int(matching[0]["pid"]) == int(ready["pid"])
+        handle = _pin_recorded_process(api, matching[0])
+        assert handle is not None, f"could not identity-pin daemon {matching[0]}"
+        expected_birth = matching[0]["birth"]
+
+        stdout, stderr = launcher.communicate(timeout=20)
+        assert launcher.returncode == 0, f"launcher failed: stdout={stdout!r} stderr={stderr!r}"
+        assert launcher_done.exists()
 
         # Wait for the daemon to self-retire on lease expiry WITHOUT observer termination.
         assert api.WaitForSingleObject(handle, 25_000) == 0, (
             "bounded temp-root daemon survived past lease expiry after abrupt launcher exit"
         )
-        assert _win_birth(api, handle) == birth_before
+        assert _win_birth_token(api, handle) == expected_birth
 
         receipt = DaemonInstanceReceipt(ready["instance_id"], registry_root)
         outcome = cleanup_instance(receipt, terminate=False)
         assert outcome.status == "settled", outcome
     finally:
         stop_path.write_text("stop", encoding="utf-8")
+        if launcher is not None and launcher.poll() is None:
+            launcher.terminate()
+            try:
+                launcher.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                launcher.kill()
+                launcher.wait(timeout=5)
         if handle:
             if api.WaitForSingleObject(handle, 0) != 0:
                 api.TerminateProcess(handle, 1)
