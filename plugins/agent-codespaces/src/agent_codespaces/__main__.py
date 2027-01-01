@@ -1303,7 +1303,6 @@ def _ssh_session(
     from ssh_manager import ConnectionManager, TargetBusyError, TargetLock
 
     from .gh_account import credential_account_for_codespace
-    from ._peer_launch import ContextRefused
     from .lifecycle import account_for_codespace
 
     source = CodespaceSource(args.name, account=account_for_codespace(args.name))
@@ -1318,99 +1317,81 @@ def _ssh_session(
     # shared choke point every connect path must go through
     # (`lease.claim_for_connect` -- see its docstring for why this must never
     # be duplicated/bypassed per-verb again).
-    from .lease import ClaimConflict, CoordinationRejected, claim_for_connect
-
+    from . import claim_admission as _claim_adm
     from . import consumer_telemetry as ct
 
-    fence_holder_ref = None
-    claim_started = ct.clock()
+    claim_rc, fence_holder_ref, claim_receipt = _claim_adm.acquire_connect_claim(
+        args.name,
+        force=bool(getattr(args, "force_claim", False)),
+        effort=getattr(args, "effort", None),
+        session_id=getattr(args, "session_id", None),
+        busy_exit=_BUSY_EXIT,
+        coordination_exit=_COORDINATION_EXIT,
+    )
+    if claim_rc is not None:
+        return claim_rc
+
+    remote_state_touched = False
+
+    def _rollback_pre_remote_claim() -> None:
+        if not remote_state_touched:
+            _claim_adm.rollback_fresh_connect_claim(
+                args.name, claim_receipt, fence_holder_ref,
+            )
+
     try:
-        fence_holder_ref = claim_for_connect(
-            args.name,
-            force=getattr(args, "force_claim", False),
-            effort=getattr(args, "effort", None),
-            session_id=getattr(args, "session_id", None),
-        )
-    except ClaimConflict as exc:
-        ct.note("claim", "failure", "claim_busy", started=claim_started)
-        print(
-            f"[BUSY] {exc}\n"
-            f"       A CodeSpace is fronted by a single bridge, so a second "
-            f"worktree cannot drive it concurrently. Options:\n"
-            f"       - let the owner finish, or dispatch to a different "
-            f"CodeSpace; or\n"
-            f"       - take over with --force-claim (evicts the current "
-            f"owner's claim -- its in-flight work may be disrupted).",
-            file=sys.stderr,
-        )
-        return _BUSY_EXIT
-    except (CoordinationRejected, ContextRefused) as exc:
-        ct.note("claim", "failure",
-                "lease_conflict" if isinstance(exc, CoordinationRejected) else "other",
-                started=claim_started)
-        print(
-            f"[BLOCKED] CodeSpace claim requires durable coordination: {exc}",
-            file=sys.stderr,
-        )
-        return _COORDINATION_EXIT
-    except RuntimeError as exc:
-        # Never let a claim-bookkeeping error block a connect.
-        ct.note("claim", "failure", "other", started=claim_started)
-        print(f"[WARN] CodeSpace claim skipped: {exc}", file=sys.stderr)
-    else:
-        ct.note("claim", "success",
-                "force_claimed" if getattr(args, "force_claim", False) else "none",
-                started=claim_started)
+        # Reusing a box clears any prune-lifecycle marker only after coordination
+        # has allowed the operation to proceed.
+        _clear_status_quietly(args.name)
 
-    # Reusing a box clears any prune-lifecycle marker only after coordination
-    # has allowed the operation to proceed.
-    _clear_status_quietly(args.name)
+        # Credential relay state. The relay reverse-forward now has its own
+        # supervised ``ssh -N -R`` channel, so it is not piggybacked on the
+        # coordination connection's port_forwards.
+        port_forwards: list[str] = []
+        # Neutralize static PATs the CodeSpace injects (e.g. MS_ADO_PAT) so a
+        # dispatched agent never relies on a stale/expired token instead of the
+        # credential relay (#160/#77). This runs in the launch prelude AFTER the
+        # login-shell profile loads, so it wins even if a profile re-exports the
+        # var, and applies to both the copilot --acp launch and a diagnostic
+        # --remote-cmd (not a human's interactive VS Code shell). Kept unconditional
+        # -- even with --no-relay we never want an injected PAT relied on. Built via
+        # _build_relay_env AFTER the relay token is minted so the scrub is never
+        # clobbered by the relay exports.
+        relay_token: str | None = None
 
-    # Credential relay state. The relay reverse-forward now has its own
-    # supervised ``ssh -N -R`` channel, so it is not piggybacked on the
-    # coordination connection's port_forwards.
-    port_forwards: list[str] = []
-    # Neutralize static PATs the CodeSpace injects (e.g. MS_ADO_PAT) so a
-    # dispatched agent never relies on a stale/expired token instead of the
-    # credential relay (#160/#77). This runs in the launch prelude AFTER the
-    # login-shell profile loads, so it wins even if a profile re-exports the
-    # var, and applies to both the copilot --acp launch and a diagnostic
-    # --remote-cmd (not a human's interactive VS Code shell). Kept unconditional
-    # -- even with --no-relay we never want an injected PAT relied on. Built via
-    # _build_relay_env AFTER the relay token is minted so the scrub is never
-    # clobbered by the relay exports.
-    relay_token: str | None = None
+        # Launch prelude: always scrub injected PATs (#160/#77); add the relay
+        # exports only when the relay is in use, after the token mint inside _run().
+        def _make_relay_env(port: int) -> str:
+            return _build_relay_env(
+                port, relay_token, use_relay=not args.no_relay,
+                ado_host=getattr(config.credentials, "ado_host", None),
+                github_account=github_account,
+                feed_token_env=getattr(config.credentials, "feed_token_env", None),
+                identity_env=getattr(config.credentials, "identity_env", None),
+            )
 
-    # Launch prelude: always scrub injected PATs (#160/#77); add the relay
-    # exports only when the relay is in use, after the token mint inside _run().
-    def _make_relay_env(port: int) -> str:
-        return _build_relay_env(
-            port, relay_token, use_relay=not args.no_relay,
-            ado_host=getattr(config.credentials, "ado_host", None),
-            github_account=github_account,
-            feed_token_env=getattr(config.credentials, "feed_token_env", None),
-            identity_env=getattr(config.credentials, "identity_env", None),
-        )
+        relay_env = _make_relay_env(relay_port) if args.no_relay else ""
 
-    relay_env = _make_relay_env(relay_port) if args.no_relay else ""
+        manager = ConnectionManager()
+        relay_forward = None
 
-    manager = ConnectionManager()
-    relay_forward = None
-
-    # Connection Owner defer (dotfiles#1345): when enabled, this one-off ssh
-    # becomes a non-owning tenant -- it places a hold so the Owner keeps this
-    # CodeSpace's relay up and does NOT stand up its own -R (which would
-    # collide, #561). Default-on + fail-safe: `should_defer_to_owner` spins the
-    # daemon up on-demand if it isn't already live; if the feature is off or
-    # spin-up genuinely fails, we own the relay exactly as before. The decision
-    # here is side-effect-free; the hold itself is placed only AFTER the target
-    # lock is acquired (below), so a busy-target rejection can't leak a hold
-    # that would linger until its TTL.
-    from . import connection_owner as _owner
-    from .owner_hold_renewal import OwnerHoldLease
-    owner_tenant = f"ssh:{os.getpid()}"
-    defer_to_owner = _owner.should_defer_to_owner(config, no_relay=args.no_relay)
-    owner_hold = OwnerHoldLease(args.name, owner_tenant)
+        # Connection Owner defer (dotfiles#1345): when enabled, this one-off ssh
+        # becomes a non-owning tenant -- it places a hold so the Owner keeps this
+        # CodeSpace's relay up and does NOT stand up its own -R (which would
+        # collide, #561). Default-on + fail-safe: `should_defer_to_owner` spins the
+        # daemon up on-demand if it isn't already live; if the feature is off or
+        # spin-up genuinely fails, we own the relay exactly as before. The decision
+        # here is side-effect-free; the hold itself is placed only AFTER the target
+        # lock is acquired (below), so a busy-target rejection can't leak a hold
+        # that would linger until its TTL.
+        from . import connection_owner as _owner
+        from .owner_hold_renewal import OwnerHoldLease
+        owner_tenant = f"ssh:{os.getpid()}"
+        defer_to_owner = _owner.should_defer_to_owner(config, no_relay=args.no_relay)
+        owner_hold = OwnerHoldLease(args.name, owner_tenant)
+    except BaseException:
+        _rollback_pre_remote_claim()
+        raise
 
     # The remote command is assembled inside _run() -- AFTER the relay is up and
     # any --stage-plugin payloads are staged -- so their on-CodeSpace
@@ -1560,10 +1541,14 @@ def _ssh_session(
         # the raw SSH channel (a cat/mv), so it runs before relay provisioning
         # and independent of --no-relay. Degrade-safe: any read/write/identity
         # failure proceeds.
+        nonlocal remote_state_touched
+        remote_state_touched = True
         if not await _check_cross_harness_fence(
             manager, args.name, fence_holder_ref,
             force=getattr(args, "force_claim", False),
         ):
+            # Confirmed read-only refusal: no remote marker was written.
+            remote_state_touched = False
             ct.note("claim", "failure", "lease_conflict")
             await manager.disconnect(args.name)
             return _BUSY_EXIT
@@ -1751,8 +1736,12 @@ def _ssh_session(
     try:
         target_lock.acquire(force=getattr(args, "force", False))
     except TargetBusyError as busy:
+        _rollback_pre_remote_claim()
         print(busy.user_message(), file=sys.stderr)
         return _BUSY_EXIT
+    except BaseException:
+        _rollback_pre_remote_claim()
+        raise
 
     async def _run_with_cleanup() -> int:
         try:
@@ -1778,7 +1767,15 @@ def _ssh_session(
             raise
         finally:
             try:
-                if fence_holder_ref and settle_on_disconnect:
+                skip_disconnect_settle = (
+                    _claim_adm.is_rollback_eligible(claim_receipt)
+                    and not remote_state_touched
+                )
+                if (
+                    fence_holder_ref
+                    and settle_on_disconnect
+                    and not skip_disconnect_settle
+                ):
                     await _settle_codespace_on_disconnect(
                         manager, args.name, fence_holder_ref,
                     )
@@ -1789,7 +1786,13 @@ def _ssh_session(
                 await manager.disconnect(args.name)
 
     try:
-        return asyncio.run(_run_with_cleanup())
+        rc = asyncio.run(_run_with_cleanup())
+        if rc != 0:
+            _rollback_pre_remote_claim()
+        return rc
+    except BaseException:
+        _rollback_pre_remote_claim()
+        raise
     finally:
         target_lock.release()
 
