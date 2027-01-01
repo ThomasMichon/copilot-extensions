@@ -36,6 +36,7 @@ def _pool_releasing_worktree_confirmed_absent(
     worktree = reservation.get("worktree")
     probe_project = reservation.get("allocation_project")
     creating_host = reservation.get("creating_host")
+    execution_machine = reservation.get("execution_machine")
     machine = getattr(supervisor, "machine", None)
     if (
         reservation.get("session_handle")
@@ -49,6 +50,11 @@ def _pool_releasing_worktree_confirmed_absent(
         or not isinstance(machine, str)
         or not machine
         or creating_host.casefold() != machine.casefold()
+        or (
+            isinstance(execution_machine, str)
+            and execution_machine.strip()
+            and execution_machine.strip().casefold() != machine.casefold()
+        )
         or not isinstance(probe_project, str)
         or not probe_project
     ):

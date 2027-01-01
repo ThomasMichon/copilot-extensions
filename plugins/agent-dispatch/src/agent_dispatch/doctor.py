@@ -492,7 +492,13 @@ def _retire_queued_releasing_reservation(
         return None
     current = get_res(diagnosis.reservation_key)
     if not isinstance(current, dict) or current.get("state") != SpawnState.RELEASING:
-        return None
+        state = current.get("state") if isinstance(current, dict) else None
+        return {
+            "error": (
+                f"reservation {diagnosis.reservation_key} is {state!r}, not "
+                "'releasing'; refusing queued retirement"
+            )
+        }
     if (
         current.get("session_handle")
         or current.get("cooling_token")
