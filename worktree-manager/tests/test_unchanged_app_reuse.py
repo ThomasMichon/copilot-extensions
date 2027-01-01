@@ -255,7 +255,36 @@ def test_exact_and_cross_commit_reuse_and_invalidation_boundaries(tmp_path: Path
         is_complete_fn=always_complete, publication_current_fn=always_pub,
     ) is None
 
-    # 5. Shared libs/ change invalidates cross-commit reuse for ALL apps.
+    # 5. Test-only files under tools/ do NOT invalidate unchanged apps, while runtime tools/ and libs/ DO.
+    tools_tests = repo / "tools" / "promotion_unit_tests"
+    tools_tests.mkdir(parents=True)
+    (tools_tests / "test_example.py").write_text("assert True\n", encoding="utf-8")
+    (repo / "tools" / "test_standalone.py").write_text("assert True\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "--quiet", "-m", "add tools unit tests only")
+    c_t = _git(repo, "rev-parse", "HEAD")
+    t_t = _git(repo, "rev-parse", "HEAD^{tree}")
+    resolved_t = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c_t, t_t, c_t, main_head=c_t)
+    _stamp_installed_app(apps, "agent-vault", commit=c_fm, tree=t_fm)
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=resolved_t, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) == "1.0.0+source.deadbeef"
+
+    (repo / "tools" / "local_install_profile.py").write_text("P = 2\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "--quiet", "-m", "change runtime tool script")
+    c_rt = _git(repo, "rev-parse", "HEAD")
+    t_rt = _git(repo, "rev-parse", "HEAD^{tree}")
+    resolved_rt = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c_rt, t_rt, c_rt, main_head=c_rt)
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=resolved_rt, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) is None
+
+    # 6. Shared libs/ change invalidates cross-commit reuse for ALL apps.
     (repo / "libs" / "agent-procutil" / "lib.py").write_text("L = 2\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "--quiet", "-m", "change shared lib")

@@ -80,11 +80,19 @@ async def relay_adopt(request: Request) -> dict[str, Any]:
 
     The post-cutover step: a passive instance started with the relay disabled
     adopts it once the retiring daemon has released the port. Idempotent."""
+    from ..relay_activation import RelayOwnershipLost
+    from ..relay_recovery import RELAY_UNAVAILABLE
+
     adopt = getattr(request.app.state, "adopt_relay", None)
-    if adopt is None:
-        return {"adopted": False, "reason": "relay adoption unavailable"}
-    adopted = await adopt()
-    return {"adopted": bool(adopted)}
+    try:
+        if adopt is not None and await adopt():
+            return {"adopted": True}
+    except RelayOwnershipLost:
+        return {"adopted": False}
+    error = getattr(request.app.state, "credential_relay_error", None)
+    if error or getattr(request.app.state, "credential_relay_expected", False):
+        return {"adopted": False, "degraded": True, "reason": str(error or RELAY_UNAVAILABLE)}
+    return {"adopted": False}
 
 
 @router.post("/shutdown")

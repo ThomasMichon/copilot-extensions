@@ -6,6 +6,7 @@ import argparse
 import errno
 import socket
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -126,6 +127,7 @@ class ServingRuntime:
     process: process_exit.ProcessExitReference
     protocol_version: int | None = None
     native_listener: int | None = None
+    relay_degraded: str | None = None
 
     def refuse(self, active: dict[str, Any] | None) -> str | None:
         if active != self.route:
@@ -268,10 +270,13 @@ def observe_serving(
         if not start or endpoint.process_start_time != start:
             raise ServingReconcileError("routed daemon native process identity is unverified")
         with process_exit.open_process(endpoint.pid, start) as reference:
+            from .relay_recovery import relay_degraded_reason
+
             observed = ServingRuntime(
                 root, active.copy(), health["version"], reference,
                 protocol_version=parse_protocol_version(health),
                 native_listener=inode,
+                relay_degraded=relay_degraded_reason(health),
             )
             refusal = observed.refuse((routing.read_table(root, strict=True) or {}).get("active"))
             if refusal:
@@ -497,7 +502,47 @@ def _run_pinned_auto_adopt(args: argparse.Namespace, request_arg: str) -> None:
                     pass
 
 
+def degraded_serving_result(reason: str) -> dict[str, Any]:
+    return {
+        "ok": False, "degraded": True, "serving_reconcile": "degraded", "skipped": False,
+        "error": f"serving credential relay is degraded ({reason})",
+    }
+
+
+def verify_cutover_relay(endpoint: routing.Endpoint, *, health_timeout: float) -> str | None:
+    from .config import config_dir
+    from .relay_recovery import relay_degraded_reason, wait_for_relay
+
+    core = _core()
+    deadline = time.monotonic() + min(10.0, max(0.0, health_timeout))
+
+    def read_health(timeout: float) -> dict[str, Any] | None:
+        health = core._service_health_on_port(endpoint.port, host=endpoint.client_host, timeout=timeout)
+        if not isinstance(health, dict):
+            return None
+        slot = health.get("slot")
+        if (
+            health.get("status") != "ok"
+            or health.get("service") != "agent-bridge"
+            or health.get("ready") is not True
+            or health.get("draining") is True
+            or not isinstance(slot, dict)
+            or slot.get("active") != endpoint.to_dict()
+            or slot.get("role") != "active"
+            or slot.get("pid") != endpoint.pid
+            or routing.read_active_endpoint(config_dir(), verify_listener=False) != endpoint
+            or not isinstance(health.get("credential_relay_ready"), bool)
+        ):
+            return None
+        return health
+
+    health = read_health(max(0.05, min(2.0, health_timeout)))
+    reason = "health_unverified" if health is None else relay_degraded_reason(health)
+    return wait_for_relay(reason, read_health, deadline=deadline) if reason is not None else None
+
+
 def reconcile_serving(args: argparse.Namespace) -> None:
+    from .relay_recovery import RELAY_UNAVAILABLE
     auto_adopt_req = getattr(args, "auto_adopt_request", None)
     if auto_adopt_req:
         _run_pinned_auto_adopt(args, str(auto_adopt_req))
@@ -593,6 +638,9 @@ def reconcile_serving(args: argparse.Namespace) -> None:
             result: dict[str, Any] = {
                 "ok": True, "serving_reconcile": state, "skipped": serving is None,
             }
+            relay_degraded = getattr(serving, "relay_degraded", None)
+            if state == "current" and relay_degraded is not None:
+                result = degraded_serving_result(relay_degraded)
             if adoption_probe and relaunch_info is not None and live_info is not None:
                 from .adoption_diagnostics import evaluate_adoption
                 from .daemon_skew import _compare_versions as _cmp_ver
@@ -614,10 +662,11 @@ def reconcile_serving(args: argparse.Namespace) -> None:
                 result["live_serving"] = live_info
                 result["adoption"] = evaluate_adoption(
                     relaunch=relaunch_info,
-                    live_state=live_info["state"],
+                    live_state="degraded" if relay_degraded is not None else live_info["state"],
                     live_version=live_info["version"],
                     comparison_relation=adoption_relation,
-                    owner_action=qualified_action,
+                    error=RELAY_UNAVAILABLE if relay_degraded is not None else None,
+                    owner_action=qualified_action if relay_degraded is None else None,
                 )
             if native_probe:
                 from .native_serving_owner import verify_native_serving_owner

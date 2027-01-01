@@ -28,6 +28,7 @@ _ACQUIRE_PREFIXES = (".acquire-", ".a-")
 _PRUNE_LOCK_NAME = ".prune.lock"
 _PRUNING_DIR = ".pruning"
 _TOOLCHAIN_CACHE_DIR = ".toolchain-cache"
+_REGISTRY_WHEEL_CACHE_DIR = ".registry-wheel-cache"
 
 
 def _is_lease_infrastructure(name: str) -> bool:
@@ -59,9 +60,9 @@ def _prune_aged_children(
     dated: list[tuple[float, Path]] = []
     try:
         for entry in _iter_scandir_bounded(directory, state):
-            if entry.name in (_PRUNING_DIR, _PRUNE_LOCK_NAME, _TOOLCHAIN_CACHE_DIR) or _is_lease_infrastructure(
-                entry.name
-            ):
+            if entry.name in (
+                _PRUNING_DIR, _PRUNE_LOCK_NAME, _TOOLCHAIN_CACHE_DIR, _REGISTRY_WHEEL_CACHE_DIR,
+            ) or _is_lease_infrastructure(entry.name):
                 continue
             if only_prefixes is not None and not entry.name.startswith(only_prefixes):
                 continue

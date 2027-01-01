@@ -1100,7 +1100,7 @@ post-cutover Host reattachment is withheld without native predecessor-exit proof
    session-host claims and `clear_if_owner`s only its own route entry -- see
    [Session-host generation handoff](#4-session-host-generation-handoff-claimreleaserecover)
    below);
-6. best-effort: adopt the credential relay (ephemeral) on the new daemon, and
+6. Ask the new daemon to adopt the shared credential relay, and
    request its session-host claim scan (`POST /api/v1/session-hosts/reattach`)
    now that the old generation is confirmed gone. On the new daemon this
    triggers or joins the same ownership-gated session load its heartbeat runs
@@ -1154,15 +1154,27 @@ Reselection or shutdown discards the prepared activation; failed publication
 closes the newly started listener before releasing the lease. Source discovery
 does not hold the routing lease.
 
-Activation uses strict relay-port publication: file-write failure propagates
-without installing the new in-process port, so the new listener is stopped and
-adoption stays unconfirmed. Legacy publication callers retain best-effort mode.
+Activation uses strict relay-port publication. If the write fails, Bridge stops
+the new listener without changing the in-process port or retrying the write.
+Legacy publication callers retain best-effort mode.
 
 Bridge starts this listener with port reclamation disabled. An occupied fixed
 port remains unavailable; relay startup cannot evict an unconfirmed predecessor
-or its descendants as a side effect of binding. Before promotion, passive
-readiness still registers provider-backed HTTP credential sources and defers
-only the TCP listener, including for embedded callers retaining relay enablement.
+or its descendants as a side effect of binding. Bridge retries address-in-use
+errors without holding the routing lock between attempts. If the port remains
+occupied, one background task on the active frontend retries with a delay of up
+to five seconds between attempts. Each attempt checks the same routing
+generation; a replacement frontend does not inherit the task. Before
+promotion, passive readiness still registers provider-backed HTTP credential
+sources and defers only the TCP listener. A passive frontend can recover the
+relay after promotion and predecessor exit even if no adoption request arrives.
+
+While an expected relay is unavailable, `/health` reports
+`credential_relay_expected` and `credential_relay_error`, and status reports
+degraded adoption even if the serving version matches. Deploy and installed
+source startup briefly wait for recovery. If the relay is still unavailable,
+they exit nonzero without rolling back an already-serving frontend. Disabled
+relays and relays with no credential sources do not report degradation.
 
 Any failure **before** the commit point rolls back: re-publish the old endpoint
 as active, undrain the old daemon, and terminate the freshly spawned passive. If

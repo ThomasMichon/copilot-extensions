@@ -1,20 +1,26 @@
 """Prepare one admitted Git application and existing wheels; never build or install."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import re
+import shutil
+import stat
 import subprocess
 import sys
 import threading
 import time
 from typing import Any, cast
+import uuid
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -272,6 +278,337 @@ def _run_pool(tasks: list[Callable[[], Any]], *, max_workers: int) -> list[Any]:
     raise BatchPreparationError(ordered) from ordered[0]
 
 
+REGISTRY_WHEEL_CACHE_ENV = "COPILOT_EXTENSIONS_REGISTRY_WHEEL_CACHE"
+REGISTRY_WHEEL_CACHE_TTL_S = 48 * 3600
+REGISTRY_WHEEL_CACHE_MAX_BYTES = 512 << 20
+REGISTRY_WHEEL_CACHE_MAX_ENTRIES = 512
+_CACHE_SCHEMA = "copilot-extensions.registry-wheel-cache"
+_SAFE_WHL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\.whl")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_EV_KEYS = frozenset({"filename", "sha256", "size", "feed", "uploaded", "source_origins", "yanked", "withdrawn"})
+
+
+def _digest_hex(v: Any) -> str | None:
+    raw = v[7:] if isinstance(v, str) and v.startswith("sha256:") else v
+    return raw if isinstance(raw, str) and _HEX64.fullmatch(raw) else None
+
+
+def _unlink_quiet(p: Path) -> None:
+    try:
+        p.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def resolve_registry_wheel_cache_dir(raw: str | Path | None = None, *, create: bool = True) -> Path | None:
+    import local_install_wheel_cache as wc
+    import source_preparation_process as proc
+
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        return None
+    val = (os.environ.get(REGISTRY_WHEEL_CACHE_ENV, "") if raw is None else str(raw)).strip()
+    dst = Path(val) if val else None
+    if dst is None or not dst.is_absolute() or ".." in dst.parts or wc.resolve_private_cache_root(dst.parent) is None:
+        return None
+    try:
+        perms, owner = proc.procutil_module("python_cache_permissions"), proc.procutil_module("_daemon_instance_owner")
+        if not os.path.lexists(dst):
+            if not create:
+                return None
+            owner.mkdir_private(dst, exist_ok=True)
+        if not wc._is_ordinary_nonlink(dst) or not dst.is_dir():
+            return None
+        perms.check(dst, private=True)
+        return dst
+    except (ImportError, OSError, PermissionError, ValueError):
+        return None
+
+
+def _parse_valid_meta(
+    whl: Path, mp: Path, *, ts: float, ttl_s: float, hx: str,
+    tk_sha: str | None = None, fn: str | None = None,
+    sh: str | None = None, cutoff: datetime | None = None,
+) -> tuple[dict[str, Any], os.stat_result, os.stat_result] | None:
+    import local_install_wheel_cache as wc
+
+    try:
+        if not (wc._is_ordinary_nonlink(whl) and wc._is_ordinary_nonlink(mp)):
+            return None
+        wi, mi = whl.lstat(), mp.lstat()
+        if not (stat.S_ISREG(wi.st_mode) and stat.S_ISREG(mi.st_mode)) or mi.st_size > 65536:
+            return None
+        m = json.loads(mp.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    cat = m.get("cached_at") if isinstance(m, dict) else None
+    if (
+        not isinstance(m, dict) or m.get("schema") != _CACHE_SCHEMA or m.get("version") != 1
+        or _digest_hex(m.get("sha256")) != hx or type(m.get("size")) is not int or m["size"] != wi.st_size
+        or isinstance(cat, bool) or not isinstance(cat, (int, float)) or not math.isfinite(cat)
+        or cat > ts + 300 or ts - cat > ttl_s
+        or (tk_sha is not None and (m.get("transport_key_sha256") != tk_sha or m.get("filename") != fn or m.get("sha256") != sh))
+    ):
+        return None
+    if fn is not None:
+        ev = m.get("evidence_row")
+        rp = ev.get("requires_python") if isinstance(ev, dict) else None
+        if (
+            not isinstance(ev, dict) or set(ev) - {"requires_python"} != _EV_KEYS
+            or ev.get("filename") != fn or ev.get("sha256") != sh or type(ev.get("size")) is not int or ev["size"] != wi.st_size
+            or ev.get("yanked") is not False or ev.get("withdrawn") is not False
+            or not isinstance(ev.get("feed"), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", ev["feed"])
+            or not isinstance(ev.get("source_origins"), list) or not ev["source_origins"]
+            or any(not isinstance(x, str) or not _HEX64.fullmatch(x) for x in ev["source_origins"])
+            or not isinstance(ev.get("uploaded"), str) or len(ev["uploaded"]) > 64
+            or ("requires_python" in ev and (not isinstance(rp, str) or not rp or rp != rp.strip() or len(rp) > 4096))
+        ):
+            return None
+        try:
+            up = datetime.fromisoformat(ev["uploaded"].replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if up.tzinfo is None or (cutoff is not None and up > cutoff):
+            return None
+    return m, wi, mi
+
+
+def lookup_registry_wheel_cache(
+    cache_dir: Path, rows: Sequence[Mapping[str, Any]], *,
+    transport_key_sha256: str, cutoffs: Mapping[str, datetime] | None = None,
+    now: float | None = None, ttl_s: float = REGISTRY_WHEEL_CACHE_TTL_S,
+) -> tuple[dict[tuple[str, str], tuple[Path, dict[str, Any]]], list[dict[str, Any]]]:
+    import local_install_wheel_cache as wc
+
+    ts = time.time() if now is None else now
+    hits: dict[tuple[str, str], tuple[Path, dict[str, Any]]] = {}
+    misses: list[dict[str, Any]] = []
+    for row in rows:
+        fn, sh, hx = row.get("filename"), row.get("sha256"), _digest_hex(row.get("sha256"))
+        if not (isinstance(fn, str) and isinstance(sh, str) and _SAFE_WHL.fullmatch(fn) and hx):
+            misses.append(dict(row)); continue
+        slot = cache_dir / hx[:2] / hx
+        whl, mp = slot / fn, slot / f"{fn}.meta.json"
+        cut = cutoffs.get(canonicalize_name(str(row.get("name", "")))) if cutoffs else None
+        p = _parse_valid_meta(whl, mp, ts=ts, ttl_s=ttl_s, hx=hx, tk_sha=transport_key_sha256, fn=fn, sh=sh, cutoff=cut) if wc._is_ordinary_nonlink(slot.parent) and wc._is_ordinary_nonlink(slot) else None
+        if p is None:
+            misses.append(dict(row)); continue
+        try:
+            os.utime(mp, None)
+        except OSError:
+            pass
+        hits[(fn, sh)] = (whl, dict(p[0]["evidence_row"]))
+    return hits, misses
+
+
+def store_registry_wheel_cache(
+    cache_dir: Path, entries: Sequence[tuple[str, str, Path, Mapping[str, Any]]], *,
+    policy_id: str, transport_key_sha256: str, now: float | None = None,
+) -> None:
+    import local_install_wheel_cache as wc
+
+    ts = float(time.time() if now is None else now)
+    for fn, sh, src, ev in entries:
+        hx = _digest_hex(sh)
+        if not _SAFE_WHL.fullmatch(fn) or hx is None:
+            continue
+        try:
+            if not wc._is_ordinary_nonlink(src) or not src.is_file():
+                continue
+            slot = cache_dir / hx[:2] / hx
+            os.makedirs(slot, mode=0o700, exist_ok=True)
+            if not (wc._is_ordinary_nonlink(slot.parent) and wc._is_ordinary_nonlink(slot)):
+                continue
+            tag = f".tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+            tw, tm = slot / f"{tag}.whl", slot / f"{tag}.json"
+            shutil.copyfile(src, tw)
+            sz = tw.lstat().st_size
+            os.replace(tw, slot / fn)
+            tm.write_text(json.dumps({
+                "schema": _CACHE_SCHEMA, "version": 1, "filename": fn, "sha256": sh, "size": sz,
+                "policy_id": policy_id, "transport_key_sha256": transport_key_sha256,
+                "evidence_row": dict(ev), "cached_at": ts,
+            }, sort_keys=True), encoding="utf-8")
+            os.replace(tm, slot / f"{fn}.meta.json")
+        except OSError:
+            continue
+
+
+def _rmdir_quiet(p: Path) -> None:
+    try:
+        p.rmdir()
+    except OSError:
+        pass
+
+
+def prune_registry_wheel_cache(
+    cache_dir: Path, *, now: float | None = None, ttl_s: float = REGISTRY_WHEEL_CACHE_TTL_S,
+    max_bytes: int = REGISTRY_WHEEL_CACHE_MAX_BYTES, max_entries: int = REGISTRY_WHEEL_CACHE_MAX_ENTRIES,
+) -> dict[str, int]:
+    import local_install_wheel_cache as wc
+
+    ts, expired, evicted = time.time() if now is None else now, 0, 0
+    live: list[tuple[float, int, Path, Path]] = []
+    if not wc._is_ordinary_nonlink(cache_dir) or not cache_dir.is_dir():
+        return {"expired": 0, "evicted": 0, "kept": 0, "kept_bytes": 0}
+    try:
+        shards = list(cache_dir.iterdir())[:4096]
+    except OSError:
+        return {"expired": 0, "evicted": 0, "kept": 0, "kept_bytes": 0}
+    for shard in shards:
+        if not wc._is_ordinary_nonlink(shard) or not shard.is_dir() or len(shard.name) != 2:
+            _unlink_quiet(shard)
+            continue
+        try:
+            slots = list(shard.iterdir())[:4096]
+        except OSError:
+            continue
+        for slot in slots:
+            if not wc._is_ordinary_nonlink(slot) or not slot.is_dir() or not _HEX64.fullmatch(slot.name):
+                continue
+            try:
+                files = list(slot.iterdir())[:64]
+            except OSError:
+                continue
+            by_name = {p.name: p for p in files}
+            for p in files:
+                if p.name.startswith(".tmp-"):
+                    try:
+                        if ts - p.lstat().st_mtime > 300:
+                            _unlink_quiet(p)
+                    except OSError:
+                        pass
+                elif p.name.endswith(".whl") and f"{p.name}.meta.json" not in by_name:
+                    _unlink_quiet(p); expired += 1
+                elif p.name.endswith(".meta.json"):
+                    whl = by_name.get(p.name[:-10])
+                    res = _parse_valid_meta(whl, p, ts=ts, ttl_s=ttl_s, hx=slot.name) if whl else None
+                    if res is None:
+                        _unlink_quiet(p)
+                        if whl is not None:
+                            _unlink_quiet(whl)
+                        expired += 1
+                    else:
+                        live.append((res[2].st_mtime, res[1].st_size, whl, p))  # type: ignore[arg-type]
+            _rmdir_quiet(slot)
+        _rmdir_quiet(shard)
+    total = sum(x[1] for x in live)
+    if total > max_bytes or len(live) > max_entries:
+        tb, te = (max(1, int(max_bytes * 0.8)) if max_bytes > 0 else 0), (max(1, int(max_entries * 0.8)) if max_entries > 0 else 0)
+        live.sort(key=lambda x: x[0])
+        kept: list[tuple[float, int, Path, Path]] = []
+        rem = len(live)
+        for x in live:
+            if total > tb or rem > te:
+                _unlink_quiet(x[2]); _unlink_quiet(x[3]); _rmdir_quiet(x[2].parent); _rmdir_quiet(x[2].parent.parent)
+                total -= x[1]; rem -= 1; evicted += 1
+            else:
+                kept.append(x)
+        live = kept
+    return {"expired": expired, "evicted": evicted, "kept": len(live), "kept_bytes": total}
+
+
+def _transport_key_sha256(tk: tuple[Any, ...]) -> str:
+    return hashlib.sha256(json.dumps(tk, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _retain_verified_hits(
+    owner: ExitStack, rows: list[dict[str, Any]],
+    hits: Mapping[tuple[str, str], tuple[Path, dict[str, Any]]], *, deadline: float,
+) -> tuple[list[tuple[list[dict[str, Any]], Any]], list[dict[str, Any]]]:
+    from installer_wheel_inputs import WheelDeadlineError, WheelError
+
+    try:
+        ret = owner.enter_context(profiles._retain_wheels(
+            {r["filename"]: hits[(r["filename"], r["sha256"])][0] for r in rows},
+            {r["filename"]: r["sha256"] for r in rows}, deadline=deadline, read_only=False,
+        ))
+        return [(rows, ret)], []
+    except WheelDeadlineError:
+        raise
+    except (WheelError, OSError):
+        if len(rows) == 1:
+            fn, sh = rows[0]["filename"], rows[0]["sha256"]
+            p = hits[(fn, sh)][0]
+            _unlink_quiet(p); _unlink_quiet(p.with_name(f"{fn}.meta.json"))
+            return [], rows
+        m = len(rows) // 2
+        lg, lb = _retain_verified_hits(owner, rows[:m], hits, deadline=deadline)
+        rg, rb = _retain_verified_hits(owner, rows[m:], hits, deadline=deadline)
+        return lg + rg, lb + rb
+
+
+def acquire_with_registry_cache(
+    owner: ExitStack, chunk_files: list[dict[str, Any]], chunk_cutoffs: Mapping[str, datetime], *,
+    acquire_fn: Callable[..., Any], kwargs: dict[str, Any], transport_key_sha256: str, cache_dir: Path | None,
+    admit_fn: Callable[..., Any] | None = None,
+) -> list[tuple[list[dict[str, Any]], dict[str, Path], dict[str, Any]]]:
+    results: list[tuple[list[dict[str, Any]], dict[str, Path], dict[str, Any]]] = []
+    misses = list(chunk_files)
+    if cache_dir is not None:
+        hits, misses = lookup_registry_wheel_cache(cache_dir, chunk_files, transport_key_sha256=transport_key_sha256, cutoffs=chunk_cutoffs)
+        if hits:
+            admit = admit_fn
+            if admit is None:
+                from installer_wheel_acquisition import admit_retained_wheel_inputs
+                admit = admit_retained_wheel_inputs
+            good, bad = _retain_verified_hits(owner, [r for r in chunk_files if (r["filename"], r["sha256"]) in hits], hits, deadline=kwargs["deadline"])
+            misses.extend(bad)
+            for grows, gsnap in good:
+                gcuts = {str(canonicalize_name(r["name"])): chunk_cutoffs[canonicalize_name(r["name"])] for r in grows}
+                aev = owner.enter_context(admit(grows, snapshot=gsnap, cutoffs=gcuts, **kwargs)).evidence()
+                frows = list(aev["files"])
+                doc = _acq_doc(kwargs["policy_id"], frows, [aev])
+                doc["request_count"] = max(int(doc["request_count"]), sum(len(r["source_origins"]) for r in frows))
+                results.append((grows, dict(gsnap.paths), doc))
+    if misses:
+        mcuts = {str(canonicalize_name(r["name"])): chunk_cutoffs[canonicalize_name(r["name"])] for r in misses}
+        to_store: list[tuple[str, str, Path, Mapping[str, Any]]] = []
+        for sfiles, acq in _acquire_chunk_bounded(owner, misses, mcuts, acquire_fn=acquire_fn, kwargs=kwargs):
+            ev, paths = acq.evidence(), dict(acq.snapshot.paths)
+            results.append((sfiles, paths, ev))
+            if cache_dir is not None:
+                erows = {(r["filename"], r["sha256"]): r for r in ev.get("files", [])}
+                for r in sfiles:
+                    fn, sh = r["filename"], r["sha256"]
+                    if fn in paths and (fn, sh) in erows:
+                        to_store.append((fn, sh, paths[fn], erows[(fn, sh)]))
+        if cache_dir is not None and to_store:
+            store_registry_wheel_cache(cache_dir, to_store, policy_id=kwargs["policy_id"], transport_key_sha256=transport_key_sha256)
+    return results
+
+
+def acquire_profile_wheels(
+    owner: ExitStack, files: list[dict[str, Any]], feed: Any, *,
+    snapshot: Path, selected: Any, wheels: dict[str, dict[str, Any]], deadline: float, acquire_fn: Callable[..., Any],
+) -> tuple[dict[str, Path], bytes | None]:
+    if not files:
+        return {}, None
+    kw = {
+        "feeds": feed.feeds, "download_origins": feed.download_origins, "policy_id": feed.policy_id,
+        "limits": _acquisition_limits(), "deadline": deadline, "ssl_context": feed.context,
+        "proxies": feed.proxies, "procutil": _acquisition_procutil(owner, snapshot, selected, wheels),
+    }
+    cdir = resolve_registry_wheel_cache_dir()
+    if cdir is None:
+        acq = owner.enter_context(acquire_fn(files, cutoffs=feed.cutoffs, **kw))
+        return dict(acq.snapshot.paths), acq.evidence_json
+    apaths: dict[str, Path] = {}
+    efiles: list[dict[str, Any]] = []
+    cevs: list[dict[str, Any]] = []
+    for sfiles, spaths, ev in acquire_with_registry_cache(
+        owner, files, feed.cutoffs, acquire_fn=acquire_fn, kwargs=kw,
+        transport_key_sha256=_transport_key_sha256(_transport_key(feed)), cache_dir=cdir,
+    ):
+        cevs.append(ev)
+        erows = {(r["filename"], r["sha256"]): r for r in ev.get("files", [])}
+        for r in sfiles:
+            fn, sh = r["filename"], r["sha256"]
+            apaths[fn] = spaths[fn]
+            efiles.append(erows[(fn, sh)])
+    prune_registry_wheel_cache(cdir)
+    return apaths, _component_acquisition_bytes(feed.policy_id, efiles, cevs)
+
+
 def _acquire_chunk_bounded(
     owner: ExitStack, chunk_files: list[dict[str, Any]], chunk_cutoffs: Mapping[str, datetime], *,
     acquire_fn: Callable[..., Any], kwargs: dict[str, Any],
@@ -294,20 +631,22 @@ def _acquire_chunk_bounded(
         ]
 
 
-def _component_acquisition_bytes(
-    policy_id: str, file_rows: list[dict[str, Any]], chunk_evs: list[dict[str, Any]],
-) -> bytes:
-    """Build schema-complete v1 ``acquisition.json`` for ``WheelInstallInputs._acquisition()``."""
+def _acq_doc(policy_id: str, file_rows: list[dict[str, Any]], chunk_evs: list[dict[str, Any]]) -> dict[str, Any]:
     wb = sum(int(r["size"]) for r in file_rows)
     cb = sum(int(ev.get("control_bytes", 0)) for ev in chunk_evs)
-    doc = {
+    return {
         "schema": "copilot-extensions.wheel-acquisition", "version": 1, "policy_id": policy_id, "files": file_rows,
         "metadata_bytes": sum(int(ev.get("metadata_bytes", 0)) for ev in chunk_evs), "wheel_bytes": wb,
         "request_count": sum(int(ev.get("request_count", 0)) for ev in chunk_evs),
         "redirect_count": sum(int(ev.get("redirect_count", 0)) for ev in chunk_evs),
         "control_bytes": cb, "temporary_highwater_bytes": max(cb + wb, 2 * wb),
     }
-    return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def _component_acquisition_bytes(
+    policy_id: str, file_rows: list[dict[str, Any]], chunk_evs: list[dict[str, Any]],
+) -> bytes:
+    return json.dumps(_acq_doc(policy_id, file_rows, chunk_evs), sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
 @contextmanager
@@ -411,22 +750,28 @@ def prepare_applications_batch(
     lookup: dict[tuple[tuple[Any, ...], str, str], tuple[Path, dict[str, Any], int, dict[str, Any]]] = {}
     snapshots: dict[str, str] = {}
     cseq = 0
+    cache_dir = resolve_registry_wheel_cache_dir()
     with ExitStack() as owner:
         for gk, gitems in groups.items():
             rep = gitems[0]
+            tk_hash = _transport_key_sha256(gk)
             kw = {
                 "feeds": rep.feed.feeds, "download_origins": rep.feed.download_origins, "policy_id": rep.feed.policy_id,
                 "limits": limits, "deadline": deadline, "ssl_context": rep.feed.context, "proxies": rep.feed.proxies,
                 "procutil": _acquisition_procutil(owner, snapshot, rep.selected, rep.wheels),
             }
             for cfiles, ccuts in _pack_acquisition_chunks(gitems):
-                for sfiles, acq in _acquire_chunk_bounded(owner, cfiles, ccuts, acquire_fn=acquire_wheel_inputs, kwargs=kw):
+                for sfiles, spaths, ev in acquire_with_registry_cache(
+                    owner, cfiles, ccuts, acquire_fn=acquire_wheel_inputs, kwargs=kw,
+                    transport_key_sha256=tk_hash, cache_dir=cache_dir,
+                ):
                     cseq += 1
-                    ev = acq.evidence()
                     erows = {(r["filename"], r["sha256"]): r for r in ev.get("files", [])}
                     for row in sfiles:
                         fn, sh = row["filename"], row["sha256"]
-                        lookup[(gk, fn, sh)] = (acq.snapshot.paths[fn], erows[(fn, sh)], cseq, ev)
+                        lookup[(gk, fn, sh)] = (spaths[fn], erows[(fn, sh)], cseq, ev)
+        if cache_dir is not None:
+            prune_registry_wheel_cache(cache_dir)
 
         can_move = False
         if move_closed_source and locked:

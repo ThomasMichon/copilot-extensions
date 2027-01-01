@@ -93,7 +93,8 @@ def worktrees_registry_dir(path: Path | None = None) -> Path:
     """The Worktrees registry directory paired with this installation."""
     from agent_procutil.footprint import registry_root
 
-    candidate = (install_dir() if path is None else path).expanduser()
+    # Use the same working-directory anchor as Bridge state, without following links.
+    candidate = (install_dir() if path is None else path).expanduser().absolute()
     if uses_application_install_dir(candidate):
         return candidate.parent.parent / "registry"
     return registry_root(respect_env=False, strict=True)
