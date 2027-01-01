@@ -107,6 +107,89 @@ def _cached_source_root(root: Path, selection: RuntimeSource) -> Path | None:
 MANAGER_SELF_UPDATE_BUDGET_S = 1800.0
 
 
+def _install_footprint(
+    root: Path,
+    footprint: Path,
+    *,
+    expected_commit: str,
+    expected_tree: str,
+    previous: str | None,
+    dry_run: bool,
+    deadline: float,
+) -> tuple[SelfUpdateResult, str | None]:
+    from . import self_install
+
+    applications = application_footprints.plan(
+        footprint, root.parent, selected=("worktree-manager",),
+    )
+    if len(applications) != 1 or applications[0].name != "worktree-manager":
+        raise ValueError("Manager footprint requires an unsupported IPC dependency")
+    application = replace(applications[0], root=root)
+    declaration = json.loads(application.declaration)
+    construction_identity = declaration["construction"].get("identity")
+    identity = (
+        construction_identity.get("runtime_source")
+        if isinstance(construction_identity, dict) else None
+    )
+    if (
+        not isinstance(identity, dict)
+        or identity.get("source_commit") != expected_commit
+        or identity.get("source_tree") != expected_tree
+    ):
+        raise ValueError("Manager footprint differs from its independent source selection")
+    application = application_footprints.select_generation(
+        application, previous, qualify=self_install._expected_frontdoor_contents,
+        deadline=deadline,
+    )
+    version = application.version
+    if dry_run:
+        return self_install.SelfUpdateResult(
+            action="updated", previous=previous, version=version,
+            reason="planned complete application setup; no selection changed",
+        ), version
+    application_footprints.install((application,), stage=False, deadline=deadline)
+    if self_install.current_version(root) != version:
+        raise ValueError("Manager application setup did not select the incoming generation")
+    return self_install.SelfUpdateResult(
+        action="already-current" if previous == version else "updated",
+        previous=previous, version=version,
+    ), version
+
+
+def install_prepared_footprint(
+    root: Path,
+    footprint: Path,
+    *,
+    expected_commit: str,
+    expected_tree: str,
+    dry_run: bool = False,
+    deadline: float | None = None,
+) -> SelfUpdateResult:
+    """Install a Manager footprint already prepared on the suite's verified commit."""
+    from . import self_install
+
+    previous = self_install.current_version(root)
+    version: str | None = None
+    effective_deadline = time.monotonic() + MANAGER_SELF_UPDATE_BUDGET_S if deadline is None else deadline
+    try:
+        result, version = _install_footprint(
+            root, footprint,
+            expected_commit=expected_commit, expected_tree=expected_tree,
+            previous=previous, dry_run=dry_run, deadline=effective_deadline,
+        )
+        return result
+    except (SourceAcquisitionError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        detail = (
+            "\n" + error.stderr[-65536:].strip()
+            if isinstance(error, subprocess.CalledProcessError) and isinstance(error.stderr, str)
+            else ""
+        )
+        return self_install.SelfUpdateResult(
+            action="error", previous=previous, version=version,
+            reason=f"Manager application update failed: {error}{detail}",
+        )
+
+
 def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResult:
     """Use canonical acquisition, promotion, copy and setup, never legacy installation."""
     from . import self_install, source_config, update_auth
@@ -224,41 +307,12 @@ def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResul
                             version=previous,
                         )
                     footprint = acquired_footprint
-                applications = application_footprints.plan(
-                    footprint, root.parent, selected=("worktree-manager",),
+                result, version = _install_footprint(
+                    root, footprint,
+                    expected_commit=expected_commit, expected_tree=expected_tree,
+                    previous=previous, dry_run=dry_run, deadline=deadline,
                 )
-                if len(applications) != 1 or applications[0].name != "worktree-manager":
-                    raise ValueError("Manager footprint requires an unsupported IPC dependency")
-                application = replace(applications[0], root=root)
-                declaration = json.loads(application.declaration)
-                construction_identity = declaration["construction"].get("identity")
-                identity = (
-                    construction_identity.get("runtime_source")
-                    if isinstance(construction_identity, dict) else None
-                )
-                if (
-                    not isinstance(identity, dict)
-                    or identity.get("source_commit") != expected_commit
-                    or identity.get("source_tree") != expected_tree
-                ):
-                    raise ValueError("Manager footprint differs from its independent source selection")
-                application = application_footprints.select_generation(
-                    application, previous, qualify=self_install._expected_frontdoor_contents,
-                    deadline=deadline,
-                )
-                version = application.version
-                if dry_run:
-                    return self_install.SelfUpdateResult(
-                        action="updated", previous=previous, version=version,
-                        reason="planned complete application setup; no selection changed",
-                    )
-                application_footprints.install((application,), stage=False, deadline=deadline)
-                if self_install.current_version(root) != version:
-                    raise ValueError("Manager application setup did not select the incoming generation")
-                return self_install.SelfUpdateResult(
-                    action="already-current" if previous == version else "updated",
-                    previous=previous, version=version,
-                )
+                return result
     except update_auth.AuthRequired as error:
         return self_install.SelfUpdateResult(
             action="auth_required", previous=previous, reason=str(error),

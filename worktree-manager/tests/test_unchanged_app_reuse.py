@@ -727,6 +727,326 @@ def test_run_update_steps_skips_engine_reinstall_when_all_runtimes_current(
     assert bridge_calls == [bridge_slot]
 
 
+def test_run_pinned_self_update_consumes_suite_prepared_manager_reuse_and_footprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import promoted_footprint, self_install
+
+    monkeypatch.delenv(promoted_footprint.OVERRIDE_ENV, raising=False)
+    monkeypatch.setattr(self_install, "default_root", lambda: tmp_path / "apps" / "worktree-manager")
+
+    # 1. Manager already current: short-circuits without invoking self_update or install_prepared_footprint.
+    monkeypatch.setattr(
+        runtime_application_update, "install_prepared_footprint",
+        lambda *_a, **_kw: pytest.fail("must not install when manager_already_current=True"),
+    )
+    prepared_current = runtime_source_update.PreparedSuite(
+        ["--runtime-sources", "{}"], manager_already_current=True,
+    )
+    res_cur = update_orchestration._run_pinned_self_update(
+        prepared_current, version="1.0.0", fresh_manager=False,
+        self_update_fn=self_install.self_update, result_cls=self_install.SelfUpdateResult,
+    )
+    assert res_cur.action == "already-current"
+    assert res_cur.version == "1.0.0"
+
+    # 2. Manager prepared on suite checkout: routes directly to install_prepared_footprint with its deadline.
+    fp_path = tmp_path / "manager-footprint" / "footprint"
+    captured: dict[str, Any] = {}
+
+    def _fake_install_fp(
+        root: Path, footprint: Path, *, expected_commit: str, expected_tree: str,
+        dry_run: bool = False, deadline: float | None = None,
+    ) -> self_install.SelfUpdateResult:
+        captured.update(
+            root=root, footprint=footprint, commit=expected_commit, tree=expected_tree,
+            dry_run=dry_run, deadline=deadline,
+        )
+        return self_install.SelfUpdateResult(action="updated", previous="1.0.0", version="1.0.1")
+
+    monkeypatch.setattr(runtime_application_update, "install_prepared_footprint", _fake_install_fp)
+    prepared_batch = runtime_source_update.PreparedSuite(
+        ["--runtime-sources", "{}"],
+        manager_prepared_footprint=(fp_path, "a" * 40, "b" * 40, 2800.0),
+    )
+    res_upd = update_orchestration._run_pinned_self_update(
+        prepared_batch, version="1.0.0", fresh_manager=False,
+        self_update_fn=self_install.self_update, result_cls=self_install.SelfUpdateResult,
+    )
+    assert res_upd.action == "updated"
+    assert res_upd.version == "1.0.1"
+    assert captured == {
+        "root": (tmp_path / "apps" / "worktree-manager").resolve(),
+        "footprint": fp_path,
+        "commit": "a" * 40,
+        "tree": "b" * 40,
+        "dry_run": False,
+        "deadline": 2800.0,
+    }
+
+    # 3. Manager preparation error recorded in suite: returns error immediately without re-running self_update.
+    prepared_err = runtime_source_update.PreparedSuite(
+        ["--runtime-sources", "{}"],
+        manager_preparation_error="Manager application update failed: timed out",
+    )
+    res_err = update_orchestration._run_pinned_self_update(
+        prepared_err, version="1.0.0", fresh_manager=False,
+        self_update_fn=self_install.self_update, result_cls=self_install.SelfUpdateResult,
+    )
+    assert res_err.action == "error"
+    assert res_err.reason == "Manager application update failed: timed out"
+
+
+def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from worktree_manager import engine_client, main_marketplace, promoted_footprint, self_install
+
+    repo, c1, t1, c2, t2 = _init_repo(tmp_path)
+    (repo / "worktree-manager" / "mod.py").write_text("V = 2\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "--quiet", "-m", "change worktree-manager too")
+    c3 = _git(repo, "rev-parse", "HEAD")
+    t3 = _git(repo, "rev-parse", "HEAD^{tree}")
+
+    apps = tmp_path / "apps"
+    wm_root = _stamp_installed_app(apps, "worktree-manager", commit=c1, tree=t1)
+    for comp in ("agent-vault", "agent-bridge", "agent-worktrees"):
+        _stamp_installed_app(apps, comp, commit=c1, tree=t1)
+
+    inventory: dict[str, Any] = {
+        "contract": 1,
+        "entries": [
+            {
+                "id": comp, "title": comp, "kind": "universal",
+                "enabled": "enabled", "installed": True, "payload": "1.0.0",
+                "selected": "1.0.0", "running": "1.0.0", "source": "main",
+                "updatable": True, "limitation": "",
+            }
+            for comp in ("agent-vault", "agent-bridge", "agent-worktrees")
+        ],
+        "runtime_sources": {
+            "schema": runtime_source_update.SCHEMA,
+            "version": runtime_source_update.CONTRACT,
+            "application_footprint_targeting": 1,
+            "application_profiles": {},
+        },
+    }
+    prepared_calls: list[tuple[tuple[str, ...], float]] = []
+    manager_fp_calls: list[tuple[str, float, Path | None]] = []
+
+    def _fake_prepare_apps(
+        _tool: Path, _resolved: ResolvedSource, names: tuple[str, ...], output: Path, *,
+        deadline: float, **_kw: Any,
+    ) -> dict[str, Path]:
+        prepared_calls.append((names, deadline))
+        return {name: output / name / "snapshot" for name in names}
+
+    def _fake_prepare_fp(
+        _tool: Path, resolved: ResolvedSource, output: Path, *,
+        deadline: float, reuse_root: Path | None = None, **_kw: Any,
+    ) -> Path:
+        manager_fp_calls.append((resolved.commit, deadline, reuse_root))
+        return output / "footprint"
+
+    @contextmanager
+    def _no_override(*_a: Any, **_kw: Any) -> Iterator[None]:
+        yield None
+
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(runtime_source_update, "configured_source", lambda: RuntimeSource("main", repo=str(repo)))
+    monkeypatch.setattr(runtime_source_update, "_on_profile_new_footprint", lambda: True)
+    monkeypatch.setattr(runtime_source_update, "default_root", lambda: wm_root)
+    monkeypatch.setattr(runtime_source_update, "_preparer", lambda: tmp_path / "prep.py")
+    monkeypatch.setattr(runtime_source_update, "resolve_leased_promoted_override", _no_override)
+    monkeypatch.setattr(runtime_source_update, "prepare_applications", _fake_prepare_apps)
+    monkeypatch.setattr(runtime_source_update, "prepare_footprint", _fake_prepare_fp)
+    monkeypatch.setattr(engine_client, "engine_base_command", lambda: ["agent-worktrees"])
+    monkeypatch.setattr(engine_client, "installed_engine_command", lambda _env: ["agent-worktrees"])
+    monkeypatch.setattr(engine_client, "run_json", lambda *_a, **_kw: inventory)
+    monkeypatch.setattr(main_marketplace, "has_interrupted_mirror", lambda: False)
+    monkeypatch.setattr(main_marketplace, "sync_main_marketplace", lambda *_a, **_kw: tmp_path / "mp")
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *_a, **_kw: None)
+    monkeypatch.setattr(self_install, "manager_repo", lambda _r=None: str(repo))
+    monkeypatch.setattr(self_install, "manager_ref", lambda _r=None: "main")
+    monkeypatch.setattr(self_install, "_binstubs_are_stale", lambda **_kw: False)
+    monkeypatch.setattr(reuse, "_default_is_complete", lambda _r, _v, _h: True)
+    monkeypatch.setattr(reuse, "_default_publication_current", lambda _s, _d: True)
+
+    expected_suite_deadline = clock[0] + runtime_source_update._preparation_budget_seconds(3)
+
+    # 1. Manager unchanged (c1 -> c2): manager_already_current=True, prepare_footprint skipped.
+    resolved_c2 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c2, t2, c2, main_head=c2)
+    suite_unchanged = runtime_source_update.prepare_suite(
+        None, ["--auto"], runtime_source=resolved_c2, include_manager=True,
+    )
+    assert suite_unchanged.manager_already_current is True
+    assert suite_unchanged.manager_prepared_footprint is None
+    assert suite_unchanged.manager_preparation_error is None
+    assert suite_unchanged.verified_inventory == inventory
+    assert prepared_calls == [(("agent-bridge", "agent-worktrees"), expected_suite_deadline)]
+    assert manager_fp_calls == []
+
+    # 2. Manager changed (c1 -> c3): managed runtimes keep their FULL deadline while Manager prepares
+    #    on the same resolved checkout under its separate MANAGER_SELF_UPDATE_BUDGET_S and receives reuse_root.
+    apps_reuse_dir = wm_root / "runtime-sources" / "applications"
+    apps_reuse_dir.mkdir(parents=True, exist_ok=True)
+    prepared_calls.clear()
+    resolved_c3 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c3, t3, c3, main_head=c3)
+    suite_changed = runtime_source_update.prepare_suite(
+        None, ["--auto"], runtime_source=resolved_c3, include_manager=True,
+    )
+    assert suite_changed.manager_already_current is False
+    assert suite_changed.manager_preparation_error is None
+    assert suite_changed.manager_prepared_footprint is not None
+    fp, commit, tree, mgr_dl = suite_changed.manager_prepared_footprint
+    assert commit == c3 and tree == t3 and fp.name == "footprint"
+    assert mgr_dl == clock[0] + runtime_application_update.MANAGER_SELF_UPDATE_BUDGET_S
+    assert prepared_calls == [(("agent-bridge", "agent-worktrees"), expected_suite_deadline)]
+    assert manager_fp_calls == [(c3, mgr_dl, apps_reuse_dir.resolve())]
+
+    # 3. Pinned exact/stable suite selection must NOT hijack a Manager tracking floating main.
+    for pinned_sel in (
+        RuntimeSource("exact", repo=str(repo), ref=c3),
+        RuntimeSource("stable", repo=str(repo), ref="v1.0.0"),
+    ):
+        prepared_calls.clear()
+        manager_fp_calls.clear()
+        monkeypatch.setattr(runtime_source_update, "configured_source", lambda sel=pinned_sel: sel)
+        resolved_pinned = ResolvedSource(pinned_sel, repo, c3, t3, c3, main_head=c3)
+        suite_pinned = runtime_source_update.prepare_suite(
+            None, ["--auto"], runtime_source=resolved_pinned, include_manager=True,
+        )
+        assert suite_pinned.manager_already_current is False
+        assert suite_pinned.manager_prepared_footprint is None
+        assert suite_pinned.manager_preparation_error is None
+        assert prepared_calls == [(("agent-bridge", "agent-worktrees"), expected_suite_deadline)]
+        assert manager_fp_calls == []
+
+    # 4. Manager-only preparation failure or timeout never blocks managed runtimes and records
+    #    manager_preparation_error so self-update reports failure without re-spending its budget.
+    monkeypatch.setattr(runtime_source_update, "configured_source", lambda: RuntimeSource("main", repo=str(repo)))
+    for exc in (RuntimeError("Manager wheel missing"), subprocess.TimeoutExpired(["prep"], 1800.0)):
+        prepared_calls.clear()
+        monkeypatch.setattr(
+            runtime_source_update, "prepare_footprint",
+            lambda *_a, err=exc, **_kw: (_ for _ in ()).throw(err),
+        )
+        suite_fail = runtime_source_update.prepare_suite(
+            None, ["--auto"], runtime_source=resolved_c3, include_manager=True,
+        )
+        assert suite_fail.manager_already_current is False
+        assert suite_fail.manager_prepared_footprint is None
+        assert suite_fail.manager_preparation_error is not None
+        assert prepared_calls == [(("agent-bridge", "agent-worktrees"), expected_suite_deadline)]
+
+    # 5. Manager-only provenance check runs AFTER managed preparation and under Manager's separate
+    #    budget, so a slow/timed-out provenance check cannot expire the managed-runtime deadline.
+    order: list[str] = []
+    prepared_calls.clear()
+
+    def _ordered_prepare_apps(
+        _tool: Path, _resolved: ResolvedSource, names: tuple[str, ...], output: Path, *,
+        deadline: float, **_kw: Any,
+    ) -> dict[str, Path]:
+        order.append("managed")
+        assert clock[0] < deadline
+        prepared_calls.append((names, deadline))
+        return {name: output / name / "snapshot" for name in names}
+
+    def _slow_provenance(_checkout: Path, _commit: str, *, deadline: float) -> None:
+        order.append("manager-provenance")
+        clock[0] = deadline + 5.0
+        raise ValueError("provenance check timed out")
+
+    monkeypatch.setattr(runtime_source_update, "prepare_applications", _ordered_prepare_apps)
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", _slow_provenance)
+    suite_prov_timeout = runtime_source_update.prepare_suite(
+        None, ["--auto"], runtime_source=resolved_c3, include_manager=True,
+    )
+    assert order == ["managed", "manager-provenance"]
+    assert suite_prov_timeout.manager_prepared_footprint is None
+    assert suite_prov_timeout.manager_preparation_error is not None
+    assert "provenance check timed out" in suite_prov_timeout.manager_preparation_error
+    assert prepared_calls == [(("agent-bridge", "agent-worktrees"), expected_suite_deadline)]
+
+    # 6. Acquisition-context exit validation covers both managed and Manager phases: advancing the
+    #    clock past suite_prep_deadline during Manager preparation does not trigger exit-time expiry.
+    from worktree_manager.runtime_source import SourceAcquisitionError
+
+    clock[0] = 2000.0
+    suite_dl_6 = clock[0] + runtime_source_update._preparation_budget_seconds(3)
+    acq_exit_checked = {"ok": False}
+
+    @contextmanager
+    def _strict_acquire(_sel: Any, *, deadline: float, **_kw: Any) -> Iterator[ResolvedSource]:
+        yield resolved_c3
+        if time.monotonic() >= deadline:
+            raise SourceAcquisitionError("Runtime source deadline expired on exit")
+        acq_exit_checked["ok"] = True
+
+    def _slow_prepare_apps(
+        _tool: Path, _resolved: ResolvedSource, names: tuple[str, ...], output: Path, *,
+        deadline: float, **_kw: Any,
+    ) -> dict[str, Path]:
+        clock[0] = deadline - 10.0
+        return {name: output / name / "snapshot" for name in names}
+
+    def _slow_manager_fp(
+        _tool: Path, _resolved: ResolvedSource, output: Path, *, deadline: float, **_kw: Any,
+    ) -> Path:
+        clock[0] = suite_dl_6 + 300.0
+        assert clock[0] < deadline
+        return output / "footprint"
+
+    monkeypatch.setattr(runtime_source_update, "_acquire_with_heartbeat", _strict_acquire)
+    monkeypatch.setattr(runtime_source_update, "prepare_applications", _slow_prepare_apps)
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runtime_source_update, "prepare_footprint", _slow_manager_fp)
+    suite_exit_ok = runtime_source_update.prepare_suite(None, ["--auto"], include_manager=True)
+    assert acq_exit_checked["ok"] is True
+    assert suite_exit_ok.manager_prepared_footprint is not None
+    assert suite_exit_ok.manager_preparation_error is None
+
+    # 6b. Recovered source from _heal_interrupted_mirror() also receives the full lifecycle deadline
+    #     so recovery_stack.close() succeeds after managed + Manager work outlasts SUITE_PREPARATION_FLOOR_S.
+    clock[0] = 3000.0
+    acq_exit_checked["ok"] = False
+    heal_sync_deadlines: list[float] = []
+    inv_attempts = {"n": 0}
+
+    def _flaky_inv(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        inv_attempts["n"] += 1
+        if inv_attempts["n"] == 1:
+            raise engine_client.EngineError("mirror interrupted")
+        return inventory
+
+    def _record_heal_sync(_resolved: ResolvedSource, *, deadline: float) -> Path:
+        heal_sync_deadlines.append(deadline)
+        return tmp_path / "mp"
+
+    def _slow_recovered_manager_fp(
+        _tool: Path, _resolved: ResolvedSource, output: Path, *, deadline: float, **_kw: Any,
+    ) -> Path:
+        clock[0] = 3000.0 + runtime_source_update.SUITE_PREPARATION_FLOOR_S + 500.0
+        assert clock[0] < deadline
+        return output / "footprint"
+
+    monkeypatch.setattr(main_marketplace, "needs_mirror_recovery", lambda **_kw: True)
+    monkeypatch.setattr(main_marketplace, "is_mirror_current", lambda _r: True)
+    monkeypatch.setattr(main_marketplace, "sync_main_marketplace", _record_heal_sync)
+    monkeypatch.setattr(engine_client, "run_json", _flaky_inv)
+    monkeypatch.setattr(runtime_source_update, "prepare_footprint", _slow_recovered_manager_fp)
+    suite_recovered_ok = runtime_source_update.prepare_suite(None, ["--auto"], include_manager=True)
+    assert inv_attempts["n"] == 2
+    assert heal_sync_deadlines == [3000.0 + runtime_source_update.SUITE_PREPARATION_FLOOR_S]
+    assert acq_exit_checked["ok"] is True
+    assert suite_recovered_ok.manager_prepared_footprint is not None
+    assert suite_recovered_ok.manager_preparation_error is None
+
+
 def test_reconcile_reused_bridge_invokes_slot_source_start_with_install_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
