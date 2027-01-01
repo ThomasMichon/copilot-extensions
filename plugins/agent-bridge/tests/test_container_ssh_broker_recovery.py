@@ -427,6 +427,32 @@ async def test_autonomous_relay_reconnect_gate_refreshes_broker_and_retires_on_s
     with pytest.raises(ConnectionError, match="container state query failed"):
         await gate()
 
+    # Transient states (paused, restarting) and malformed replies must raise
+    # retryable ConnectionError instead of permanently retiring supervision.
+    for transient in ("paused", "restarting"):
+        state_reply.append((
+            0,
+            json.dumps({
+                "name": "odsp-web-1",
+                "running": False,
+                "state": transient,
+                "status": transient,
+                "container_id": _CID_A,
+            }).encode(),
+            b"",
+        ))
+        with pytest.raises(ConnectionError, match="transient state"):
+            await gate()
+
+    for malformed in (
+        {"name": "odsp-web-1", "container_id": _CID_A},
+        {"name": "odsp-web-1", "running": "false", "container_id": _CID_A},
+        {"name": "odsp-web-1", "running": False, "state": "unknown-status", "container_id": _CID_A},
+    ):
+        state_reply.append((0, json.dumps(malformed).encode(), b""))
+        with pytest.raises(ConnectionError):
+            await gate()
+
 
 @pytest.mark.asyncio
 async def test_forward_refresh_and_prepare_update_container_endpoint(
@@ -582,7 +608,45 @@ async def test_core_v2_provider_only_container_derives_pinned_state_command_for_
         return 0, _ssh_reply(str(cfg_file)), b""
 
     monkeypatch.setattr(container_transport, "_run_provider", fake_provider)
-    target = SpawnTarget(
+
+    # 1. Driver-backed metadata with execution_runtime carries both
+    # --expected-instance and --expected-runtime so prepared_handle() accepts it.
+    driver_target = SpawnTarget(
+        type="command",
+        cwd="/workspaces/repo",
+        container={
+            "name": "odsp-web-1",
+            "instance_id": _CID_A,
+            "execution_runtime": "driver:podman/odsp@0123456789abcdef",
+            "provider_command": ["agent-containers"],
+            "ssh": {
+                "host_alias": _ALIAS_A,
+                "user": "vscode",
+                "identity_file": "C:/ssh/id_ed25519",
+                "config_file": str(cfg_file),
+                "proxy_command": None,
+            },
+        },
+    )
+    venue = build_venue_transport(
+        "sess-v2-driver",
+        {"cwd": "/workspaces/repo", "target": json.loads(driver_target.to_json())},
+    )
+    assert isinstance(venue, DriverRemoteVenueTransport)
+    assert isinstance(venue._transport, ContainerTransport)
+    assert await venue._transport.reconnect_allowed() is True
+    assert seen_commands[0] == [
+        "agent-containers", "session-host-state", "odsp-web-1",
+        "--expected-instance", _CID_A,
+        "--expected-runtime", "driver:podman/odsp@0123456789abcdef",
+    ]
+    assert seen_commands[1][1] == "session-host-ssh"
+
+    # 2. Legacy provider-only metadata without execution_runtime omits
+    # --expected-instance on session-host-state (avoiding prepared_handle()
+    # rejection on driver members) while still pinning container_id on the reply.
+    seen_commands.clear()
+    legacy_target = SpawnTarget(
         type="command",
         cwd="/workspaces/repo",
         container={
@@ -598,15 +662,12 @@ async def test_core_v2_provider_only_container_derives_pinned_state_command_for_
             },
         },
     )
-    venue = build_venue_transport(
-        "sess-v2-provider-only",
-        {"cwd": "/workspaces/repo", "target": json.loads(target.to_json())},
+    legacy_venue = build_venue_transport(
+        "sess-v2-legacy",
+        {"cwd": "/workspaces/repo", "target": json.loads(legacy_target.to_json())},
     )
-    assert isinstance(venue, DriverRemoteVenueTransport)
-    assert isinstance(venue._transport, ContainerTransport)
-    assert await venue._transport.reconnect_allowed() is True
-    assert seen_commands[0] == [
-        "agent-containers", "session-host-state", "odsp-web-1",
-        "--expected-instance", _CID_A,
-    ]
+    assert isinstance(legacy_venue, DriverRemoteVenueTransport)
+    assert isinstance(legacy_venue._transport, ContainerTransport)
+    assert await legacy_venue._transport.reconnect_allowed() is True
+    assert seen_commands[0] == ["agent-containers", "session-host-state", "odsp-web-1"]
     assert seen_commands[1][1] == "session-host-ssh"

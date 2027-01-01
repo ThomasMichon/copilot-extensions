@@ -251,10 +251,19 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             if isinstance(raw_instance, str) and raw_instance.strip()
             else None
         )
+        raw_runtime = target.container.get("execution_runtime")
+        expected_runtime = (
+            str(raw_runtime).strip()
+            if isinstance(raw_runtime, str) and raw_runtime.strip()
+            else None
+        )
         if not state_cmd and provider_cmd:
             state_cmd = [*provider_cmd, "session-host-state", c_name]
-            if expected_instance:
-                state_cmd.extend(["--expected-instance", expected_instance])
+            if expected_instance and expected_runtime:
+                state_cmd.extend([
+                    "--expected-instance", expected_instance,
+                    "--expected-runtime", expected_runtime,
+                ])
         remote_c = ContainerTransport(
             c_name,
             dict(ssh_cfg),

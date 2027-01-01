@@ -22,6 +22,10 @@ log = logging.getLogger("agent-bridge.session-host.container")
 _FULL_CONTAINER_ID = re.compile(r"^[0-9a-fA-F]{64}$")
 _HOST_ALIAS_SUFFIX = re.compile(r"-([0-9a-fA-F]{12})$")
 _UNSUPPORTED_SUBCOMMAND_MARKER = "invalid choice: 'session-host-ssh'"
+_TERMINAL_CONTAINER_STATES = frozenset({
+    "exited", "dead", "missing", "removing", "stopped", "created",
+})
+_TRANSIENT_CONTAINER_STATES = frozenset({"paused", "restarting"})
 
 ProviderRunner = Callable[..., Awaitable[tuple[int, bytes, bytes]]]
 
@@ -303,9 +307,38 @@ async def query_container_running(
         raise ConnectionError("container state query returned invalid JSON") from exc
     if not isinstance(state, dict) or state.get("name") != name:
         raise ConnectionError("container state query returned mismatched metadata")
-    if state.get("running") is not True:
+    running = state.get("running")
+    if type(running) is not bool:
+        raise ConnectionError(
+            f"container state query returned non-boolean running for {name}"
+        )
+    raw_status = state.get("status") if state.get("status") is not None else state.get("state")
+    if raw_status is not None:
+        if not isinstance(raw_status, str) or not raw_status.strip():
+            raise ConnectionError(
+                f"container state query returned malformed status for {name}"
+            )
+        normalized_status = raw_status.strip().lower()
+        if normalized_status in _TRANSIENT_CONTAINER_STATES:
+            raise ConnectionError(
+                f"container '{name}' is in transient state {normalized_status!r}"
+            )
+        if running and normalized_status != "running":
+            raise ConnectionError(
+                f"container '{name}' reported running=True with status {normalized_status!r}"
+            )
+        if not running and normalized_status not in _TERMINAL_CONTAINER_STATES:
+            raise ConnectionError(
+                f"container '{name}' reported non-terminal state {normalized_status!r}"
+            )
+    if not running:
         return False
-    current_id = str(state.get("container_id") or "").lower()
-    if expected_prefix is not None and not current_id.startswith(expected_prefix.lower()):
-        return False
+    raw_id = state.get("container_id")
+    if expected_prefix is not None:
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise ConnectionError(
+                f"container state query omitted container_id while running for {name}"
+            )
+        if not raw_id.strip().lower().startswith(expected_prefix.lower()):
+            return False
     return True
