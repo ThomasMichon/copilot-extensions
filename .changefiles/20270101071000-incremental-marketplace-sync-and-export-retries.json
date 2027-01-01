@@ -1,8 +1,13 @@
 {
-  "schema": 1,
-  "bumps": {
-    "agent-worktrees": "patch",
-    "worktree-manager": "patch"
-  },
-  "summary": "Incremental git-diff main-marketplace sync, Windows export rename retry, and resilient scoped gh token acquisition"
+  "comment": "Incremental git-diff main-marketplace sync, Windows export rename retry, and resilient scoped gh token acquisition (#17736)",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
 }

@@ -236,8 +236,8 @@ def extract_application(
             except (*compat, RuntimeError):
                 pass
         preparation._remaining(deadline)
+        unchanged()
         if exported is None:
-            unchanged()
             preparation._extract_archive(archive, destination, deadline=deadline)
             unchanged()
             return

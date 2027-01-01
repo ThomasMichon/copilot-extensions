@@ -643,9 +643,10 @@ def test_sync_main_marketplace_uses_incremental_git_diff_and_falls_back_on_lock_
     assert not (target / "plugins" / "agent-roles" / "stale.txt").exists()
     assert json.loads((target / "plugins" / "agent-roles" / "plugin.json").read_text(encoding="utf-8"))["version"] == "0.8.3-dev1"
 
-    # If state mutates before _exclusive_lock is acquired, sync falls back to full _git_archive.
+    # If state mutates before _exclusive_lock is acquired, sync releases the lock,
+    # prepares full _git_archive outside the lock, and reacquires the lock to apply.
     monkeypatch.undo()
-    full_calls: list[str] = []
+    events: list[str] = []
     real_archive = main_marketplace._git_archive
     real_lock = main_marketplace._exclusive_lock
     state_path = suite_root / main_marketplace.MAIN_MARKETPLACE_STATE_NAME
@@ -656,14 +657,20 @@ def test_sync_main_marketplace_uses_incremental_git_diff_and_falls_back_on_lock_
     from contextlib import contextmanager
     from collections.abc import Iterator
 
+    first_lock = {"fired": False}
+
     @contextmanager
     def racing_lock(lock_path: Path, *, timeout: float = 30.0, deadline: float | None = None) -> Iterator[None]:
-        (target / main_marketplace.IN_PROGRESS_MARKER_NAME).write_text("{}\n", encoding="utf-8")
+        if not first_lock["fired"]:
+            first_lock["fired"] = True
+            (target / main_marketplace.IN_PROGRESS_MARKER_NAME).write_text("{}\n", encoding="utf-8")
+        events.append("lock_enter")
         with real_lock(lock_path, timeout=timeout, deadline=deadline):
             yield
+        events.append("lock_exit")
 
     def traced_archive(co: Path, cm: str, *, deadline: float | None = None) -> bytes:
-        full_calls.append(cm)
+        events.append("archive")
         return real_archive(co, cm, deadline=deadline)
 
     monkeypatch.setattr(main_marketplace, "_exclusive_lock", racing_lock)
@@ -671,8 +678,67 @@ def test_sync_main_marketplace_uses_incremental_git_diff_and_falls_back_on_lock_
     main_marketplace.sync_main_marketplace(
         ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
     )
-    assert full_calls == [c2]
+    assert events == ["lock_enter", "lock_exit", "archive", "lock_enter", "lock_exit"]
     assert json.loads(state_path.read_text(encoding="utf-8"))["commit"] == c2
+
+
+def test_incremental_sync_rejects_case_collisions_symlink_deletions_and_handles_e2big(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+    selection = RuntimeSource("main", repo=str(repo))
+    target = main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
+    )
+
+    # 1. Case-insensitive collision in full ls-tree listing fails closed.
+    real_run_git = main_marketplace._run_git
+
+    def colliding_git(checkout: Path, args: list[str], **kw: object) -> subprocess.CompletedProcess[object]:
+        res = real_run_git(checkout, args, **kw)  # type: ignore[arg-type]
+        if args[:2] == ["ls-tree", "-r"]:
+            extra = b"plugins/agent-roles/README.md\0plugins/agent-roles/readme.md\0"
+            return subprocess.CompletedProcess(res.args, 0, bytes(res.stdout) + extra, b"")
+        return res
+
+    monkeypatch.setattr(main_marketplace, "_run_git", colliding_git)
+    with pytest.raises(ValueError, match="Conflicting path in main-marketplace tree"):
+        main_marketplace.sync_main_marketplace(
+            ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+        )
+
+    # 2. E2BIG on incremental git archive cleanly falls back to full _git_archive.
+    def e2big_git(checkout: Path, args: list[str], **kw: object) -> subprocess.CompletedProcess[object]:
+        if args[:2] == ["archive", "--format=tar"] and len(args) > 5 and args[4] == "--" and "plugins" not in args[5:]:
+            raise OSError(errno.E2BIG, "Argument list too long")
+        return real_run_git(checkout, args, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(main_marketplace, "_run_git", e2big_git)
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+    )
+    assert json.loads((suite_root / main_marketplace.MAIN_MARKETPLACE_STATE_NAME).read_text(encoding="utf-8"))["commit"] == c2
+
+    # 3. Incremental deletion refuses to traverse a symlinked/reparse ancestor.
+    monkeypatch.undo()
+    dst = tmp_path / "del-target"
+    (dst / "sub").mkdir(parents=True)
+    real_lstat = Path.lstat
+
+    import stat as stat_mod
+
+    def reparse_lstat(self: Path) -> os.stat_result:
+        info = real_lstat(self)
+        if self == dst / "sub":
+            return os.stat_result((stat_mod.S_IFLNK | stat_mod.S_IMODE(info.st_mode), *info[1:]))
+        return info
+
+    monkeypatch.setattr(Path, "lstat", reparse_lstat)
+    with pytest.raises(ValueError, match="traverses linked path"):
+        main_marketplace._sync_tree_in_place((set(), {}, [Path("sub/stale.txt")]), dst)
 
 
 
