@@ -508,10 +508,7 @@ def _adopt(root: Path, directory: Path, closure: _Closure, name: str) -> None:
 def _carried_sources(
     mappings: dict[str, Any], names: Iterable[str], closure: _Closure, owner: str, start: str = "",
 ) -> dict[str, Any]:
-    """The source mappings with each named carried project pointing at its copy, as a path source already does.
-
-    A Git, URL or index source repoints to the copy; sources chosen by marker, extra or group refuse.
-    """
+    """Point carried projects at their copies; refuse conditional sources."""
     keys = {_normalized(key): key for key in mappings}
     updated = dict(mappings)
     for name in dict.fromkeys(names):
@@ -528,12 +525,7 @@ def _carried_sources(
 
 
 def _placed_manifest(closure: _Closure, placed: _Placed, text: str) -> str:
-    """A carried project's manifest, its local sources pointing at the emitted layout.
-
-    A project locks with the sources it declares itself, so each carried first-party requirement
-    it makes, in its dependencies, extras or dependency groups, names its emitted copy, whether or
-    not the source tree already declared one.
-    """
+    """Point every carried dependency of this project at its emitted path."""
     from python_project_inventory import contained_path
 
     data = tomllib.loads(text)
@@ -566,17 +558,7 @@ def _placed_manifest(closure: _Closure, placed: _Placed, text: str) -> str:
 def _close_manifest(
     text: str, source: Path, root: Path, first_party: dict[str, Path | None], *, embed: bool = False,
 ) -> tuple[str, list[str], _Closure]:
-    """Keep first-party requirements inside the project's own source closure.
-
-    A source-form install locks every extra and dependency group, and a sibling application
-    outside the copied tree resolves from no index. Extras and groups that name one are emptied of
-    that requirement, matching a prepared footprint that selects no extras. A base dependency on
-    one is satisfied by carrying that application, flat beside its libraries, in the emitted tree;
-    one that is not an application, or cannot be carried, refuses, as does one a copied library
-    makes, which this tree cannot rewrite. A requirement also reaches a sibling through the extras
-    it selects on a carried project, followed through those projects' own extras and through the
-    application's own extras when a base dependency selects them, as those are then mandatory.
-    """
+    """Carry required siblings and trim extras that need uncarried projects."""
     data = tomllib.loads(text)
     project = data["project"]
     conditional: set[str] = set()
@@ -680,12 +662,22 @@ def _close_manifest(
     if groups != data.get("dependency-groups", {}):
         text = _table(text, "dependency-groups", groups)
     if closure.placed:
+        from application_sources import application_sources, canonical_application
+
         mappings = _setting(data, "tool", "uv", "sources")
         copied = {placed.name for placed in closure.placed}
         kept = [*base, *(item for items in [*extras.values(), *groups.values()] for item in items)]
         needed = [parsed[0] for item in kept if (parsed := _requirement(item)) and parsed[0] in copied]
         if (updated := _carried_sources(mappings, needed, closure, root_name)) != mappings:
             text = _table(text, "tool.uv.sources", updated)
+        associations = application_sources(data)
+        if bound := associations.keys() & set(needed) & set(closure.adopted):
+            paths = {_normalized(name): path for name, path in updated.items()}
+            for name in bound:
+                if (canonical_application(root, associations.pop(name)) != closure.origin[name]
+                        or paths.get(name) != {"path": closure.where[name]}):
+                    raise ValueError(f"carried application {name} differs from its declared source")
+            text = _table(text, "tool.copilot-extensions.application-sources", associations)
         for placed in closure.placed:
             path = placed.directory / "pyproject.toml"
             if not path.is_file():

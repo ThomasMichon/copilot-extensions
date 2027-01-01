@@ -79,6 +79,8 @@ The actual suites still run after every container network has been disconnected.
 
 For Agent Vault, dependency preparation also installs the exact uv-managed Python version declared by the installer. The offline bootstrap tests use that interpreter from the test cache, not the container's system Python.
 
+The test container pins `uv` independently of the production installer. When changing either pin, check that the container's `uv` lists the exact installer Python version for Linux x86-64. A missing download stops dependency preparation before any offline test starts.
+
 ```bash
 tools/run-python tools/run_tests_in_devcontainer.py agent-worktrees
 tools/run-python tools/run_tests_in_devcontainer.py --changed
