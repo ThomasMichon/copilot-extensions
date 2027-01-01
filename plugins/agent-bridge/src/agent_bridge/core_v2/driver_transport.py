@@ -558,9 +558,10 @@ class DriverRemoteVenueTransport:
             if not missing_specs:
                 return
             try:
-                ensure_env = getattr(self._transport, "ensure_gh_env", None)
-                if callable(ensure_env):
-                    await ensure_env()
+                for ensure_name in ("ensure_gh_env", "ensure_route"):
+                    ensure_fn = getattr(self._transport, ensure_name, None)
+                    if callable(ensure_fn):
+                        await ensure_fn()
                 config = self._transport.ssh_config()
                 if self._relay_factory is not None:
                     new_relays = list(self._relay_factory(config, missing_specs))
@@ -575,6 +576,7 @@ class DriverRemoteVenueTransport:
                             config,
                             missing_specs,
                             reconnect_gate=gate if callable(gate) else None,
+                            config_provider=self._transport.ssh_config,
                             redact_diagnostics=self._boundary == "ssh",
                         )
                     )

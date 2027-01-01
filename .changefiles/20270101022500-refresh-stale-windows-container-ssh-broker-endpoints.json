@@ -1,0 +1,13 @@
+{
+  "comment": "Refresh stale Windows container SSH broker endpoints via non-waking session-host-ssh and renew broker idle deadline on control ping",
+  "changes": [
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

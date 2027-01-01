@@ -42,6 +42,10 @@ log = logging.getLogger("agent-containers")
 _SAFE_CONTAINER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _SAFE_USER = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
 _SAFE_ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_FULL_CONTAINER_ID = re.compile(r"^[0-9a-fA-F]{64}$")
+_HOST_ALIAS_PATTERN = re.compile(
+    r"^agent-container-([A-Za-z0-9][A-Za-z0-9_.-]*)-([0-9a-fA-F]{12})$"
+)
 _SSH_DIR = RUNTIME_DIR / "ssh"
 _ENV_EXCLUDE = {"HOME", "LOGNAME", "PWD", "SHELL", "SHLVL", "USER", "_"}
 
@@ -102,8 +106,10 @@ def _run(
     *,
     input_text: str | None = None,
     timeout: float = 30.0,
-) -> subprocess.CompletedProcess:
-    routed = runtime_drivers.run_routed(args, input_text=input_text, timeout=timeout)
+) -> subprocess.CompletedProcess[str]:
+    routed: subprocess.CompletedProcess[str] | None = getattr(runtime_drivers, "run_routed")(
+        args, input_text=input_text, timeout=timeout,
+    )
     if routed is not None:
         return routed
     try:
@@ -188,9 +194,9 @@ def _ensure_host_key() -> tuple[Path, str]:
 def _container_id(container: str) -> str:
     route = runtime_drivers.owner_of(container)
     if route is not None:
-        return route.driver.inspect(route.name, instance_id=route.instance_id)["Id"]
+        return str(route.driver.inspect(route.name, instance_id=route.instance_id)["Id"])
     inspected = _run(["docker", "inspect", "--format", "{{.Id}}", container])
-    container_id = inspected.stdout.strip()
+    container_id = str(inspected.stdout).strip()
     if inspected.returncode != 0 or not re.fullmatch(
         r"[0-9a-fA-F]{12,64}", container_id
     ):
@@ -306,90 +312,96 @@ def _config_path(path: Path) -> str:
     return str(path.resolve()).replace("\\", "/")
 
 
-def prepare_ssh_config(container: str, user: str) -> SSHConfig:
-    """Provision trusted-container SSH access and return its shared config."""
-    _validate_target(container, user)
-    with _prepare_lock(container):
-        private_key, public_key = _ensure_host_key()
-        _install_authorized_key(container, user, public_key)
-        container_id = _container_id(container)
-        alias = f"agent-container-{container}-{container_id[:12]}"
-        proxy_port: int | None = None
-        proxy_argv = runtime_drivers.stream_routed([
-            "docker", "exec", "-i", "-u", "root", container,
-            "/usr/sbin/sshd", "-i", "-e", "-o", "GatewayPorts=no",
-        ])
-        driven = proxy_argv[0] != "docker"
-        if _is_windows() and driven:
-            raise RuntimeError(
-                "The SSH transport through a runtime driver is not supported "
-                "on Windows hosts"
-            )
-        if _is_windows():
-            from .docker_proxy import ensure_broker
-
-            proxy_port = ensure_broker(
-                container,
-                container_id,
-                _SSH_DIR / f"{container}.proxy.json",
-            )
-        config_file = _SSH_DIR / f"{container}.config"
-        known_hosts = _SSH_DIR / "known_hosts"
-        lines = [
-            f"Host {alias}",
-            f"    HostName {'127.0.0.1' if proxy_port else alias}",
-        ]
-        if proxy_port:
-            lines.extend([
-                f"    Port {proxy_port}",
-                f"    HostKeyAlias {alias}",
-            ])
-        lines.extend([
-            f"    User {user}",
-            f'    IdentityFile "{_config_path(private_key)}"',
-            "    IdentitiesOnly yes",
-            "    BatchMode yes",
-            "    StrictHostKeyChecking accept-new",
-            f'    UserKnownHostsFile "{_config_path(known_hosts)}"',
-        ])
-        proxy_command = (
-            # ssh_config expands %-tokens in ProxyCommand; keep JSON literal.
-            shlex.join(proxy_argv).replace("%", "%%") if driven else
-            f"docker exec -i -u root {container} "
-            "/usr/sbin/sshd -i -e -o GatewayPorts=no"
+def _write_ssh_config(
+    *,
+    exec_target: str,
+    container_id: str,
+    user: str,
+    profile_name: str,
+    alias: str,
+    private_key: Path,
+) -> SSHConfig:
+    """Render and atomically publish the shared OpenSSH config for one container."""
+    proxy_port: int | None = None
+    proxy_argv: list[str] = getattr(runtime_drivers, "stream_routed")([
+        "docker", "exec", "-i", "-u", "root", exec_target,
+        "/usr/sbin/sshd", "-i", "-e", "-o", "GatewayPorts=no",
+    ])
+    driven = proxy_argv[0] != "docker"
+    if _is_windows() and driven:
+        raise RuntimeError(
+            "The SSH transport through a runtime driver is not supported "
+            "on Windows hosts"
         )
-        if not proxy_port:
-            lines.append(f"    ProxyCommand {proxy_command}")
+    if _is_windows():
+        from .docker_proxy import ensure_broker
+
+        # Pin and serialize Windows broker creation by immutable container_id
+        # so concurrent name- and ID-profile callers never race on the shared
+        # endpoint file or route exec to a same-name replacement.
+        with _prepare_lock(f"__broker-{container_id}__"):
+            proxy_port = ensure_broker(
+                container_id,
+                container_id,
+                _SSH_DIR / f"{container_id}.proxy.json",
+            )
+    config_file = _SSH_DIR / f"{profile_name}.config"
+    known_hosts = _SSH_DIR / "known_hosts"
+    lines = [
+        f"Host {alias}",
+        f"    HostName {'127.0.0.1' if proxy_port else alias}",
+    ]
+    if proxy_port:
         lines.extend([
-            "    LogLevel ERROR",
-            "",
+            f"    Port {proxy_port}",
+            f"    HostKeyAlias {alias}",
         ])
-        content = "\n".join(lines)
-        # Defensive read-back (#2042): a rendered profile missing IdentityFile
-        # silently falls back to ssh's default key discovery, which may pick
-        # the wrong key (or none) for an external consumer that connects via
-        # this config file directly rather than through the in-process
-        # SSHConfig.identity_file this function also returns. Catch that class
-        # of regression at render time rather than only at connect time.
-        if f'IdentityFile "{_config_path(private_key)}"' not in content:
-            raise RuntimeError(
-                f"Rendered SSH profile for '{alias}' is missing its "
-                "IdentityFile entry -- refusing to write an unusable profile"
-            )
+    lines.extend([
+        f"    User {user}",
+        f'    IdentityFile "{_config_path(private_key)}"',
+        "    IdentitiesOnly yes",
+        "    BatchMode yes",
+        "    StrictHostKeyChecking accept-new",
+        f'    UserKnownHostsFile "{_config_path(known_hosts)}"',
+    ])
+    proxy_command = (
+        # ssh_config expands %-tokens in ProxyCommand; keep JSON literal.
+        shlex.join(proxy_argv).replace("%", "%%") if driven else
+        f"docker exec -i -u root {exec_target} "
+        "/usr/sbin/sshd -i -e -o GatewayPorts=no"
+    )
+    if not proxy_port:
+        lines.append(f"    ProxyCommand {proxy_command}")
+    lines.extend([
+        "    LogLevel ERROR",
+        "",
+    ])
+    content = "\n".join(lines)
+    # Defensive read-back (#2042): a rendered profile missing IdentityFile
+    # silently falls back to ssh's default key discovery, which may pick
+    # the wrong key (or none) for an external consumer that connects via
+    # this config file directly rather than through the in-process
+    # SSHConfig.identity_file this function also returns. Catch that class
+    # of regression at render time rather than only at connect time.
+    if f'IdentityFile "{_config_path(private_key)}"' not in content:
+        raise RuntimeError(
+            f"Rendered SSH profile for '{alias}' is missing its "
+            "IdentityFile entry -- refusing to write an unusable profile"
+        )
+    try:
+        current = config_file.read_text(encoding="utf-8")
+    except OSError:
+        current = ""
+    if current != content:
+        temp = config_file.with_name(
+            f"{config_file.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        )
+        temp.write_text(content, encoding="utf-8")
         try:
-            current = config_file.read_text(encoding="utf-8")
+            temp.chmod(0o600)
         except OSError:
-            current = ""
-        if current != content:
-            temp = config_file.with_name(
-                f"{config_file.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-            )
-            temp.write_text(content, encoding="utf-8")
-            try:
-                temp.chmod(0o600)
-            except OSError:
-                pass
-            os.replace(temp, config_file)
+            pass
+        os.replace(temp, config_file)
     return SSHConfig(
         host_alias=alias,
         user=user,
@@ -403,6 +415,80 @@ def prepare_ssh_config(container: str, user: str) -> SSHConfig:
         # ProxyCommand without shelling out to ``ssh -G`` itself.
         proxy_command=None if proxy_port else proxy_command,
     )
+
+
+def prepare_ssh_config(container: str, user: str) -> SSHConfig:
+    """Provision trusted-container SSH access and return its shared config."""
+    _validate_target(container, user)
+    with _prepare_lock(container):
+        private_key, public_key = _ensure_host_key()
+        _install_authorized_key(container, user, public_key)
+        container_id = _container_id(container)
+        alias = f"agent-container-{container}-{container_id[:12]}"
+        return _write_ssh_config(
+            exec_target=container,
+            container_id=container_id,
+            user=user,
+            profile_name=container,
+            alias=alias,
+            private_key=private_key,
+        )
+
+
+def refresh_ssh_config(
+    exec_target: str,
+    container_id: str,
+    user: str,
+    *,
+    profile_name: str | None = None,
+    expected_host_alias: str | None = None,
+) -> SSHConfig:
+    """Ensure the live SSH broker/config for a verified container incarnation.
+
+    Separates cheap broker renewal from full key/sshd projection: when the
+    machine key and rendered config already exist, refreshes only the Windows
+    loopback broker and atomic config file without running ``docker exec`` key
+    projection. Preserves the recorded ``HostKeyAlias`` and profile filename
+    when ``expected_host_alias`` matches ``container_id[:12]`` while pinning
+    all execution and broker dials to the immutable ``exec_target`` /
+    ``container_id``.
+    """
+    _validate_target(exec_target, user)
+    if not _FULL_CONTAINER_ID.fullmatch(container_id):
+        raise RuntimeError(f"Invalid container ID for SSH refresh: {container_id!r}")
+    normalized_id = container_id.lower()
+    if expected_host_alias is not None:
+        match = _HOST_ALIAS_PATTERN.fullmatch(expected_host_alias)
+        if not match:
+            raise RuntimeError(
+                f"Invalid container SSH host alias for refresh: {expected_host_alias!r}"
+            )
+        if match.group(2).lower() != normalized_id[:12]:
+            raise RuntimeError(
+                f"Container SSH host alias '{expected_host_alias}' does not match "
+                f"container identity '{normalized_id[:12]}'"
+            )
+        effective_profile = match.group(1)
+        alias = f"agent-container-{effective_profile}-{normalized_id[:12]}"
+    else:
+        effective_profile = profile_name or exec_target
+        _validate_target(effective_profile, user)
+        alias = f"agent-container-{effective_profile}-{normalized_id[:12]}"
+
+    with _prepare_lock(effective_profile):
+        private_key = _SSH_DIR / "id_ed25519"
+        config_file = _SSH_DIR / f"{effective_profile}.config"
+        if not private_key.is_file() or not config_file.is_file():
+            private_key, public_key = _ensure_host_key()
+            _install_authorized_key(exec_target, user, public_key)
+        return _write_ssh_config(
+            exec_target=exec_target,
+            container_id=normalized_id,
+            user=user,
+            profile_name=effective_profile,
+            alias=alias,
+            private_key=private_key,
+        )
 
 
 def container_environment(container: str, user: str) -> dict[str, str]:
@@ -432,7 +518,7 @@ def _remote_home(container: str, user: str) -> str:
         "sh", "-c",
         "getent passwd \"$AGENT_CONTAINERS_SSH_USER\" | cut -d: -f6",
     ])
-    home = resolved.stdout.strip()
+    home = str(resolved.stdout).strip()
     if resolved.returncode != 0 or not home.startswith("/") or "\n" in home:
         raise RuntimeError(
             f"Could not resolve the home directory for '{user}' in "

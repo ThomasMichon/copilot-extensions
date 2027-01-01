@@ -239,11 +239,30 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             if isinstance(raw_forwards, list)
             else []
         )
+        raw_provider = target.container.get("provider_command")
+        provider_cmd = (
+            [str(item) for item in raw_provider]
+            if isinstance(raw_provider, list)
+            else None
+        )
+        raw_instance = target.container.get("instance_id")
+        expected_instance = (
+            str(raw_instance).strip()
+            if isinstance(raw_instance, str) and raw_instance.strip()
+            else None
+        )
+        if not state_cmd and provider_cmd:
+            state_cmd = [*provider_cmd, "session-host-state", c_name]
+            if expected_instance:
+                state_cmd.extend(["--expected-instance", expected_instance])
         remote_c = ContainerTransport(
             c_name,
             dict(ssh_cfg),
             state_command=state_cmd,
             reverse_forwards=reverse_forwards,
+            provider_command=provider_cmd,
+            expected_instance=expected_instance,
+            refresh_ssh=True,
         )
         container_cwd = target.cwd
         guest_argv = _remote_guest_argv(target, metadata, provider_meta=target.container)

@@ -6,6 +6,7 @@ from agent_procutil.daemon_instances import DaemonInstanceSpec, daemon_entrypoin
 
 import argparse
 import contextlib
+import functools
 import json
 import os
 import socket
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO
 
@@ -105,7 +107,11 @@ def _recv_line(connection: socket.socket, *, limit: int = 16) -> bytes:
     return bytes(data)
 
 
-def _serve_control(listener: socket.socket, stopping: threading.Event | None = None) -> None:
+def _serve_control(
+    listener: socket.socket,
+    stopping: threading.Event | None = None,
+    on_ping: Callable[[], bool] | None = None,
+) -> None:
     while True:
         try:
             connection, _address = listener.accept()
@@ -118,6 +124,8 @@ def _serve_control(listener: socket.socket, stopping: threading.Event | None = N
                     if stopping.is_set():
                         return
                 if _recv_line(connection) == b"ping\n":
+                    if on_ping is not None and not on_ping():
+                        return
                     connection.sendall(b"pong\n")
             except (ConnectionError, OSError):
                 pass
@@ -134,7 +142,20 @@ def serve(container: str, container_id: str, endpoint_file: Path) -> int:
     control: Worker | None = None
     stopping = threading.Event()
     temporary = endpoint_file.with_name(f".{endpoint_file.name}.{os.getpid()}.tmp")
-    last_connection = time.monotonic()
+    activity_lock = threading.Lock()
+    last_connection = [time.monotonic()]
+
+    def _record_activity() -> None:
+        with activity_lock:
+            last_connection[0] = time.monotonic()
+
+    def _accept_ping() -> bool:
+        with activity_lock:
+            if stopping.is_set():
+                return False
+            last_connection[0] = time.monotonic()
+            return True
+
     try:
         for _ in range(2):
             listener = socket.socket()
@@ -157,7 +178,8 @@ def serve(container: str, container_id: str, endpoint_file: Path) -> int:
         temporary.write_text(json.dumps(endpoint), encoding="utf-8")
         os.replace(temporary, endpoint_file)
         control = Worker(
-            lambda: _serve_control(control_listener, stopping), "container-ssh-control",
+            lambda: _serve_control(control_listener, stopping, _accept_ping),
+            "container-ssh-control",
         )
         control.start()
         while True:
@@ -165,15 +187,15 @@ def serve(container: str, container_id: str, endpoint_file: Path) -> int:
             for owned in completed:
                 settle(owned.worker.join)
                 connections.remove(owned)
-                last_connection = time.monotonic()
+                _record_activity()
             try:
                 connection, _address = data_listener.accept()
             except TimeoutError:
-                if (
-                    not connections
-                    and time.monotonic() - last_connection >= _IDLE_EXIT_SECONDS
-                ):
-                    return 0
+                if not connections:
+                    with activity_lock:
+                        if time.monotonic() - last_connection[0] >= _IDLE_EXIT_SECONDS:
+                            stopping.set()
+                            return 0
                 continue
             try:
                 owned = Connection(
@@ -183,13 +205,13 @@ def serve(container: str, container_id: str, endpoint_file: Path) -> int:
                 settle(lambda: close_socket(connection))
                 raise
             connections.append(owned)
-            last_connection = time.monotonic()
+            _record_activity()
             owned.worker.start()
     finally:
         def cleanup() -> None:
             stopping.set()
             for listener in listeners:
-                settle(lambda listener=listener: close_socket(listener))
+                settle(functools.partial(close_socket, listener))
             for owned in connections:
                 settle(owned.stop)
             for owned in connections:
