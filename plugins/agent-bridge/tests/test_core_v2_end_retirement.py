@@ -4566,14 +4566,14 @@ async def test_transport_confirmed_absence_rechecks_idle_before_local_teardown(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("evidence", ["confirmed", "absence-unavailable", "identity-unavailable"])
+@pytest.mark.parametrize("evidence", ["confirmed", "absence-unavailable", "cold-absence-unavailable", "identity-unavailable"])
 async def test_preupgrade_launch_can_be_ended_only_after_an_exact_ordinary_reap(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path, evidence: str,
 ) -> None:
     from agent_bridge.core_v2.session_lineage import retained_launch_birth
 
-    confirmed = evidence != "absence-unavailable"
+    confirmed = not evidence.endswith("absence-unavailable")
 
     class BirthEvidence(_FakeTransport):
         async def confirm_end_absence(self, sid: str, reg: HostRegistration) -> bool:
@@ -4595,8 +4595,12 @@ async def test_preupgrade_launch_can_be_ended_only_after_an_exact_ordinary_reap(
 
     facade, db = reopen_facade(transport)
     try:
-        assert await facade.reattach_session_hosts() == 1
         record = facade._require_record(sid)
+        if evidence.startswith("cold-"):
+            cold = await facade._ensure_actor_for_record(record)
+            assert cold._registration is None and cold.snapshot().launch_id == original.launch_id
+        else:
+            assert await facade.reattach_session_hosts() == 1
         assert retained_launch_birth(facade._registry, record, original.launch_id) is None
         assert db.reserve_worktree_ownership("preupgrade-held", sid, now=time.time())
         if evidence == "identity-unavailable":

@@ -257,8 +257,13 @@ async def ordinary_reap(actor: SessionActor, reg: HostRegistration, *, prove_pub
     try:
         registrations = await actor._list_end_registrations()
         if registrations:
-            if registrations != [reg]:
+            if (
+                registrations != [reg] or actor._launch_id != reg.launch_id
+                or actor._closing or actor._active_detaches or actor._ensure_lock.locked()
+                or actor._registration not in (None, reg)
+            ):
                 raise TransportUnavailableError("session-end-launch-changed")
+            actor._registration = reg
             if not await actor._transport.stop_host(reg):
                 return False
         await actor._confirm_previous_end(reg)
