@@ -963,6 +963,20 @@ attaches to it without injecting a prompt. Even `--fresh` does not replace an
 already-live mux. Use the existing message/input owner to address a running
 conversation, or an explicitly authorized stop/handoff before cold creation.
 
+On Windows PSMux, `embody --worktree-id <id> [--resume-head]` checks exact pane
+liveness before reusing an occupied `wt-<id>` session. If pane liveness is
+unknown or ambiguous, `embody` fails closed (exit 3) rather than falsely
+reporting reuse. If every pane in `wt-<id>` is positively dead, no clients are
+attached, worktree-to-mux incarnation provenance and PID exit verification
+succeed, no live CLI/Bridge/checkout process holds the worktree, and no
+unresolved launch seed exists (never inferred terminal from age), seedless
+same-head recovery retires the dead pane atomically via direct server TCP
+(`respawn-pane` without `-k`) and launches the exact retained head UUID.
+`embody --dry-run` reports `would: "recover-dead-pane"` and
+`dead_pane_recovery: true` for a qualified dead pane, and refuses (exit 3)
+when `--fresh`, `--seed`, startup-prompt arguments, conflicting session
+selectors, terminal status, or any safety gate blocks recovery.
+
 `restart <worktree-id>` stops the session and saves its Bridge driver label
 when the mux can report it. If no label is available, the saved label stays
 unchanged. The next cold `embody` or `copilot` launch for that worktree reuses
