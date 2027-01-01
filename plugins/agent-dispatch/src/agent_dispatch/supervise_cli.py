@@ -396,9 +396,8 @@ def _cmd_supervise_serve(
 ) -> int:
     """``supervise serve`` -- run the singleton supervisor daemon (foreground).
 
-    One master per (machine, env): reads the registration registry and runs each
-    active registration in its own subprocess, reconciling on every tick.
-    Single-instance-guarded -- a second daemon for the same scope stands down.
+    One singleton master per (machine, env) reconciles registered subprocesses
+    on each tick.
     """
     if source_guard is None and getattr(args, "source_candidate", None) is not None:
         from .supervisor_source import entry
@@ -414,7 +413,7 @@ def _cmd_supervise_serve(
     # launching session's CWD. Relocate before the long-lived loop.
     from . import procutil
     from .supervisor_daemon import SupervisorDaemon
-    from .supervisor_registration import _self_update_settings, supervisor_lease_scope
+    from .supervisor_registration import _self_update_settings, selected_epoch_launcher, supervisor_lease_scope
 
     procutil.relocate_off_payload()
     # This daemon normally runs headless (pythonw.exe, no console) -- without
@@ -424,7 +423,7 @@ def _cmd_supervise_serve(
     configure_file_logging("supervisor")
 
     machine, env = _registration_scope(args)
-
+    epoch_launcher = selected_epoch_launcher(args, machine, env, native=native_source is not None)
     if machine is None and not getattr(args, "no_declared", False):
         # Fail-loud companion to the fail-closed reconcile: an unidentified host
         # will SKIP every machine-pinned declaration (it cannot confirm membership),
@@ -460,7 +459,6 @@ def _cmd_supervise_serve(
 
     from .client_authority import target_cli_args
     from .config import load_config
-
     _su_enabled, _su_poll, _su_cooldown = _self_update_settings()
 
     with contextlib.ExitStack() as clients:
@@ -470,6 +468,7 @@ def _cmd_supervise_serve(
             c,
             machine,
             env,
+            launcher=epoch_launcher,
             poll_interval=getattr(args, "interval", 5.0),
             declared_source=declared_source,
             pool_publication_enabled=load_config().pool_publication_enabled,

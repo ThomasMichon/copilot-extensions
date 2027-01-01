@@ -973,6 +973,14 @@ the owner must reselect the committed generation; the lane does not discover
 or adopt it on its own. This option does not enroll databases or authorize
 retirement or transfer.
 
+For a local Linux supervisor master, `supervise serve --lane-writer-epoch
+<registration-id>=<generation>` passes the selection to newly launched
+children in the matching machine and environment. The owning master requires
+local coordinator authority, and each selected child still verifies the
+same writer custody. The selection does not modify registrations, restart
+a live child, or qualify an existing generation merely because it remains
+running.
+
 Ordinary coordinator and supervisor startup refuse a database with existing
 epoch enrollment, including an incomplete epoch marker. The legacy retained
 work probe also refuses to migrate such a database without a selected epoch.

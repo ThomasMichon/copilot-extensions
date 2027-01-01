@@ -44,6 +44,7 @@ from .models import (
 from .supervisor import BridgeSessionRef, BridgeSessionStatus
 
 _DEFAULT_TIMEOUT_S = 30.0
+_CREATE_TIMEOUT_S = 180.0
 _DEFAULT_DISCOVERY_TTL_S = 30.0
 _DEFAULT_CUTOVER_SETTLE_S = 0.5
 _ACTIVE_ROUTE_FILENAME = "active.json"
@@ -175,6 +176,7 @@ class HttpKeyedBridgeClient:
     def __init__(
         self, *, base_url: str | None = None, token: str | None = None,
         config_dir: Path | str | None = None, timeout_s: float = _DEFAULT_TIMEOUT_S,
+        create_timeout_s: float | None = None,
         discovery_ttl_s: float = _DEFAULT_DISCOVERY_TTL_S,
         cutover_settle_s: float = _DEFAULT_CUTOVER_SETTLE_S,
         http_opener: HttpOpener | None = None,
@@ -188,6 +190,11 @@ class HttpKeyedBridgeClient:
         self._explicit_token = token
         self._explicit_config_dir = Path(config_dir).expanduser() if config_dir is not None else None
         self._timeout_s = max(1.0, float(timeout_s))
+        self._create_timeout_s = (
+            max(1.0, float(create_timeout_s))
+            if create_timeout_s is not None
+            else max(self._timeout_s, _CREATE_TIMEOUT_S)
+        )
         self._discovery_ttl_s = max(0.0, float(discovery_ttl_s))
         self._cutover_settle_s = max(0.0, float(cutover_settle_s))
         self._http_opener = http_opener or _default_http_opener
@@ -285,6 +292,7 @@ class HttpKeyedBridgeClient:
         self, method: str, path: str, *, body: dict[str, Any] | None = None,
         allow_statuses: frozenset[int] = frozenset(), retry_on_conn_refresh: bool = True,
         settle_404_on_discovered: bool = False, pinned_conn: _CachedConnection | None = None,
+        timeout_s: float | None = None,
     ) -> tuple[int, Any]:
         conn = pinned_conn if pinned_conn is not None else self._connection()
         url = f"{conn.base_url}{path}"
@@ -294,8 +302,9 @@ class HttpKeyedBridgeClient:
         req.add_header("Accept", "application/json")
         if data is not None:
             req.add_header("Content-Type", "application/json")
+        eff_timeout_s = self._timeout_s if timeout_s is None else max(1.0, float(timeout_s))
         try:
-            resp = self._http_opener(req, self._timeout_s)
+            resp = self._http_opener(req, eff_timeout_s)
             try:
                 status = int(getattr(resp, "status", 200))
                 raw = resp.read()
@@ -314,6 +323,7 @@ class HttpKeyedBridgeClient:
                         allow_statuses=allow_statuses,
                         retry_on_conn_refresh=False,
                         settle_404_on_discovered=settle_404_on_discovered,
+                        timeout_s=timeout_s,
                     )
             if (
                 code == 404
@@ -335,6 +345,7 @@ class HttpKeyedBridgeClient:
                         allow_statuses=allow_statuses,
                         retry_on_conn_refresh=False,
                         settle_404_on_discovered=False,
+                        timeout_s=timeout_s,
                     )
                 settled = refreshed
                 if self._cutover_settle_s > 0.0:
@@ -349,6 +360,7 @@ class HttpKeyedBridgeClient:
                             allow_statuses=allow_statuses,
                             retry_on_conn_refresh=False,
                             settle_404_on_discovered=False,
+                            timeout_s=timeout_s,
                         )
                 self._record_settled_absent(path, settled)
             if code in allow_statuses:
@@ -374,6 +386,7 @@ class HttpKeyedBridgeClient:
                     allow_statuses=allow_statuses,
                     retry_on_conn_refresh=False,
                     settle_404_on_discovered=settle_404_on_discovered,
+                    timeout_s=timeout_s,
                 )
             if _is_connection_refused(exc) and method == "POST" and path == "/api/v1/sessions/workspace-creations":
                 raise BridgePreAdmissionError(
@@ -661,7 +674,10 @@ class HttpKeyedBridgeClient:
                 payload["effort"] = self._effort
             try:
                 _status, created = self._request_json(
-                    "POST", "/api/v1/sessions/workspace-creations", body=payload,
+                    "POST",
+                    "/api/v1/sessions/workspace-creations",
+                    body=payload,
+                    timeout_s=self._create_timeout_s,
                 )
                 break
             except BridgePreAdmissionError as exc:
