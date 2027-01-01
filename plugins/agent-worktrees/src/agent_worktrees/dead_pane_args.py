@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
+import inspect
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -14,19 +15,12 @@ from typing import Any
 
 from .dead_pane_guards import (
     CheckoutCensusSnapshot as CheckoutCensusSnapshot,
-    _bridge_owner_rev_path as _bridge_owner_rev_path,
     capture_checkout_census as capture_checkout_census,
     check_checkout_occupancy_at_admission as check_checkout_occupancy_at_admission,
     check_detached_historical_sessions as check_detached_historical_sessions,
+    check_live_bridge_owner_bounded as check_live_bridge_owner_bounded,
     check_target_session_owners as check_target_session_owners,
-    check_worktree_bridge_claims as check_worktree_bridge_claims,
-    publish_worktree_bridge_lock as publish_worktree_bridge_lock,
-    record_worktree_bridge_owner_revision as record_worktree_bridge_owner_revision,
-    release_worktree_bridge_claim as release_worktree_bridge_claim,
-    reserve_worktree_bridge_claim as reserve_worktree_bridge_claim,
     snapshot_session_state_mtime_ns as snapshot_session_state_mtime_ns,
-    snapshot_worktree_bridge_revision as snapshot_worktree_bridge_revision,
-    worktree_bridge_claim_guard as worktree_bridge_claim_guard,
 )
 
 from agent_remote_driver import mux_inventory as mux_inventory
@@ -380,14 +374,30 @@ def observe_occupancy_with_retirement_guard(
     *,
     yaml_path: Path | None = None,
     probe_fn: Any = None,
+    deadline: float | None = None,
 ) -> Any:
     """Read-only guard detecting active, overlapping, OR unresolved uncertain dead-pane retirement."""
     from . import dead_pane_recovery
 
+    if deadline is not None and time.monotonic() >= deadline:
+        return dead_pane_recovery.PaneOccupancy(status="unknown", reason="retire-deadline-exceeded")
     before_active, before_gen, u_inc, u_panes = retirement_state(yaml_path)
     if before_active:
         return dead_pane_recovery.PaneOccupancy(status="unknown", reason="dead-pane-retirement-in-progress")
-    occ = probe_fn(wt_id) if probe_fn is not None else dead_pane_recovery.embody_mux_occupancy(wt_id)
+    if probe_fn is not None:
+        occ = probe_fn(wt_id)
+    elif deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return dead_pane_recovery.PaneOccupancy(status="unknown", reason="retire-deadline-exceeded")
+        occ_fn = dead_pane_recovery.embody_mux_occupancy
+        sig = inspect.signature(occ_fn)
+        if "timeout" in sig.parameters or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            occ = occ_fn(wt_id, timeout=min(rem, 2.0))
+        else:
+            occ = occ_fn(wt_id)
+    else:
+        occ = dead_pane_recovery.embody_mux_occupancy(wt_id)
     after_active, after_gen, after_u_inc, after_u_panes = retirement_state(yaml_path)
     if after_active or after_gen != before_gen:
         return dead_pane_recovery.PaneOccupancy(status="unknown", reason="dead-pane-retirement-in-progress")
@@ -517,26 +527,20 @@ def prepare_restore_under_admission(
     max_preflight_age_s: float = 5.0,
     prepared: Any | None = None,
     deadline_box: list[float | None] | None = None,
-    hold_stack: ExitStack | None = None,
-    hold_launch_admission: bool = True,
 ) -> tuple[Any | None, dict[str, Any], Any | None, dict[str, Any] | None]:
-    """Hold ``launch_admission.guard`` and Bridge claim guard across revalidation, retirement, and caller dispatch."""
+    """Hold ``launch_admission.guard`` across bounded revalidation, durable receipt reservation, and retirement."""
     from . import launch_admission, tracking
 
-    owned_stack = hold_stack is None
-    stack = ExitStack() if hold_stack is None else hold_stack
-    local_admission = ExitStack()
-    keep_guards = False
     try:
-        try:
-            target_stack = stack if (hold_launch_admission and not owned_stack) else local_admission
-            target_stack.enter_context(launch_admission.guard(yaml_path))
-        except launch_admission.LaunchAdmissionBusy:
-            return None, {}, None, {
-                "worktree_id": worktree_id, "head_session_id": head_id, "eligible": False,
-                "ok": False, "restored": False, "dry_run": False,
-                "resume_epoch": resume_epoch, "reason": "launch_admission_busy",
-            }
+        guard_cm = launch_admission.guard(yaml_path)
+        guard_cm.__enter__()
+    except launch_admission.LaunchAdmissionBusy:
+        return None, {}, None, {
+            "worktree_id": worktree_id, "head_session_id": head_id, "eligible": False,
+            "ok": False, "restored": False, "dry_run": False,
+            "resume_epoch": resume_epoch, "reason": "launch_admission_busy",
+        }
+    try:
         # Apply staleness cutoff ONLY when reusing preflight dead-pane evidence;
         # absent-mux restores recheck ownership directly at admission.
         if (
@@ -554,14 +558,6 @@ def prepare_restore_under_admission(
             admission_deadline = time.monotonic() + 2.5
             if deadline_box is not None:
                 deadline_box[:] = [admission_deadline]
-            try:
-                stack.enter_context(worktree_bridge_claim_guard(worktree_id, deadline=admission_deadline))
-            except (TimeoutError, OSError):
-                return None, {}, None, {
-                    "worktree_id": worktree_id, "head_session_id": head_id, "eligible": False,
-                    "ok": False, "restored": False, "dry_run": False,
-                    "resume_epoch": resume_epoch, "reason": "bridge_owner_unverified",
-                }
         try:
             fresh = tracking.load_record(yaml_path)
         except FileNotFoundError:
@@ -711,9 +707,6 @@ def prepare_restore_under_admission(
                     **recheck, "ok": False, "restored": False, "dry_run": False,
                     "resume_epoch": resume_epoch, "reason": "receipt_store_unavailable",
                 }
-        keep_guards = not owned_stack
         return fresh, recheck, prepared, None
     finally:
-        local_admission.close()
-        if not keep_guards:
-            stack.close()
+        guard_cm.__exit__(None, None, None)

@@ -1,12 +1,8 @@
 {
-  "comment": "Recover positively dead Windows PSMux panes on exact retained head in embody and restore-mux with fail-closed liveness, seed, and Bridge-claim guards",
+  "comment": "Recover positively dead Windows PSMux panes on exact retained head in embody and restore-mux with fail-closed liveness and seed guards",
   "changes": [
     {
       "plugin": "agent-worktrees",
-      "type": "patch"
-    },
-    {
-      "plugin": "agent-bridge",
       "type": "patch"
     }
   ]

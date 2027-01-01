@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import ExitStack, nullcontext
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 import os
 from pathlib import Path
@@ -264,7 +264,7 @@ def evaluate_worktree_for_restore(
     if fast_fenced and mux_obs.status == "present" and find_bound_copilots is _default_bound_copilots and find_bridge_worktrees is _default_live_bridge_worktrees:
         scoped_reason = dead_pane_recovery.check_target_session_owners(
             record, head_id, check_liveness=check_liveness,
-            preflight_session_dir_mtime_ns=preflight_session_dir_mtime_ns, preflight_bridge_revision=preflight_bridge_revision,
+            preflight_session_dir_mtime_ns=preflight_session_dir_mtime_ns, deadline=deadline,
         )
         if scoped_reason is not None:
             reason_map = {"active-copilot-owner": "active_owner_present", "active-bridge-owner": "active_bridge_owner_present", "process-owner-unverified": "process_owner_unverified", "bridge-owner-unverified": "bridge_owner_unverified", "owner-evidence-stale-retry-preflight": "owner_evidence_stale_retry_preflight"}
@@ -469,7 +469,6 @@ def restore_worktree_mux(
                 return {"contract": CONTRACT, "ok": False, "restored": False, "dry_run": dry_run, "worktree_id": worktree_id, "reason": "missing_worktree_record"}
             effective_snapshot = snapshot if snapshot is not None else _load_durable_snapshot(worktree_id, project=effective_project or record.repo)
             preflight_mtime = dead_pane_recovery.snapshot_session_state_mtime_ns()
-            preflight_bridge_rev = dead_pane_recovery.snapshot_worktree_bridge_revision(record.worktree_id)
             preflight_state: dict[str, Any] = {}
             decision = evaluate_worktree_for_restore(
                 record, yaml_path=yaml_path, snapshot=effective_snapshot,
@@ -508,7 +507,7 @@ def restore_worktree_mux(
             if repo is None: return {**decision, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": "missing_repository_config"}
             try:
                 deadline_box: list[float | None] = [None]
-                with bridge_acquisition_launch.launch_fence(repo, yaml_path, include_launch_admission=False), ExitStack() as hold_stack:
+                with bridge_acquisition_launch.launch_fence(repo, yaml_path, include_launch_admission=False):
                     fresh, recheck, prepared_out, early = dead_pane_recovery.prepare_restore_under_admission(
                         worktree_id, yaml_path, head_id, resume_epoch,
                         store=store, receipt_error_cls=ReceiptStoreError,
@@ -519,7 +518,7 @@ def restore_worktree_mux(
                             has_conversation=has_conversation, find_bound_copilots=find_bound_copilots,
                             find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
                             allow_dead_pane_recovery=allow_dead_pane_recovery, fast_fenced=True,
-                            preflight_session_dir_mtime_ns=preflight_mtime, preflight_bridge_revision=preflight_bridge_rev,
+                            preflight_session_dir_mtime_ns=preflight_mtime,
                             preflight_state=preflight_state, deadline=deadline_box[0],
                         ),
                         observe_mux=observe_mux, kill_pane=kill_dead_pane,
@@ -527,7 +526,6 @@ def restore_worktree_mux(
                         expected_dead_incarnation=decision.get("dead_mux_incarnation"),
                         expected_dead_panes=decision.get("dead_mux_panes"),
                         preflight_monotonic=preflight_at, prepared=prepared, deadline_box=deadline_box,
-                        hold_stack=hold_stack, hold_launch_admission=use_default_launcher,
                     )
                     if early is not None and early.get("reason") == "owner_evidence_stale_retry_preflight" and _attempt == 0:
                         continue

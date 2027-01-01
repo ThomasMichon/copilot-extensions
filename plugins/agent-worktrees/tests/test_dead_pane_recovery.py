@@ -1610,25 +1610,14 @@ def test_round9_invalid_utf8_uncertain_marker_late_unregistered_bridge_detached_
             == "unverified-native-arguments-during-dead-pane-recovery"
         )
 
-    # 8. Bridge writing bridge.lock inside an EXISTING unregistered session dir via session-lock write (Windows) bumps worktree revision!
-    from agent_worktrees import session_metadata_cli
-
-    monkeypatch.setattr("platform.system", lambda: "Windows")
+    # 8. Bridge writing bridge.lock inside an EXISTING unregistered session dir is caught by deadline-bounded scan!
     existing_unreg = state_dir / "88888888-8888-4888-8888-888888888888"
     existing_unreg.mkdir(parents=True, exist_ok=True)
-    rev_before = dead_pane_args.snapshot_worktree_bridge_revision(rec.worktree_id)
-    assert rev_before == 0
-    assert session_metadata_cli.cmd_session_lock(argparse.Namespace(
-        action="write", kind="bridge", session=existing_unreg.name,
-        worktree=rec.worktree_id, pid=os.getpid(), json=False,
-    )) == 0
-    assert dead_pane_args.check_target_session_owners(
-        rec, HEAD_UUID, check_liveness=lambda _s: "dead",
-        preflight_bridge_revision=rev_before,
-    ) == "owner-evidence-stale-retry-preflight"
+    locks.write_lock(existing_unreg / "bridge.lock", pid=os.getpid(), extra={"worktree_id": rec.worktree_id})
     assert dead_pane_args.check_target_session_owners(
         rec, HEAD_UUID, check_liveness=lambda _s: "dead",
     ) == "active-bridge-owner"
+    (existing_unreg / "bridge.lock").unlink()
 
     # 9. Uncertain retirement marker left by embody blocks restore-mux preflight AND live restore until pane is absent!
     with dead_pane_args.retirement_marker(yaml_path, incarnation="$1:100", panes=["%0"]) as r_out:
@@ -1658,83 +1647,29 @@ def test_round9_invalid_utf8_uncertain_marker_late_unregistered_bridge_detached_
     assert unblocked["eligible"] is True
 
 
-def test_round10_bridge_claim_coordination_omitted_pid_bounded_census_and_absent_mux_cwd(
+def test_round10_bounded_bridge_scan_bounded_census_and_absent_mux_cwd(
     monkeypatch: pytest.MonkeyPatch,
-    capfd: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
     import time
-    from agent_worktrees import dead_pane_args, locks, procs, session_metadata_cli, windows_process_census
+    from agent_worktrees import dead_pane_args, locks, procs, windows_process_census
 
     rec, yaml_path = _make_record(tmp_path, wt_id="wt-r10-1234")
     state_dir = tmp_path / "session-state-r10"
     state_dir.mkdir(parents=True)
     monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
 
-    # 1. session-lock write --worktree ... with omitted --pid (None) on Windows uses effective PID, does not crash, and publishes JSON!
-    monkeypatch.setattr("platform.system", lambda: "Windows")
+    # 1. Deadline-bounded bridge.lock scan catches any live Bridge owner (existing unregistered dir), corrupt lock, and expired deadline!
     unreg_sid = "77777777-7777-4777-8777-777777777777"
     (state_dir / unreg_sid).mkdir()
-    rc = session_metadata_cli.cmd_session_lock(argparse.Namespace(
-        action="write", kind="bridge", session=unreg_sid,
-        worktree=rec.worktree_id, pid=None, json=True,
-    ))
-    assert rc == 0
-    payload = json.loads(capfd.readouterr().out)
-    assert payload["ok"] is True and payload["pid"] == os.getpid()
-    lock_data = locks.read_lock(state_dir / unreg_sid / "bridge.lock")
-    assert lock_data is not None and lock_data["pid"] == os.getpid()
-    rev = dead_pane_args.snapshot_worktree_bridge_revision(rec.worktree_id)
-    assert rev is not None and rev >= 2
+    locks.write_lock(state_dir / unreg_sid / "bridge.lock", pid=os.getpid(), extra={"worktree_id": rec.worktree_id})
+    assert dead_pane_args.check_live_bridge_owner_bounded(rec.worktree_id, deadline=time.monotonic() + 2.0) == "active-bridge-owner"
+    (state_dir / unreg_sid / "bridge.lock").write_text("{corrupt", encoding="utf-8")
+    assert dead_pane_args.check_live_bridge_owner_bounded(rec.worktree_id, deadline=time.monotonic() + 2.0) == "bridge-owner-unverified"
     (state_dir / unreg_sid / "bridge.lock").unlink()
+    assert dead_pane_args.check_live_bridge_owner_bounded(rec.worktree_id, deadline=time.monotonic() - 0.1) == "bridge-owner-unverified"
 
-    # 2. Failed revision publication fails session-lock write closed and NEVER writes bridge.lock!
-    fail_sid = "66666666-6666-4666-8666-666666666666"
-    (state_dir / fail_sid).mkdir()
-    monkeypatch.setattr(
-        dead_pane_args, "_atomic_write_json",
-        lambda *_a: (_ for _ in ()).throw(dead_pane_args.RetirementMarkerError("disk full")),
-    )
-    rc_fail = session_metadata_cli.cmd_session_lock(argparse.Namespace(
-        action="write", kind="bridge", session=fail_sid,
-        worktree=rec.worktree_id, pid=None, json=False,
-    ))
-    assert rc_fail == 1
-    assert not (state_dir / fail_sid / "bridge.lock").exists()
-    monkeypatch.undo()
-    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
-    monkeypatch.setattr("platform.system", lambda: "Windows")
-
-    # 3. Incomplete in-flight Bridge claim (state == "publishing", BEFORE bridge.lock exists) blocks recovery!
-    pub_sid = "55555555-5555-4555-8555-555555555555"
-    (state_dir / pub_sid).mkdir()
-    dead_pane_args.record_worktree_bridge_owner_revision(rec.worktree_id, pub_sid, os.getpid(), state="publishing")
-    assert not (state_dir / pub_sid / "bridge.lock").exists()
-    assert dead_pane_args.check_target_session_owners(
-        rec, HEAD_UUID, check_liveness=lambda _s: "dead",
-    ) == "active-bridge-owner"
-    dead_pane_args.record_worktree_bridge_owner_revision(rec.worktree_id, pub_sid, os.getpid(), state="aborted")
-
-    # 4. Held worktree_bridge_claim_guard blocks prepare_restore_under_admission fail-closed without retiring pane!
-    rstore = restore.RestoreReceiptStore(tmp_path / "receipts-r10")
-    with dead_pane_args.worktree_bridge_claim_guard(rec.worktree_id):
-        monkeypatch.setattr(
-            dead_pane_args, "worktree_bridge_claim_guard",
-            lambda *_a, **_k: (_ for _ in ()).throw(TimeoutError("busy")),
-        )
-        _, _, _, early = dpr.prepare_restore_under_admission(
-            rec.worktree_id, yaml_path, HEAD_UUID, 130,
-            store=rstore, receipt_error_cls=restore.ReceiptStoreError,
-            evaluate=lambda _r: pytest.fail("must not evaluate while bridge claim lock busy"),
-            observe_mux=lambda _s: _dead_obs(), kill_pane=lambda *_a: pytest.fail("must not retire"),
-            expected_dead_incarnation="$1:100", expected_dead_panes=["%0"],
-            preflight_monotonic=time.monotonic(),
-        )
-        assert early is not None and early["reason"] == "bridge_owner_unverified"
-    monkeypatch.undo()
-    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
-
-    # 5. Single-pass Windows preflight census + bounded admission check skips unchanged unreadable PIDs & catches new/cd PIDs!
+    # 2. Single-pass Windows preflight census + bounded admission check skips unchanged unreadable PIDs & catches new/cd PIDs!
     monkeypatch.setattr("platform.system", lambda: "Windows")
     monkeypatch.setattr(procs, "_win_kernel32", lambda: object())
     monkeypatch.setattr(dpr, "_pane_pid_running", lambda _pid: True)
@@ -1802,12 +1737,12 @@ def test_round10_bridge_claim_coordination_omitted_pid_bounded_census_and_absent
         assert res_absent["eligible"] is True
 
 
-def test_round11_variadic_options_posix_lock_reconcile_retire_and_bridge_reserve(
+def test_round11_variadic_options_reconcile_retire_and_fenced_deadlines(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     import time
-    from agent_worktrees import dead_pane_args, fast_launch_guard, locks, procs, session_metadata_cli, windows_process_census
+    from agent_worktrees import dead_pane_args, locks, procs, windows_process_census
 
     # 1. Variadic permission options (--deny-tool shell, --allow-tool read write) accepted!
     assert dpr.check_prepared_native_arguments(
@@ -1822,55 +1757,17 @@ def test_round11_variadic_options_posix_lock_reconcile_retire_and_bridge_reserve
     state_dir.mkdir(parents=True)
     (state_dir / HEAD_UUID).mkdir()
     monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
-
-    # 2. POSIX session-lock write keeps fast single-write path without Windows Bridge claim lease/revision!
-    monkeypatch.setattr("platform.system", lambda: "Linux")
-    monkeypatch.setattr(
-        dead_pane_args, "publish_worktree_bridge_lock",
-        lambda *_a, **_k: pytest.fail("POSIX session-lock write must not invoke Windows bridge-claim guard"),
-    )
-    assert session_metadata_cli.cmd_session_lock(argparse.Namespace(
-        action="write", kind="bridge", session="posix-sid", worktree=rec.worktree_id, pid=os.getpid(), json=False,
-    )) == 0
-    assert (state_dir / "posix-sid" / "bridge.lock").exists()
-    (state_dir / "posix-sid" / "bridge.lock").unlink()
-    monkeypatch.undo()
-    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
     monkeypatch.setattr("platform.system", lambda: "Windows")
 
-    # 3. publish_worktree_bridge_lock preserves ok=True when write_lock succeeds and only final 'published' update fails!
-    orig_record = dead_pane_args.record_worktree_bridge_owner_revision
-    calls: list[str] = []
-
-    def _fail_published(wt: str, sid: str, pid: int, *, state: str = "published", writer_pid: int | None = None) -> None:
-        calls.append(state)
-        if state == "published":
-            raise dead_pane_args.RetirementMarkerError("late io")
-        orig_record(wt, sid, pid, state=state, writer_pid=writer_pid)
-
-    monkeypatch.setattr("agent_worktrees.dead_pane_guards.record_worktree_bridge_owner_revision", _fail_published)
-    ok_pub = dead_pane_args.publish_worktree_bridge_lock(
-        state_dir / "pub-sid" / "bridge.lock", worktree_id=rec.worktree_id, session_id="pub-sid",
-        pid=os.getpid(), extra={"kind": "bridge", "session_id": "pub-sid", "worktree_id": rec.worktree_id},
+    # 2. Expired deadline on fenced embody occupancy probe fails closed without probing!
+    expired_occ = dead_pane_args.observe_occupancy_with_retirement_guard(
+        rec.worktree_id, yaml_path=yaml_path,
+        probe_fn=lambda _w: pytest.fail("must not probe when shared deadline expired"),
+        deadline=time.monotonic() - 0.1,
     )
-    assert ok_pub is True and calls == ["publishing", "published"]
-    (state_dir / "pub-sid" / "bridge.lock").unlink()
-    monkeypatch.setattr("agent_worktrees.dead_pane_guards.record_worktree_bridge_owner_revision", orig_record)
+    assert expired_occ.status == "unknown" and expired_occ.reason == "retire-deadline-exceeded"
 
-    # 4. session-lock reserve blocks BOTH dead-pane recovery AND real fast_launch_guard; release clears it!
-    assert session_metadata_cli.cmd_session_lock(argparse.Namespace(
-        action="reserve", kind="bridge", session="res-sid", worktree=rec.worktree_id, pid=os.getpid(), json=False,
-    )) == 0
-    assert dead_pane_args.check_worktree_bridge_claims(rec.worktree_id) == "active-bridge-owner"
-    with pytest.raises(fast_launch_guard.FastLaunchRefusal) as exc_info:
-        fast_launch_guard.check_fast_cold_admission(rec, native_resume_session=HEAD_UUID, require_cold_stop=False)
-    assert exc_info.value.code == "live-session-holder"
-    assert session_metadata_cli.cmd_session_lock(argparse.Namespace(
-        action="release", kind="bridge", session="res-sid", worktree=rec.worktree_id, pid=os.getpid(), json=False,
-    )) == 0
-    assert dead_pane_args.check_worktree_bridge_claims(rec.worktree_id) is None
-
-    # 5. Previously unreadable preflight PID whose CWD becomes readable inside checkout IS caught at admission!
+    # 3. Previously unreadable preflight PID whose CWD becomes readable inside checkout IS caught at admission!
     monkeypatch.setattr(procs, "_win_kernel32", lambda: object())
     monkeypatch.setattr(dpr, "_pane_pid_running", lambda _pid: True)
     table = {os.getpid(): {"ppid": 1, "name": "python.exe", "start_time": "1"}, 3001: {"ppid": 1, "name": "pwsh.exe", "start_time": "2"}}

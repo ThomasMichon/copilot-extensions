@@ -307,10 +307,10 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
 
     acquisition = getattr(args, "bridge_acquisition", None)
 
-    def _occ(seed_val: object, extra_val: object) -> tuple[dead_pane_recovery.PaneOccupancy, str | None]:
+    def _occ(seed_val: object, extra_val: object, *, deadline: float | None = None) -> tuple[dead_pane_recovery.PaneOccupancy, str | None]:
         return dead_pane_recovery.check_embody_occupancy_gate(
             wt_id, make_new=make_new, anchor_mode=anchor_mode, fresh=bool(getattr(args, "fresh", False)),
-            seed=seed_val, acquisition=acquisition, extra=extra_val, yaml_path=cfg.tracking_dir() / f"{wt_id}.yaml",
+            seed=seed_val, acquisition=acquisition, extra=extra_val, yaml_path=cfg.tracking_dir() / f"{wt_id}.yaml", deadline=deadline,
         )
 
     initial_occupancy, occ_err = _occ(getattr(args, "seed", None), getattr(args, "bridge_seed_operation", None))
@@ -446,7 +446,9 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             return output._json_error(str(exc), exit_code=3)
         if acquisition and (error := bridge_acquisition_launch.refusal(args, launch_record, wt_id)):
             return output._json_error(error, exit_code=3)
-        fenced_occupancy, occ_err = _occ(seed, getattr(args, "bridge_seed_operation", None))
+        if dead_pane_present:
+            dead_pane_deadline = time.monotonic() + 2.5
+        fenced_occupancy, occ_err = _occ(seed, getattr(args, "bridge_seed_operation", None), deadline=dead_pane_deadline)
         if occ_err:
             return output._json_error(occ_err, exit_code=3)
         if fenced_occupancy.status == "live":
@@ -523,7 +525,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
                 "Head changed during startup preparation; inspect staged text before retrying",
                 exit_code=3,
             )
-        admitted_occupancy, occ_err = _occ(seed, deferred)
+        admitted_occupancy, occ_err = _occ(seed, deferred, deadline=dead_pane_deadline)
         if occ_err:
             return output._json_error(occ_err, exit_code=3)
         if admitted_occupancy.status == "live":
@@ -533,10 +535,8 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
                 native_seed_id=native_seed_id,
             )
         retiring_dead_pane = admitted_occupancy.status == "all-dead"
-        if retiring_dead_pane:
+        if retiring_dead_pane and dead_pane_deadline is None:
             dead_pane_deadline = time.monotonic() + 2.5
-            try: admission.enter_context(dead_pane_recovery.worktree_bridge_claim_guard(wt_id, deadline=dead_pane_deadline))
-            except (TimeoutError, OSError): return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: bridge-owner-unverified", exit_code=3)
         if retiring_dead_pane and (dead_pane_preflight.get("at") is None or (time.monotonic() - dead_pane_preflight["at"]) > 5.0 or not dead_pane_recovery.embody_dead_pane_target_matches(
             dead_pane_present=dead_pane_present, record=record, admitted_record=admitted_record, profile_resume=profile_resume, admitted_resume=admitted_resume, initial_occupancy=initial_occupancy, admitted_occupancy=admitted_occupancy,
         )): return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: dead-pane-target-changed-retry-preflight", exit_code=3)

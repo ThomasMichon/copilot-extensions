@@ -413,19 +413,6 @@ def check_fast_cold_admission(
         if target_state == "unknown":
             raise FastLaunchRefusal("session-liveness-unknown")
 
-    if platform.system() == "Windows" and getattr(record, "worktree_id", ""):
-        from . import dead_pane_guards
-
-        try:
-            with dead_pane_guards.worktree_bridge_claim_guard(record.worktree_id, timeout=1.0):
-                bridge_err = dead_pane_guards.check_worktree_bridge_claims(record.worktree_id)
-        except (TimeoutError, OSError) as exc:
-            raise FastLaunchRefusal("session-liveness-unknown") from exc
-        if bridge_err == "active-bridge-owner":
-            raise FastLaunchRefusal("live-session-holder")
-        if bridge_err is not None:
-            raise FastLaunchRefusal("session-liveness-unknown")
-
     if require_cold_stop:
         mux_status, active_pane = probe_single_mux_session_o1(
             record.worktree_id, timeout=mux_timeout,
