@@ -671,6 +671,7 @@ def _collect_managed_checkouts(
     worktrees: bool,
     retiring: bool,
     suite_root: Path | None,
+    active_only: bool = False,
 ) -> tuple[list[Path], list[str]]:
     return _collect_managed_checkouts_impl(
         anchors=anchors,
@@ -680,6 +681,7 @@ def _collect_managed_checkouts(
         load_ledger=_load_ledger_unlocked,
         normalize_key=_normalize_key,
         list_worktrees=_list_live_git_worktrees,
+        active_only=active_only,
     )
 
 
@@ -691,6 +693,7 @@ def refresh_managed_overlays(
     suite_root: Path | None = None,
     env: Mapping[str, str] | None = None,
     ensure_trust: bool = True,
+    active_only: bool = False,
 ) -> dict[str, Any]:
     """Refresh (or retire) promoted-footprint overlays across managed anchors and worktrees."""
     effective_suite_root = default_suite_root() if suite_root is None else Path(suite_root)
@@ -718,12 +721,15 @@ def refresh_managed_overlays(
         if checkouts is not None:
             targets = [Path(path).resolve() for path in checkouts]
         else:
-            targets, stale_keys = _collect_managed_checkouts(
-                anchors=anchors,
-                worktrees=worktrees,
-                retiring=resolved_override is None,
-                suite_root=suite_root,
-            )
+            collect_kw: dict[str, Any] = {
+                "anchors": anchors,
+                "worktrees": worktrees,
+                "retiring": resolved_override is None,
+                "suite_root": suite_root,
+            }
+            if active_only:
+                collect_kw["active_only"] = True
+            targets, stale_keys = _collect_managed_checkouts(**collect_kw)
 
         ledger_file = ledger_path(effective_suite_root)
         ledger_snapshot: dict[str, dict[str, Any]] | None = None
