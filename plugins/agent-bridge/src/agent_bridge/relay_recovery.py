@@ -78,6 +78,7 @@ def arm_pending_relay(app: FastAPI) -> None:
         arm is not None and relay_configured(app)
         and not getattr(app.state, "credential_relay_ready", False)
         and not getattr(app.state, "shutting_down", False)
+        and not getattr(app.state, "_relay_activation_blocked", False)
         and getattr(app.state, "_relay_needs_probe", True)
     ):
         arm()
@@ -88,6 +89,7 @@ async def adopt_relay_after_exit(app: FastAPI) -> None:
         not relay_configured(app)
         or getattr(app.state, "shutting_down", False)
         or getattr(app.state, "credential_relay_ready", False)
+        or getattr(app.state, "_relay_activation_blocked", False)
         or not getattr(app.state, "_relay_needs_probe", True)
     ):
         return
@@ -183,8 +185,13 @@ async def activate_relay(
                 else:
                     try:
                         _verify(app, ownership)
-                    except BaseException:
-                        await _safe_stop_failed_listener(app, relay)
+                    except BaseException as exc:
+                        if not await _safe_stop_failed_listener(app, relay):
+                            if not isinstance(exc, Exception) or isinstance(
+                                exc, RelayOwnershipLost,
+                            ):
+                                raise
+                            return None
                         raise
                     try:
                         set_live_relay_port(relay.port, strict=True)
@@ -209,7 +216,7 @@ async def activate_relay(
                     return relay
         except RelayOwnershipLost:
             raise
-        except (OSError, TimeoutError) as exc:
+        except (OSError, TimeoutError, ValueError, TypeError) as exc:
             record_lease_failure(app, exc)
             return None
         retry = is_address_in_use(bind_error)
@@ -251,6 +258,7 @@ def arm_relay_recovery(app: FastAPI) -> None:
         not relay_configured(app)
         or getattr(app.state, "credential_relay_ready", False)
         or getattr(app.state, "shutting_down", False)
+        or getattr(app.state, "_relay_activation_blocked", False)
         or not getattr(app.state, "_relay_needs_probe", True)
     ):
         return
@@ -259,7 +267,10 @@ def arm_relay_recovery(app: FastAPI) -> None:
         return
     try:
         ownership = observe_owner(app)
-    except (RelayOwnershipLost, OSError):
+    except RelayOwnershipLost:
+        return
+    except (OSError, TimeoutError, ValueError, TypeError) as exc:
+        record_lease_failure(app, exc)
         return
     app.state.credential_relay_expected = True
     app.state._relay_recovery_owner = ownership

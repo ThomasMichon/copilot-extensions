@@ -74,7 +74,7 @@ async def start_credential_relay(
             ownership.verify(app)
     except RelayOwnershipLost:
         raise
-    except (OSError, TimeoutError) as exc:
+    except (OSError, TimeoutError, ValueError, TypeError) as exc:
         record_lease_failure(app, exc)
         return None
     existing = getattr(app.state, "credential_relay", None)

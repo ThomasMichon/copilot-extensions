@@ -599,7 +599,9 @@ def test_deploy_retries_unverified_initial_health_and_stays_degraded_if_unconfir
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["lease", "cleanup", "reselected"])
+@pytest.mark.parametrize(
+    "failure", ["lease", "corrupt_table", "cleanup", "verify_cleanup", "reselected"],
+)
 async def test_background_readiness_records_terminal_relay_failure_without_retrying_topology(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
@@ -621,6 +623,8 @@ async def test_background_readiness_records_terminal_relay_failure_without_retry
     def counting_resolver(_cfg: ServiceConfig) -> AgentResolver:
         nonlocal resolver_calls
         resolver_calls += 1
+        if failure == "corrupt_table":
+            routing.routing_table_path(tmp_path).write_text("{broken", encoding="utf-8")
         return AgentResolver({}, {})
 
     monkeypatch.setattr(app_module, "daemon_resolver", counting_resolver)
@@ -634,10 +638,13 @@ async def test_background_readiness_records_terminal_relay_failure_without_retry
         async def start(self, *, reclaim: bool) -> None:
             nonlocal bind_calls
             bind_calls += 1
+            if failure == "verify_cleanup":
+                routing.routing_table_path(tmp_path).write_text("{broken", encoding="utf-8")
+                return
             raise OSError(10048, "bind occupied")
 
         async def stop(self) -> None:
-            if failure == "cleanup":
+            if failure in ("cleanup", "verify_cleanup"):
                 raise OSError(errno.EIO, "cleanup failed")
 
     original_lock = routing.routing_lock
@@ -679,9 +686,11 @@ async def test_background_readiness_records_terminal_relay_failure_without_retry
             assert bind_calls == 0
             return
         assert health["credential_relay_expected"] is True
-        expected_prefix = "lease_failed:" if failure == "lease" else "cleanup_failed:"
+        expected_prefix = (
+            "lease_failed:" if failure in ("lease", "corrupt_table") else "cleanup_failed:"
+        )
         assert health["credential_relay_error"].startswith(expected_prefix)
-        if failure == "cleanup":
+        if failure in ("cleanup", "verify_cleanup"):
             assert app.state._relay_activation_blocked is True
             assert bind_calls == 1
             adopt = (await client.post("/api/v1/relay/adopt")).json()
