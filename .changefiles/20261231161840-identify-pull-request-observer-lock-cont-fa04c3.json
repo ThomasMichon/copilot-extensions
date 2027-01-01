@@ -1,0 +1,9 @@
+{
+  "comment": "Identify pull-request observer lock contention with safe stage labels.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

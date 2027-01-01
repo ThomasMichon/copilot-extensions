@@ -67,7 +67,10 @@ at the configured positive interval (default five seconds). Native reads remain
 outside disk custody. Exact account/repository/PR groups share reads; subscribers
 do not create additional loops. Provider unavailability preserves accepted
 identities and deadlines. Local transaction contention reports not-ready and
-retries at that same cadence, not a second scheduler. Corrupt state, uncertain
+retries at that same cadence, not a second scheduler. The warning
+`outcome=lock-contention` adds a fixed `lock_stage` label such as `replay-sweep`
+or `inventory-publication`, or `unknown` when the stage is not attributed.
+It does not identify a lock holder or log exception text. Corrupt state, uncertain
 durability or lost owner authority stops the unit instead of creating state or
 selecting alternate credentials.
 

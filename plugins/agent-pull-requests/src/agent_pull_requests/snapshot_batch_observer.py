@@ -19,6 +19,7 @@ from .repository_contract import RepositoryIdentity
 from .snapshot_batch_native import BatchAdmissionDeferred
 from .snapshot_batch_state import BatchAdmission, scope
 from .watch_contract import PRSnapshot
+from .watch_lock_contention import Stage
 from .watch_replay import ObservationTarget, ReplayEventTooLarge
 
 if TYPE_CHECKING:
@@ -288,6 +289,7 @@ def consume(
                     if (target.account, target.repo, target.number) not in cache_keys:
                         waiting = target
                         refreshed = owner._disk_call(
+                            Stage.REPLAY_TARGETS,
                             lambda: owner.store.waiting_target(waiting, **authority), **authority,
                         )
                     if refreshed is not None:
@@ -348,6 +350,7 @@ def consume(
                             observed_snapshot = snapshot
                             try:
                                 result = owner._disk_call(
+                                    Stage.REPLAY_PUBLISH,
                                     lambda: owner.store.observe(
                                         target, observed_snapshot, **authority
                                     ),
@@ -368,7 +371,9 @@ def consume(
                             on_read(target, snapshot)
             now_mono = time.monotonic()
             if completed_any or now_mono >= next_sweep:
-                result = owner._disk_call(lambda: owner.store.sweep_timeouts(**authority), **authority)
+                result = owner._disk_call(
+                    Stage.REPLAY_SWEEP, lambda: owner.store.sweep_timeouts(**authority), **authority,
+                )
                 if result["status"] == "uncertain":
                     return result
                 next_sweep = now_mono + 0.5
