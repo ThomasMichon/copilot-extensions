@@ -50,7 +50,7 @@ _THINK_MARKER = "\u25b8"  # ▸
 
 
 def _is_terminal_status(status: str | None) -> bool:
-    return bool(status) and status.lower() in _TERMINAL_TOOL_STATUS
+    return status is not None and status.lower() in _TERMINAL_TOOL_STATUS
 
 
 def _format_duration(seconds: float) -> str:
@@ -193,7 +193,7 @@ class StreamRenderer:
         return ""
 
     def _render_message(self, data: dict[str, Any]) -> str:
-        text = data.get("text", "")
+        text = str(data.get("text") or "")
         prefix = self._close_open()
         self._thinking = False
         if not text:
