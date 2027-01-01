@@ -1317,6 +1317,36 @@ async def test_core_v2_run_turn_background_excludes_pre_dispatch_connect_replay_
         assert row["response_text"] == "FRESH_ANSWER"
         assert row["thought_text"] == "FRESH_THOUGHT"
         assert "STALE_PRE_DISPATCH_TEXT" not in row["response_text"]
+
+        # Interrupted after connect() replay but before _on_dispatch must NOT persist replayed text.
+        class _PreDispatchInterruptActor(_FakeActor):
+            async def submit(
+                self,
+                prompt: str,
+                *,
+                dedup_key: str | None = None,
+                cancelled_check: Any = None,
+                on_dispatch: Any = None,
+            ) -> dict[str, Any]:
+                event_log.append("agent_message", {"text": "REPLAYED_BEFORE_INTERRUPT"})
+                event_log.append("agent_thought", {"text": "REPLAYED_THOUGHT"})
+                return {"stop_reason": "interrupted", "acp_session_id": "native-bg"}
+
+        int_idx, _ = reg.allocate_turn_index(sid, prompt="interrupted prompt")
+        int_handle = _TurnHandle(turn_index=int_idx, generation=0)
+        await facade._run_turn_background(
+            sid,
+            _PreDispatchInterruptActor(),  # type: ignore[arg-type]
+            "interrupted prompt",
+            turn_index=int_idx,
+            dedup_key=None,
+            handle=int_handle,
+        )
+        int_row = db.get_turn(sid, int_idx)
+        assert int_row is not None
+        assert int_row["stop_reason"] == "interrupted"
+        assert int_row["response_text"] == ""
+        assert (int_row["thought_text"] or "") == ""
     finally:
         reg.close()
         db.close()

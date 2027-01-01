@@ -109,10 +109,11 @@ class _FacadePromptsMixin:
                 {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
             )
             raise
-        if isinstance(result, dict) and (
+        interrupted_turn = isinstance(result, dict) and (
             result.get("stop_reason") == "interrupted"
             or (result.get("stop_reason") == "cancelled" and _is_interrupted())
-        ):
+        )
+        if interrupted_turn:
             facade._registry.update_turn_status(session_id, turn_index, "interrupted")
         else:
             facade._registry.update_turn_status(session_id, turn_index, "completed")
@@ -123,7 +124,10 @@ class _FacadePromptsMixin:
         )
         # Real AcpClient.send_prompt() already emits canonical turn_complete via
         # _on_acp_event; emit one here only when the driver did not emit one.
-        emitted_during_turn = event_log.get_events(dispatch_cursor)
+        emitted_during_turn = (
+            [] if (interrupted_turn and not handle.dispatched)
+            else event_log.get_events(dispatch_cursor)
+        )
         stop_reason = (
             str(result.get("stop_reason"))
             if isinstance(result, dict) and result.get("stop_reason")
