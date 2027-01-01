@@ -1,0 +1,13 @@
+{
+  "comment": "Add 48-hour bounded persistent third-party wheel cache with LRU/TTL pruning and ignore tools/ test-only diffs in unchanged-app reuse",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

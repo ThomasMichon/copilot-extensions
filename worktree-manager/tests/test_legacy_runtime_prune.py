@@ -359,6 +359,7 @@ def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
     app_in_window = new_mgr / "runtime-sources" / "applications" / ("9" * 32)
     app_newest = new_mgr / "runtime-sources" / "applications" / ("2" * 32)
     toolchain_cache = new_mgr / "runtime-sources" / "applications" / ".toolchain-cache"
+    registry_wheel_cache = new_mgr / "runtime-sources" / "applications" / ".registry-wheel-cache"
     released_old = new_mgr / "manager-source" / "runtime-sources" / "released" / ("3" * 32)
     checkout = new_mgr / "runtime-sources" / ("a" * 64) / "checkout"
     abandoned_acquire = new_mgr / "runtime-sources" / ("a" * 64) / ".acquire-stale"
@@ -368,6 +369,7 @@ def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
         (app_in_window, in_prep_window),
         (app_newest, newest_ts),
         (toolchain_cache, old_1),
+        (registry_wheel_cache, old_1),
         (released_old, old_1),
         (checkout, old_1),
         (abandoned_acquire, old_1),
@@ -439,6 +441,7 @@ def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
     assert not app_old.exists()
     assert app_in_window.exists()  # within 7200s preparation window
     assert toolchain_cache.exists()  # shared toolchain cache preserved and excluded from keep_newest
+    assert registry_wheel_cache.exists()  # 48h registry wheel cache preserved from 2h prep sweep
     assert not released_old.exists()
     assert not abandoned_acquire.exists()
     assert not compact_abandoned.exists()
