@@ -4923,6 +4923,183 @@ def test_incremental_mirror_sync_rejects_deletion_of_json_query_awk_for_stamped_
     assert (main_mp / awk_rel).is_file()
 
 
+def test_revert_incompatible_stamp_skips_when_newer_refresh_wrote_same_desired_value(
+    tmp_path: Path,
+) -> None:
+    """An older refresh whose cache became incompatible after releasing settings.json.lock
+    must not undo a newer refresh that wrote the same directory value with a new write_id."""
+    from agent_worktrees import _promoted_user_settings as pus
+
+    suite = tmp_path / ".copilot-extensions"
+    copilot = tmp_path / ".copilot"
+    copilot.mkdir(parents=True)
+    suite.mkdir(parents=True)
+    sp = copilot / "settings.json"
+    desired = {"source": {"source": "directory", "path": (suite / "main-marketplace").as_posix()}}
+    prior_old = {"source": {"source": "github", "repo": "OldOrg/copilot-extensions"}}
+    prior_new = {"source": {"source": "github", "repo": "NewOrg/copilot-extensions"}}
+
+    sp.write_text(json.dumps({"extraKnownMarketplaces": {"copilot-extensions": desired}}) + "\n", encoding="utf-8")
+    entry_old = pus._ledger_rec(sp, True, prior_old, desired, write_id="write-old")
+    entry_new = pus._ledger_rec(sp, True, prior_new, desired, write_id="write-new")
+    pus._update_user_ledger_entry(suite, sp, entry_new, lock_timeout=5.0)
+
+    pus._revert_incompatible_stamp(
+        suite, sp, desired=desired, had_prior=True, prior_value=prior_old,
+        had_mps_key_before=True, existed_before=True, prior_entry=None,
+        written_entry=entry_old, lock_timeout=5.0,
+    )
+    # Both settings.json and the newer ledger record must remain untouched.
+    assert json.loads(sp.read_text(encoding="utf-8"))["extraKnownMarketplaces"]["copilot-extensions"] == desired
+    assert pus._read_user_ledger_entry(suite, sp, lock_timeout=5.0) == entry_new
+
+
+def test_update_orchestration_omits_standing_main_handoff_when_context_env_is_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An update scoped via COPILOT_EXTENSIONS_CONTEXT in the environment must not receive
+    COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF=1."""
+    from contextlib import nullcontext
+    from typing import Any
+    from worktree_manager import (
+        engine_client,
+        manager_update_check,
+        runtime_source_update as rsu,
+        self_install,
+        update_orchestration as uo,
+    )
+
+    mp = tmp_path / ".copilot-extensions" / "main-marketplace"
+    mp.mkdir(parents=True)
+    prepared = rsu.PreparedSuite(
+        arguments=[],
+        promoted_footprint=None,
+        payload_marketplace=mp,
+        engine_command=None,
+        reused_bridge_slot=None,
+        all_runtimes_current=False,
+    )
+    captured_envs: list[dict[str, str] | None] = []
+
+    class _FakeRun:
+        def child_environment(self, env: dict[str, str] | None) -> dict[str, str]:
+            return dict(env or {})
+        def self_update_phase(self) -> Any:
+            return nullcontext(None)
+        def say(self, *_a: Any, **_kw: Any) -> None:
+            pass
+        def record_self_update(self, *_a: Any, **_kw: Any) -> None:
+            pass
+        def record_engine_error(self, *_a: Any, **_kw: Any) -> None:
+            pass
+        def record_engine_exit(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+    monkeypatch.setattr(uo, "preflight_runtime_source", lambda *_a, **_kw: True)
+    monkeypatch.setattr(uo, "_run_pinned_self_update", lambda *_a, **_kw: self_install.SelfUpdateResult(action="already-current", version="1.0.0"))
+    monkeypatch.setattr(rsu, "prepare_suite", lambda *_a, **_kw: prepared)
+    monkeypatch.setattr(manager_update_check, "invalidate", lambda: None)
+    monkeypatch.setattr(uo, "reconcile_post_update", lambda *_a, **_kw: None)
+
+    def _capture(_project: Any, _argv: Any, **options: Any) -> int:
+        captured_envs.append(options.get("environment"))
+        return 0
+
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", _capture)
+    rc = uo.run_update_steps(
+        [], _FakeRun(), version="1.0.0",  # type: ignore[arg-type]
+        environment={"HOME": str(tmp_path), "COPILOT_EXTENSIONS_CONTEXT": "scoped-cell"},
+    )
+    assert rc == 0
+    assert len(captured_envs) == 1 and captured_envs[0] is not None
+    assert "COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF" not in captured_envs[0]
+
+
+def test_mirror_sync_rechecks_pending_profile_that_stamps_before_exclusive_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a pending ledger entry's profile writes main-marketplace into settings.json (without
+    changing the ledger) before sync acquires the exclusive lock, sync must recheck under the
+    lock and defer publishing incompatible payloads."""
+    from typing import Any
+    from worktree_manager import _promoted_user_settings_rollback as user_rb
+
+    repo, _, (c2, _) = _make_promoted_repo(tmp_path)
+
+    def _bump(main_before: str, dev_head: str) -> None:
+        st_path = repo / promoted_footprint.PIPELINE_STATE_PATH
+        doc = json.loads(st_path.read_text(encoding="utf-8"))
+        doc["last_promotion"]["main_before"] = main_before
+        doc["last_promotion"]["dev_head"] = dev_head
+        doc["last_promotion"]["release_id"] = dev_head
+        doc["last_promotion"]["tag"] = f"promote-dev-{dev_head}"
+        st_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    ic_dir = repo / "plugins" / "agent-worktrees" / "scripts" / "installation-context"
+    ic_dir.mkdir(parents=True, exist_ok=True)
+    (ic_dir / "_installation_context_deployment.py").write_text("# _logical_standing_main_source\n", encoding="utf-8")
+    (ic_dir / "installation-context.sh").write_text("# resolve_standing_main_logical_source\n", encoding="utf-8")
+    awk_rel = Path("plugins/agent-worktrees/scripts/installation-context/json-query.awk")
+    (repo / awk_rel).write_text('# mode=="ledger" INSTALLATION_CONTEXT_LEDGER_TARGET\n', encoding="utf-8")
+    _bump(c2, "5" * 40)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "seed compatible")
+    c_ok, t_ok = _git(repo, "rev-parse", "HEAD"), _git(repo, "rev-parse", "HEAD^{tree}")
+
+    profile = tmp_path / "profile"
+    suite = profile / ".copilot-extensions"
+    copilot = profile / ".copilot"
+    suite.mkdir(parents=True)
+    copilot.mkdir(parents=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    main_mp = suite / "main-marketplace"
+    sel = RuntimeSource("main", repo="https://github.com/ThomasMichon/copilot-extensions.git")
+    main_marketplace.sync_main_marketplace(ResolvedSource(sel, repo, c_ok, t_ok, c_ok, c_ok), suite_root=suite)
+
+    # Profile has a pending ledger record targeting main_mp, while settings.json still has old GitHub entry.
+    sp = copilot / "settings.json"
+    old_gh = {"source": {"source": "github", "repo": "ThomasMichon/copilot-extensions"}}
+    stamped = {"source": {"source": "directory", "path": main_mp.as_posix()}}
+    sp.write_text(json.dumps({"extraKnownMarketplaces": {"copilot-extensions": old_gh}}) + "\n", encoding="utf-8")
+    ledger_p = user_rb.user_ledger_path(suite)
+    ledger_p.parent.mkdir(parents=True, exist_ok=True)
+    ledger_p.write_text(
+        json.dumps({
+            "schema": user_rb.USER_LEDGER_SCHEMA, "version": 1,
+            "entries": {
+                user_rb._normalize_settings_key(sp): {
+                    "settings_path": str(sp), "had_prior": True, "prior_value": old_gh,
+                    "stamped_value": old_gh, "pending": True, "pending_stamped_value": stamped,
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    # Create an incompatible commit (removes json-query.awk).
+    (repo / awk_rel).unlink()
+    _bump(c_ok, "6" * 40)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "remove json-query.awk")
+    c_bad, t_bad = _git(repo, "rev-parse", "HEAD"), _git(repo, "rev-parse", "HEAD^{tree}")
+
+    real_inc = main_marketplace._try_incremental_diff
+    stamped_now = {"done": False}
+
+    def _race_write_settings(co: Path, tgt: Path, stp: Path, cm: str, *, deadline: float | None = None) -> Any:
+        if not stamped_now["done"]:
+            stamped_now["done"] = True
+            # Writer replaces settings.json and crashes BEFORE finalizing ledger (ledger stat token unchanged!).
+            sp.write_text(json.dumps({"extraKnownMarketplaces": {"copilot-extensions": stamped}}) + "\n", encoding="utf-8")
+        return real_inc(co, tgt, stp, cm, deadline=deadline)
+
+    monkeypatch.setattr(main_marketplace, "_try_incremental_diff", _race_write_settings)
+    with pytest.raises(main_marketplace.MirrorSyncDeferredError, match="agent-worktrees"):
+        main_marketplace.sync_main_marketplace(ResolvedSource(sel, repo, c_bad, t_bad, c_bad, c_bad), suite_root=suite)
+    assert (main_mp / awk_rel).is_file()
+
+
+
 
 
 

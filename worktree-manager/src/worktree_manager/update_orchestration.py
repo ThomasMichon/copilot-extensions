@@ -608,6 +608,7 @@ def run_update_steps(
                 and prepared.payload_marketplace is not None
                 and not caller_had_override
                 and _scoped_update(forwarded) is None
+                and not _is_context_bound(passthrough_env)
             ):
                 passthrough_env["COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF"] = "1"
             else:

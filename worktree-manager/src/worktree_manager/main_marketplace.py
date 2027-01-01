@@ -45,6 +45,7 @@ from ._main_marketplace_guards import (
     incompatible_archive_plugins as _incompatible_archive_plugins,
     inspect_bound_profiles as _inspect_bound_profiles,
     ledger_stat_token as _ledger_stat_token,
+    pending_profiles_became_stamped as _pending_profiles_became_stamped,
 )
 
 if TYPE_CHECKING:
@@ -808,7 +809,8 @@ def _sync_main_marketplace_commit(
         )
     dev_head = provenance["pipeline_state"]["last_promotion"]["dev_head"]
 
-    ledger_token, has_stamped = _check_mirror_binding(root, target, source_repo, deadline=deadline)
+    pending_profiles: list[Path] = []
+    ledger_token, has_stamped = _check_mirror_binding(root, target, source_repo, deadline=deadline, pending_out=pending_profiles)
 
     root.mkdir(parents=True, exist_ok=True)
     inc_plan = _try_incremental_diff(checkout, target, state_path, commit, deadline=deadline)
@@ -845,7 +847,9 @@ def _sync_main_marketplace_commit(
             with _exclusive_lock(root / MAIN_MARKETPLACE_LOCK_NAME, timeout=lock_timeout, deadline=deadline):
                 if _is_current(target, state_path, commit, tree, source_repo=source_repo):
                     return target
-                if _ledger_stat_token(root) != ledger_token:
+                if _ledger_stat_token(root) != ledger_token or (
+                    pending_profiles and _pending_profiles_became_stamped(target, pending_profiles, deadline=deadline)
+                ):
                     need_recheck = True
                 else:
                     marker_path = target / IN_PROGRESS_MARKER_NAME
@@ -918,8 +922,9 @@ def _sync_main_marketplace_commit(
                         "leaving shared mirror unchanged"
                     )
                 rechecked = True
+                pending_profiles.clear()
                 ledger_token, has_stamped = _check_mirror_binding(
-                    root, target, source_repo, deadline=deadline, incompat=incompat,
+                    root, target, source_repo, deadline=deadline, incompat=incompat, pending_out=pending_profiles,
                 )
                 if (
                     has_stamped

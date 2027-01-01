@@ -414,6 +414,9 @@ def _validate_ledger_entry(
         if not pdel or not _allow_restore or not isinstance(re_raw, dict):
             raise UserSettingsRollbackError(f"Invalid restore_entry in {path}")
         validated["restore_entry"] = _validate_ledger_entry(re_raw, path=path, expected_key=norm_key, _allow_restore=False)[1]
+    if (wid := entry.get("write_id")) is not None:
+        if not isinstance(wid, str) or not wid.strip(): raise UserSettingsRollbackError(f"Invalid write_id in {path}")
+        validated["write_id"] = wid
     return norm_key, validated
 
 

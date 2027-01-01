@@ -156,8 +156,47 @@ def ledger_stat_token(suite_root: Path) -> tuple[bool, int, int, int, int]:
     return (True, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
+def _live_settings_matches_target(settings_path: Path, tnorm: str) -> bool:
+    """Return True unless ``settings_path`` exists and clearly does not point to ``tnorm``."""
+    from . import _promoted_user_settings_rollback as rb
+
+    try:
+        _, live, ex = rb._read_settings_bounded(settings_path)
+        if not ex:
+            return True
+        mps = live.get("extraKnownMarketplaces")
+        d = mps.get("copilot-extensions") if isinstance(mps, dict) else None
+        ls = d.get("source") if isinstance(d, dict) else None
+        return (
+            isinstance(d, dict) and set(d) == {"source"} and isinstance(ls, dict)
+            and set(ls) <= {"source", "path", "ref"} and ls.get("ref") in (None, "")
+            and ls.get("source") in ("directory", "local") and isinstance(lp := ls.get("path"), str)
+            and rb._normalize_settings_key(Path(lp)) == tnorm
+        )
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def pending_profiles_became_stamped(
+    target: Path, pending_paths: list[Path], *, deadline: float | None = None,
+) -> bool:
+    """Recheck previously-skipped pending profiles under the exclusive mirror lock."""
+    from . import _promoted_user_settings_rollback as rb
+
+    tnorm = rb._normalize_settings_key(target)
+    for sp in pending_paths:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise MirrorSyncDeferredError(
+                "Timed out rechecking pending Copilot profiles before main-marketplace sync; "
+                "leaving existing mirror unchanged"
+            )
+        if _live_settings_matches_target(sp, tnorm):
+            return True
+    return False
+
+
 def inspect_bound_profiles(
-    suite_root: Path, target: Path, *, deadline: float | None = None,
+    suite_root: Path, target: Path, *, deadline: float | None = None, pending_out: list[Path] | None = None,
 ) -> tuple[tuple[bool, int, int, int, int], bool, set[str]]:
     from . import _promoted_user_settings_rollback as rb
 
@@ -194,21 +233,11 @@ def inspect_bound_profiles(
         )
         if not stamped:
             continue
-        try:
-            _, live, ex = rb._read_settings_bounded(Path(rsp))
-            if ex:
-                mps = live.get("extraKnownMarketplaces")
-                d = mps.get("copilot-extensions") if isinstance(mps, dict) else None
-                ls = d.get("source") if isinstance(d, dict) else None
-                if not (
-                    isinstance(d, dict) and set(d) == {"source"} and isinstance(ls, dict)
-                    and set(ls) <= {"source", "path", "ref"} and ls.get("ref") in (None, "")
-                    and ls.get("source") in ("directory", "local") and isinstance(lp := ls.get("path"), str)
-                    and rb._normalize_settings_key(Path(lp)) == tnorm
-                ):
-                    continue
-        except Exception:  # noqa: BLE001
-            pass
+        sp = Path(rsp)
+        if not _live_settings_matches_target(sp, tnorm):
+            if e.get("pending") and pending_out is not None:
+                pending_out.append(sp)
+            continue
         has_stamped = True
         exp = _expected_entry_repo(suite_root, e)
         if exp is None:
@@ -250,9 +279,10 @@ def incompatible_archive_plugins(src_dirs: set[Path], src_files: dict[Path, tupl
 
 
 def check_mirror_binding(
-    root: Path, target: Path, source_repo: str | None, *, deadline: float | None = None, incompat: list[str] | None = None,
+    root: Path, target: Path, source_repo: str | None, *, deadline: float | None = None,
+    incompat: list[str] | None = None, pending_out: list[Path] | None = None,
 ) -> tuple[tuple[bool, int, int, int, int], bool]:
-    token, has_stamped, expected = inspect_bound_profiles(root, target, deadline=deadline)
+    token, has_stamped, expected = inspect_bound_profiles(root, target, deadline=deadline, pending_out=pending_out)
     if expected:
         inc = canonical_repo(source_repo)
         if source_repo is None or inc is None or any(inc != exp for exp in expected):

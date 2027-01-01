@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from typing import Any, BinaryIO
+import uuid
 
 from plugin_activation.state import (
     PluginStateError,
@@ -252,15 +253,15 @@ def _validate_ledger_entry(
     pending, existed, had_mps, pdel = entry.get("pending", False), entry.get("existed_before", True), entry.get("had_mps_key_before", True), entry.get("pending_delete", False)
     if type(pending) is not bool or type(existed) is not bool or type(had_mps) is not bool or type(pdel) is not bool or (pending and entry.get("pending_stamped_value") is None):
         raise PromotedFootprintOverlayError(f"Invalid pending/existed_before/had_mps_key_before in {path}")
-    us, ur, pdid = entry.get("upstream_source"), entry.get("upstream_repo"), entry.get("profile_dir_id")
-    if (us is not None and not isinstance(us, dict)) or (ur is not None and (not isinstance(ur, str) or not ur.strip())) or (pdid is not None and not _guards.is_valid_profile_dir_id(pdid)):
-        raise PromotedFootprintOverlayError(f"Invalid upstream_source/upstream_repo/profile_dir_id in {path}")
+    us, ur, pdid, wid = entry.get("upstream_source"), entry.get("upstream_repo"), entry.get("profile_dir_id"), entry.get("write_id")
+    if (us is not None and not isinstance(us, dict)) or (ur is not None and (not isinstance(ur, str) or not ur.strip())) or (pdid is not None and not _guards.is_valid_profile_dir_id(pdid)) or (wid is not None and (not isinstance(wid, str) or not wid.strip())):
+        raise PromotedFootprintOverlayError(f"Invalid upstream_source/upstream_repo/profile_dir_id/write_id in {path}")
     rest_raw, rest = entry.get("restore_entry"), None
     if rest_raw is not None:
         if not pdel or not _allow_restore or not isinstance(rest_raw, dict):
             raise PromotedFootprintOverlayError(f"Invalid restore_entry in {path}")
         rest = _validate_ledger_entry(rest_raw, path=path, expected_key=norm_key, _allow_restore=False)[1]
-    return norm_key, _ledger_rec(Path(raw_sp), had_prior, pv, entry["stamped_value"], pending=pending, pending_stamped=entry.get("pending_stamped_value"), existed_before=existed, had_mps_key_before=had_mps, pending_delete=pdel, upstream_source=us, upstream_repo=ur, profile_dir_id=pdid, restore_entry=rest)
+    return norm_key, _ledger_rec(Path(raw_sp), had_prior, pv, entry["stamped_value"], pending=pending, pending_stamped=entry.get("pending_stamped_value"), existed_before=existed, had_mps_key_before=had_mps, pending_delete=pdel, upstream_source=us, upstream_repo=ur, profile_dir_id=pdid, restore_entry=rest, write_id=wid)
 
 
 def _read_user_ledger_entries_unlocked(suite_root: Path) -> dict[str, dict[str, Any]]:
@@ -585,6 +586,7 @@ def _ledger_rec(
     had_mps_key_before: bool = True, pending_delete: bool = False,
     upstream_source: dict[str, Any] | None = None, upstream_repo: str | None = None,
     profile_dir_id: list[int] | None = None, restore_entry: dict[str, Any] | None = None,
+    write_id: str | None = None,
 ) -> dict[str, Any]:
     rec: dict[str, Any] = {
         "settings_path": str(sp), "had_prior": had_prior, "prior_value": prior_value,
@@ -597,6 +599,7 @@ def _ledger_rec(
     if upstream_repo is not None: rec["upstream_repo"] = upstream_repo
     if profile_dir_id is not None: rec["profile_dir_id"] = list(profile_dir_id)
     if restore_entry is not None: rec["restore_entry"] = restore_entry
+    if write_id is not None: rec["write_id"] = write_id
     return rec
 
 
@@ -909,18 +912,12 @@ def sync_user_global_marketplace(
                         _update_user_ledger_entry(suite_root, settings_path, prior_entry, lock_timeout=lock_timeout)
                         return _res("skipped_non_main_override", settings_path)
                     _write_settings_bytes_atomic(settings_path, rendered)
-                    _update_user_ledger_entry(
-                        suite_root, settings_path,
-                        _ledger_rec(settings_path, had_prior, prior_value, desired, existed_before=existed_before, had_mps_key_before=had_mps_before, upstream_source=upstream_src, upstream_repo=upstream_repo),
-                        lock_timeout=lock_timeout,
-                    )
+                    final_entry = _ledger_rec(settings_path, had_prior, prior_value, desired, existed_before=existed_before, had_mps_key_before=had_mps_before, upstream_source=upstream_src, upstream_repo=upstream_repo, write_id=uuid.uuid4().hex)
+                    _update_user_ledger_entry(suite_root, settings_path, final_entry, lock_timeout=lock_timeout)
                     written_meta = {
-                        "action": "stamped" if current is None else "updated",
-                        "had_prior": had_prior,
-                        "prior_value": prior_value,
-                        "had_mps_key_before": "extraKnownMarketplaces" in existing,
-                        "existed_before": existed_before,
-                        "prior_entry": prior_entry,
+                        "action": "stamped" if current is None else "updated", "had_prior": had_prior, "prior_value": prior_value,
+                        "had_mps_key_before": "extraKnownMarketplaces" in existing, "existed_before": existed_before,
+                        "prior_entry": prior_entry, "written_entry": final_entry,
                     }
             if written_meta is not None:
                 if _installed_plugins_dir_fingerprint(copilot_home) != plugins_fp:
@@ -928,11 +925,10 @@ def sync_user_global_marketplace(
                     if post_incompat:
                         _revert_incompatible_stamp(
                             suite_root, settings_path, desired=desired,
-                            had_prior=bool(written_meta["had_prior"]),
-                            prior_value=written_meta["prior_value"],
+                            had_prior=bool(written_meta["had_prior"]), prior_value=written_meta["prior_value"],
                             had_mps_key_before=bool(written_meta["had_mps_key_before"]),
                             existed_before=bool(written_meta["existed_before"]),
-                            prior_entry=written_meta["prior_entry"],
+                            prior_entry=written_meta["prior_entry"], written_entry=written_meta["written_entry"],
                             lock_timeout=lock_timeout,
                         )
                         return _incompatible_plugins_result(settings_path, main_market, post_incompat)
@@ -947,10 +943,14 @@ def sync_user_global_marketplace(
 
 def _revert_incompatible_stamp(
     suite_root: Path, settings_path: Path, *, desired: dict[str, Any], had_prior: bool, prior_value: Any,
-    had_mps_key_before: bool, existed_before: bool, prior_entry: dict[str, Any] | None, lock_timeout: float,
+    had_mps_key_before: bool, existed_before: bool, prior_entry: dict[str, Any] | None,
+    lock_timeout: float, written_entry: dict[str, Any] | None = None,
 ) -> None:
     """Undo a stamp when an out-of-band in-place reader overwrite raced with the lock window."""
     with _settings_mutation_lock(settings_path, timeout=lock_timeout):
+        live_entry = _read_user_ledger_entry(suite_root, settings_path, lock_timeout=lock_timeout)
+        if written_entry is not None and (live_entry is None or not overlay.same_json_value(live_entry, written_entry)):
+            return
         prefix, existing, existed = _read_settings_bounded(settings_path)
         if not existed:
             return
@@ -969,7 +969,6 @@ def _revert_incompatible_stamp(
             else:
                 reverted.pop("extraKnownMarketplaces", None)
         if not existed_before and not reverted and not prefix:
-            live_entry = _read_user_ledger_entry(suite_root, settings_path, lock_timeout=lock_timeout)
             if live_entry is not None:
                 pending_del = {**live_entry, "pending_delete": True}
                 if prior_entry is not None:

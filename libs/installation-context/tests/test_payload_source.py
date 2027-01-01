@@ -3193,4 +3193,19 @@ def test_nested_ledger_verifies_embedded_settings_path_in_python_and_bash(
             assert rc == 0, f"{runner} failed on matching settings_path: {err}"
             assert json.loads(out)["source"]["canonical"] == "github:exampleorg/copilot-extensions", runner
 
+    # Edited user entry keeping mirror path but overriding kind or canonical must NOT substitute
+    # ledger upstream identity in either Python or Bash.
+    other_dir = (tmp_path / "other-mirror").as_posix()
+    for edited_src in (
+        {"source": "directory", "path": main_mp.as_posix(), "canonical": f"directory:{other_dir}"},
+        {"source": "directory", "path": main_mp.as_posix(), "kind": "github", "repo": "AnotherOrg/copilot-extensions"},
+    ):
+        _write_json(sp, {"extraKnownMarketplaces": {"copilot-extensions": {"source": edited_src}}})
+        for runner, rc, out, err in _run_resolve_entrypoints(
+            payload=inplace_payload, copilot=copilot, durable=durable, project=None, env=env,
+        ):
+            assert rc == 0, f"{runner} failed on edited source {edited_src!r}: {err}"
+            assert json.loads(out)["source"]["kind"] == "directory", (runner, edited_src, out)
+
+
 

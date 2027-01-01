@@ -1842,17 +1842,21 @@ _mroot _sc 2>/dev/null || _sc="$DURABLE_HOME"
 for _sc in "$_sc" "$DURABLE_HOME"; do _sel_new "$_sc" && _cp _mr2 "$_sc/main-marketplace" 2>/dev/null && _pe "$_mr" "$_mr2" 2>/dev/null && { _okc=1; break; }; done
 if ((_okc)); then
 [[ ! -L "$_sp" && -f "$_sp" && -r "$_sp" ]] || fail "User settings '$_sp' unreadable."
-local _p="extraKnownMarketplaces${SEP}copilot-extensions${SEP}source" _sf="" _rc=0 _ft _fk _fv _sk="" _r="" _nr="" _sid="" _ok=1 _v="" _nc="" _co _ck _cc _cr _g1 _g2
+local _p="extraKnownMarketplaces${SEP}copilot-extensions${SEP}source" _sf="" _rc=0 _ft _fk _fv _sk="" _kd="" _cn="" _r="" _nr="" _sid="" _ok=1 _v="" _nc="" _ccn="" _co _ck _cc _cr _g1 _g2
 _sf="$({ head -c 2097153 -- "$_sp" 2>/dev/null && printf 'X'; } | LC_ALL=C awk -f "$JSON_QUERY" -v mode=source-fields -v allow_banner=1 -v query_path="$_p" 2>/dev/null)" || _rc=$?
 case "$_rc" in 0) ;; 3) _sf="" ;; 6) fail "User settings '$_sp' exceeds 2097152 bytes." ;; 7) fail "Cannot read '$_sp'." ;; *) fail "Invalid user settings '$_sp'." ;; esac
 if [[ -n "$_sf" ]]; then
 while IFS=$'\t' read -r _fk _ft _fv; do case "$_fk" in
 source) [[ "$_ft" == string ]] && { decode_hex_into _sk "$_fv"; _lc_into _sk "$_sk"; } || _ok=0 ;;
+kind) [[ "$_ft" == string ]] && { decode_hex_into _kd "$_fv"; _lc_into _kd "$_kd"; } || [[ "$_ft" == null ]] || _ok=0 ;;
+canonical) [[ "$_ft" == string ]] && decode_hex_into _cn "$_fv" || [[ "$_ft" == null ]] || _ok=0 ;;
 path) [[ "$_ft" == string ]] && decode_hex_into _r "$_fv" || [[ "$_ft" == null ]] || _ok=0 ;;
 ref) [[ "$_ft" == string ]] && decode_hex_into _nr "$_fv" || [[ "$_ft" == null ]] || _ok=0 ;;
 stableId) [[ "$_ft" == string ]] && decode_hex_into _sid "$_fv" || [[ "$_ft" == null ]] || _ok=0 ;;
 esac; done <<<"$_sf"
-if ((_ok)) && [[ ("$_sk" == directory || "$_sk" == local) && -z "$_nr$_sid" && -n "$_r" ]]; then
+if ((_ok)) && [[ ("$_sk" == directory || "$_sk" == local) && (-z "$_kd" || "$_kd" == directory || "$_kd" == local) && -z "$_nr$_sid" && -n "$_r" ]]; then
+if [[ -n "$_cn" ]]; then [[ "$_cn" == directory:* ]] && { _cn="${_cn#directory:}"; _wp _cn "$_cn"; [[ "$_cn" != /* ]] && _cn="$copilot_home/$_cn"; _cp _ccn "$_cn" false 2>/dev/null && _pe "$_ccn" "$_mr" 2>/dev/null; } || _ok=0; fi
+if ((_ok)); then
 _wp _r "$_r"; [[ "$_r" != /* ]] && _r="$copilot_home/$_r"
 if _ord_pr "$_sc/main-marketplace" true && _unlinked_to "$_r" "$_sc/main-marketplace" "$_mr2" && _cp _nc "$_r" false 2>/dev/null && _pe "$_nc" "$_mr" 2>/dev/null && ! _has_dir_owner "$_mr" "$_sc" "$matched_name" && resolve_standing_main_logical_source "$_mr" "$_sp" "$copilot_home" "$_sc" "$matched_name"; then
 _v="$_sc"
@@ -1863,7 +1867,7 @@ _SM_C_SP="$_sp" _SM_C_DIR="$_mr" _SM_C_K="$SOURCE_KIND" _SM_C_C="$SOURCE_CANONIC
 _co="$(resolve_installed_evidence "$copilot_home/installed-plugins/copilot-extensions/$matched_name" "$copilot_home" "$project_root" 2>/dev/null && printf '%s\n%s\n%s.\n' "$SOURCE_KIND" "$SOURCE_CANONICAL" "$SOURCE_REF")" || _co=""
 _SM_C_SP=""
 [[ -n "$_co" ]] && { { IFS= read -r _ck; IFS= read -r _cc; IFS= read -r _cr || true; } <<<"$_co"; _cr="${_cr%.}"; _g1="$(_gh_repo "$SOURCE_KIND" "$SOURCE_CANONICAL" "$SOURCE_REF")" && _g2="$(_gh_repo "$_ck" "$_cc" "$_cr")" && [[ "$_g1" == "$_g2" ]] && { SOURCE_KIND="$_ck"; SOURCE_CANONICAL="$_cc"; SOURCE_REF="$_cr"; }; } || true
-fi; fi; fi; fi; fi; fi
+fi; fi; fi; fi; fi; fi; fi
 EVIDENCE_PLUGIN_ID="$matched_name"; EVIDENCE_READABLE_NAME="$manifest_name"
 if [[ "$_is_sm" == true ]]; then
 if [[ "$SOURCE_KIND" == directory && "$SOURCE_CANONICAL" == directory:* ]] && _has_dir_spec "${SOURCE_CANONICAL#directory:}" "$_v" "$matched_name" "$SOURCE_REF"; then LOCATOR_KIND=directory; LOCATOR_MARKETPLACE_ROOT="${SOURCE_CANONICAL#directory:}"; else LOCATOR_KIND=installed; LOCATOR_COPILOT_HOME="$copilot_home"; LOCATOR_MARKETPLACE_KEY=copilot-extensions; LOCATOR_DECLARED_IN=(user); fi
