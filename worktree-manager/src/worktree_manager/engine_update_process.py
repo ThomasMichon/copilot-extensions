@@ -54,10 +54,13 @@ def run_engine_passthrough(
             )
             if leased_path is not None:
                 child_environment = {**child_environment, promoted_footprint.OVERRIDE_ENV: str(leased_path)}
-    require_context(
-        project, args, list(base), child_environment,
-        inventory=verified_inventory if engine_command is not None else None,
-    )
+    if verified_inventory is not None and engine_command is not None:
+        require_context(
+            project, args, list(base), child_environment,
+            inventory=verified_inventory,
+        )
+    else:
+        require_context(project, args, list(base), child_environment)
     headless_options: dict[str, Any] = no_window_kwargs() if headless else {}
     if headless and os.name == "nt":
         headless_options.update(stdout=sys.stdout, stderr=sys.stderr)

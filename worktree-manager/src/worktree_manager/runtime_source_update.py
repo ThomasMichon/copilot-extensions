@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import time
 import uuid
 from collections.abc import Iterator
@@ -783,7 +784,7 @@ def prepare_suite(
                         deadline=deadline, environment=environment,
                     )
                     manager_prepared_footprint = (fp, resolved.commit, resolved.tree)
-                except (OSError, RuntimeError, ValueError):
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                     manager_prepared_footprint = None
         elif prepare_manager_in_suite and not manager_already_current:
             try:
@@ -792,7 +793,7 @@ def prepare_suite(
                     deadline=deadline, environment=environment,
                 )
                 manager_prepared_footprint = (fp, resolved.commit, resolved.tree)
-            except (OSError, RuntimeError, ValueError):
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 manager_prepared_footprint = None
     if all_runtimes_current:
         return PreparedSuite(

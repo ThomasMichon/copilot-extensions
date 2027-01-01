@@ -349,7 +349,7 @@ def _prepare_footprint(
 def _run_footprint_json(
     engine: Any, provider: Path, command: list[str], output: Path, *,
     label: str, heartbeat: str, remaining: float, deadline: float,
-    environment: dict[str, str] | None,
+    environment: dict[str, str] | None, plain_stdout: bool = False,
 ) -> Path:
     from .engine_environment import _engine_environment
 
@@ -366,13 +366,15 @@ def _run_footprint_json(
                 )
         except subprocess.CalledProcessError as error:
             raise RuntimeError(_format_preparer_failure(label, error, environment=child_env)) from error
-        if (
-            not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
-            or time.monotonic() >= deadline
-        ):
+        if not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536 or time.monotonic() >= deadline:
             raise ValueError(f"{label} returned an over-budget receipt")
-        record = json.loads(result.stdout)
         expected = output / "footprint"
+        if plain_stdout:
+            reported = result.stdout.strip()
+            if not reported or Path(native(Path(reported))) != Path(native(expected)):
+                raise ValueError(f"{label} returned a different output")
+            return expected
+        record = json.loads(result.stdout)
         if (
             not isinstance(record, dict) or set(record) != {"footprint"}
             or not isinstance(record["footprint"], str)
@@ -524,7 +526,6 @@ def prepare_local_footprint(
 ) -> Path:
     """Export a complete footprint from a validated local-promotion folder without GitHub calls."""
     from .application_footprints import install_footprint
-    from .engine_environment import _engine_environment
 
     remaining = deadline - time.monotonic()
     if not math.isfinite(remaining) or not 0 < remaining <= 7200:
@@ -555,35 +556,11 @@ def prepare_local_footprint(
             raise ValueError(f"Local footprint preparation does not support extras for {name}: {values}")
     if applications and install_footprint() == "new":
         command.append("--published-applications")
-    _require_fresh_output(output, native=native)
-    _ensure_private_parent(output.parent, native=native)
-    child_env = _engine_environment(environment)
-    try:
-        try:
-            with _preparation_heartbeat("prepare-local-footprint"):
-                result = engine.run_owned(
-                    command, cwd=_windows_safe_cwd(provider),
-                    env=child_env,
-                    timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
-                )
-        except subprocess.CalledProcessError as error:
-            raise RuntimeError(
-                _format_preparer_failure(
-                    "Local application footprint preparation", error, environment=child_env,
-                )
-            ) from error
-        if (
-            not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
-            or time.monotonic() >= deadline
-        ):
-            raise ValueError("Local application footprint preparation returned an over-budget receipt")
-        reported = result.stdout.strip()
-        if not reported or Path(native(Path(reported))) != Path(native(output / "footprint")):
-            raise ValueError("Local application footprint preparer returned a different output")
-        return output / "footprint"
-    except BaseException:
-        _discard_failed_output(output, native=native)
-        raise
+    return _run_footprint_json(
+        engine, provider, command, output,
+        label="Local application footprint preparation", heartbeat="prepare-local-footprint",
+        remaining=remaining, deadline=deadline, environment=environment, plain_stdout=True,
+    )
 
 
 def prepare_local_applications(
