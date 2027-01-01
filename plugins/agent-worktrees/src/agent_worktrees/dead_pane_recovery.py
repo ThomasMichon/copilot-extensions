@@ -57,8 +57,10 @@ from . import (
     windows_worktree_mux,
 )
 from .dead_pane_args import (
+    CheckoutCensusSnapshot as CheckoutCensusSnapshot,
     RetirementMarkerError as RetirementMarkerError,
     already_attempted_result as already_attempted_result,
+    capture_checkout_census as capture_checkout_census,
     check_checkout_occupancy_at_admission as check_checkout_occupancy_at_admission,
     check_other_namespace_conflict as check_other_namespace_conflict,
     check_prepared_native_arguments as check_prepared_native_arguments,
@@ -72,6 +74,7 @@ from .dead_pane_args import (
     snapshot_session_state_mtime_ns as snapshot_session_state_mtime_ns,
     snapshot_worktree_bridge_revision as snapshot_worktree_bridge_revision,
     supports_automatic_restore as supports_automatic_restore,
+    worktree_bridge_claim_guard as worktree_bridge_claim_guard,
 )
 from .session_end_helpers import parse_psmux_major_minor
 from .session_liveness import session_liveness
@@ -468,6 +471,7 @@ def _default_bound_copilots(worktree_id: str, worktree_path: str, session_ids: l
 
 def _default_bridge_worktrees() -> set[str]: return reclaim.live_bridge_worktrees(strict=True)
 def _default_checkout_blocker(worktree_path: str) -> str | None: return procs.checkout_retirement_blocker(worktree_path)
+_ORIGINAL_DEFAULT_CHECKOUT_BLOCKER = _default_checkout_blocker
 
 
 def check_unresolved_launch_seed(
@@ -506,15 +510,19 @@ def check_dead_pane_recovery_safety(
     fast_fenced: bool = False,
     preflight_session_dir_mtime_ns: int | None = None,
     preflight_bridge_revision: int | None = None,
+    preflight_state: dict[str, Any] | None = None,
+    deadline: float | None = None,
 ) -> str | None:
     """Return ``None`` only when retiring a dead occupying PSMux pane is strictly safe."""
     liveness_fn = check_liveness if check_liveness is not None else session_liveness
     has_conv_fn = has_conversation if has_conversation is not None else sessions.session_has_conversation_data
     bound_fn = find_bound_copilots
     bridge_fn = find_bridge_worktrees if find_bridge_worktrees is not None else _default_bridge_worktrees
-    blocker_fn = checkout_blocker if checkout_blocker is not None else _default_checkout_blocker
     prov_fn = check_provenance if check_provenance is not None else verify_mux_incarnation_provenance
     creation_fn = check_creation_binary if check_creation_binary is not None else _default_creation_binary_check
+    if not fast_fenced and preflight_state is not None:
+        preflight_state["mtime_ns"] = snapshot_session_state_mtime_ns()
+        preflight_state["bridge_rev"] = snapshot_worktree_bridge_revision(record.worktree_id)
     if occupancy.status == "live":
         return "live-pane-present"
     if occupancy.status != "all-dead":
@@ -544,7 +552,7 @@ def check_dead_pane_recovery_safety(
             return ver_reason
     elif observe_with_pid is None and platform.system() == "Windows":
         if ver_reason := verify_running_server_version(
-            session_name, expected_incarnation=occupancy.incarnation, namespace=namespace,
+            session_name, expected_incarnation=occupancy.incarnation, namespace=namespace, deadline=deadline,
         ):
             return ver_reason
     if prov_reason := prov_fn(record, occupancy):
@@ -589,15 +597,19 @@ def check_dead_pane_recovery_safety(
                     return "active-bridge-owner"
             except Exception:
                 return "bridge-owner-unverified"
+        eff_mtime = preflight_session_dir_mtime_ns if preflight_session_dir_mtime_ns is not None else (preflight_state.get("mtime_ns") if preflight_state else None)
+        eff_brev = preflight_bridge_revision if preflight_bridge_revision is not None else (preflight_state.get("bridge_rev") if preflight_state else None)
         if owner_err := check_target_session_owners(
             record, resume_target, check_liveness=liveness_fn,
-            preflight_session_dir_mtime_ns=preflight_session_dir_mtime_ns,
-            preflight_bridge_revision=preflight_bridge_revision,
+            preflight_session_dir_mtime_ns=eff_mtime,
+            preflight_bridge_revision=eff_brev,
         ):
             return owner_err
         worktree_path = getattr(record, "worktree_path", "")
         if occ_err := check_checkout_occupancy_at_admission(
             worktree_path, worktree_id=record.worktree_id, checkout_blocker=checkout_blocker,
+            preflight_census=(preflight_state.get("census") if preflight_state else None),
+            deadline=deadline,
         ):
             return occ_err
         return None
@@ -624,18 +636,14 @@ def check_dead_pane_recovery_safety(
     worktree_path = getattr(record, "worktree_path", "")
     if not worktree_path or not Path(worktree_path).is_dir():
         return "missing-worktree-path"
-    try:
-        blocker = blocker_fn(worktree_path)
-    except Exception:
-        return "checkout-process-unverified"
-    if blocker:
-        return "active-checkout-process"
-    if checkout_blocker is None:
-        assoc_blocker = _associated_unreadable_process_blocker(
-            worktree_path, worktree_id=record.worktree_id,
-        )
-        if assoc_blocker:
-            return "checkout-process-unverified" if "unreadable" in assoc_blocker or "unverified" in assoc_blocker else "active-checkout-process"
+    census, census_err = capture_checkout_census(
+        worktree_path, worktree_id=record.worktree_id, checkout_blocker=checkout_blocker,
+    )
+    if census_err is not None:
+        return census_err
+    if preflight_state is not None:
+        preflight_state["census"] = census
+        preflight_state["at"] = time.monotonic()
     return None
 
 
@@ -760,6 +768,7 @@ def retire_dead_psmux_session(
     namespace_verified: bool = False,
     on_before_dispatch: Callable[[], bool] | None = None,
     on_confirmed_refused: Callable[[], None] | None = None,
+    deadline: float | None = None,
 ) -> tuple[bool, str]:
     """Re-verify exact single-pane incarnation/deadness/zero-clients and atomically retire it."""
     if namespace is None and observe_mux is None and _driver_psmux_namespace():
@@ -771,7 +780,7 @@ def retire_dead_psmux_session(
     if any(not _PANE_ID_RE.fullmatch(pane_id) for pane_id in expected_pane_ids):
         return False, "unverified-dead-pane-identity"
     session_name = sessions.mux_session_name(worktree_id)
-    deadline = time.monotonic() + max(0.05, float(confirm_timeout_s))
+    deadline = deadline if deadline is not None else (time.monotonic() + max(0.05, float(confirm_timeout_s)))
     if not namespace_verified and namespace is None and observe_mux is None:
         rem = deadline - time.monotonic()
         if rem <= 0:
@@ -852,6 +861,7 @@ def evaluate_restore_present_mux(
     observe_with_pid: Callable[[str], Observation] | None = None,
     check_creation_binary: Callable[[], str | None] | None = None,
     namespace: str | None = None, allow_dead_pane_recovery: bool = False, fast_fenced: bool = False,
+    preflight_state: dict[str, Any] | None = None, deadline: float | None = None,
 ) -> tuple[str | None, dict[str, Any]]:
     """Classify a ``present`` PSMux observation for ``restore-mux`` (fail-closed)."""
     occupancy = classify_observation(mux_obs)
@@ -876,7 +886,7 @@ def evaluate_restore_present_mux(
         return "mux_creation_binary_unsupported", {}
     if observe_with_pid is None and platform.system() == "Windows":
         if verify_running_server_version(
-            session_name, expected_incarnation=occupancy.incarnation, namespace=namespace,
+            session_name, expected_incarnation=occupancy.incarnation, namespace=namespace, deadline=deadline,
         ) is not None:
             return "mux_creation_binary_unsupported", {}
     snap_inc = getattr(snapshot, "session_incarnation", "") if snapshot is not None else ""
@@ -912,10 +922,21 @@ def evaluate_restore_present_mux(
         return "mux_already_live", {}
     if pid_reason is not None:
         return "mux_observation_unverified", {}
-    if occ_err := check_checkout_occupancy_at_admission(
-        record.worktree_path, worktree_id=record.worktree_id, checkout_blocker=checkout_blocker,
-    ):
-        return ("process_owner_unverified" if "unverified" in occ_err else "active_owner_present"), {}
+    if fast_fenced:
+        if occ_err := check_checkout_occupancy_at_admission(
+            record.worktree_path, worktree_id=record.worktree_id, checkout_blocker=checkout_blocker,
+            preflight_census=(preflight_state.get("census") if preflight_state else None),
+            deadline=deadline,
+        ):
+            return ("process_owner_unverified" if "unverified" in occ_err else "active_owner_present"), {}
+    else:
+        census, census_err = capture_checkout_census(
+            record.worktree_path, worktree_id=record.worktree_id, checkout_blocker=checkout_blocker,
+        )
+        if census_err is not None:
+            return ("process_owner_unverified" if "unverified" in census_err else "active_owner_present"), {}
+        if preflight_state is not None:
+            preflight_state["census"] = census
     return None, {
         "dead_mux_incarnation": occupancy.incarnation,
         "dead_mux_panes": list(occupancy.pane_ids),
@@ -934,11 +955,11 @@ def check_embody_occupancy_gate(
 
 
 def retire_for_embody(
-    worktree_id: str, record_path: Path, *, incarnation: str, pane_ids: tuple[str, ...],
+    worktree_id: str, record_path: Path, *, incarnation: str, pane_ids: tuple[str, ...], deadline: float | None = None,
 ) -> tuple[bool, str]:
     return _retire_for_embody_impl(
         worktree_id, record_path, incarnation=incarnation, pane_ids=pane_ids,
-        retire_fn=retire_dead_psmux_session,
+        retire_fn=retire_dead_psmux_session, deadline=deadline,
     )
 
 
@@ -948,7 +969,7 @@ def prepare_restore_under_admission(
     observe_mux: Callable[..., Observation], kill_pane: Callable[..., bool] | None,
     expected_record: tracking.WorktreeRecord | None = None, expected_dead_incarnation: str | None = None,
     expected_dead_panes: list[str] | None = None, preflight_monotonic: float | None = None,
-    prepared: Any | None = None,
+    prepared: Any | None = None, deadline_box: list[float | None] | None = None,
 ) -> tuple[tracking.WorktreeRecord | None, dict[str, Any], Any | None, dict[str, Any] | None]:
     from . import dead_pane_args
 
@@ -957,6 +978,7 @@ def prepare_restore_under_admission(
         evaluate=evaluate, observe_mux=observe_mux, kill_pane=kill_pane, retire_fn=retire_dead_psmux_session,
         expected_record=expected_record, expected_dead_incarnation=expected_dead_incarnation,
         expected_dead_panes=expected_dead_panes, preflight_monotonic=preflight_monotonic, prepared=prepared,
+        deadline_box=deadline_box,
     )
 
 

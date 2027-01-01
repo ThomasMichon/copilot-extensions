@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -11,6 +11,19 @@ import re
 import tempfile
 import time
 from typing import Any
+
+from .dead_pane_guards import (
+    CheckoutCensusSnapshot as CheckoutCensusSnapshot,
+    _bridge_owner_rev_path as _bridge_owner_rev_path,
+    capture_checkout_census as capture_checkout_census,
+    check_checkout_occupancy_at_admission as check_checkout_occupancy_at_admission,
+    check_target_session_owners as check_target_session_owners,
+    publish_worktree_bridge_lock as publish_worktree_bridge_lock,
+    record_worktree_bridge_owner_revision as record_worktree_bridge_owner_revision,
+    snapshot_session_state_mtime_ns as snapshot_session_state_mtime_ns,
+    snapshot_worktree_bridge_revision as snapshot_worktree_bridge_revision,
+    worktree_bridge_claim_guard as worktree_bridge_claim_guard,
+)
 
 from agent_remote_driver import mux_inventory as mux_inventory
 from agent_remote_driver.mux_observation import (
@@ -354,160 +367,6 @@ def retirement_marker(
             pass
 
 
-def _bridge_owner_rev_path(worktree_id: str) -> Path:
-    from . import sessions
-
-    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", worktree_id)
-    return sessions._session_state_dir() / ".worktree-bridge-owners" / f"{safe}.json"
-
-
-def record_worktree_bridge_owner_revision(worktree_id: str, session_id: str, pid: int) -> None:
-    """Bump the O(1) worktree-scoped Bridge ownership revision whenever ``session-lock write`` claims a worktree."""
-    if not worktree_id or not session_id or pid <= 0:
-        return
-    path = _bridge_owner_rev_path(worktree_id)
-    prev = 0
-    try:
-        existing = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(existing, dict) and type(existing.get("revision")) is int and existing["revision"] >= 0:
-            prev = int(existing["revision"])
-    except (FileNotFoundError, OSError, UnicodeError, ValueError):
-        prev = 0
-    try:
-        _atomic_write_json(
-            path,
-            {"revision": prev + 1, "worktree_id": worktree_id, "session_id": session_id, "pid": pid, "updated_at": time.time()},
-        )
-    except RetirementMarkerError:
-        pass
-
-
-def snapshot_worktree_bridge_revision(worktree_id: str) -> int | None:
-    """Read the O(1) worktree-scoped Bridge ownership revision (0 if absent, None if unreadable)."""
-    if not worktree_id:
-        return 0
-    path = _bridge_owner_rev_path(worktree_id)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return 0
-    except (OSError, UnicodeError, ValueError):
-        return None
-    if not isinstance(data, dict) or type(data.get("revision")) is not int or data["revision"] < 0:
-        return None
-    return int(data["revision"])
-
-
-def snapshot_session_state_mtime_ns() -> int | None:
-    """Single O(1) ``stat()`` of ``session-state`` dir to detect any new unregistered session/Bridge dir."""
-    from . import sessions
-
-    state_dir = sessions._session_state_dir()
-    try:
-        return int(state_dir.stat().st_mtime_ns)
-    except FileNotFoundError:
-        return 0
-    except OSError:
-        return None
-
-
-def _check_single_bridge_lock(lock_path: Path) -> str | None:
-    from . import locks
-
-    try:
-        raw = lock_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    except (OSError, UnicodeError):
-        return "bridge-owner-unverified"
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return "bridge-owner-unverified"
-    if (
-        not isinstance(data, dict)
-        or type(data.get("pid")) is not int
-        or data["pid"] <= 0
-        or not isinstance(data.get("worktree_id"), str)
-        or not data["worktree_id"]
-    ):
-        return "bridge-owner-unverified"
-    if locks.lock_is_running(data):
-        return "active-bridge-owner"
-    return None
-
-
-def check_target_session_owners(
-    record: Any,
-    head_id: str | None,
-    *,
-    check_liveness: Any,
-    preflight_session_dir_mtime_ns: int | None = None,
-    preflight_bridge_revision: int | None = None,
-) -> str | None:
-    """O(1) target-session ownership + worktree-scoped Bridge revision check safe inside ``.finalize.lock``."""
-    from . import sessions
-
-    state_dir = sessions._session_state_dir()
-    if preflight_bridge_revision is not None:
-        current_rev = snapshot_worktree_bridge_revision(record.worktree_id)
-        if current_rev is None or current_rev != preflight_bridge_revision:
-            return "owner-evidence-stale-retry-preflight"
-    # Also check the latest worktree-scoped Bridge claim's lock directly if present!
-    rev_path = _bridge_owner_rev_path(record.worktree_id)
-    try:
-        rev_data = json.loads(rev_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        rev_data = None
-    except (OSError, UnicodeError, ValueError):
-        return "bridge-owner-unverified"
-    if isinstance(rev_data, dict):
-        claimed_sid = rev_data.get("session_id")
-        if isinstance(claimed_sid, str) and claimed_sid:
-            if err := _check_single_bridge_lock(state_dir / claimed_sid / "bridge.lock"):
-                return err
-    if preflight_session_dir_mtime_ns is not None:
-        current_mtime = snapshot_session_state_mtime_ns()
-        if current_mtime is None or current_mtime != preflight_session_dir_mtime_ns:
-            return "owner-evidence-stale-retry-preflight"
-    seen: set[str] = set()
-    for candidate in (head_id, *(item.session_id for item in (getattr(record, "sessions", None) or ()) if item.session_id)):
-        if not isinstance(candidate, str) or not candidate or candidate in seen:
-            continue
-        seen.add(candidate)
-        if candidate == head_id or not sessions._is_detached_session(state_dir / candidate):
-            state = check_liveness(candidate)
-            if state == "live":
-                return "active-copilot-owner"
-            if state != "dead":
-                return "process-owner-unverified"
-        if err := _check_single_bridge_lock(state_dir / candidate / "bridge.lock"):
-            return err
-    return None
-
-
-def check_checkout_occupancy_at_admission(
-    worktree_path: str,
-    *,
-    worktree_id: str,
-    checkout_blocker: Any = None,
-) -> str | None:
-    """Revalidate actual checkout occupancy at admission (catches existing PIDs that ``cd`` into checkout)."""
-    from . import dead_pane_recovery, procs
-
-    blocker_fn = checkout_blocker if checkout_blocker is not None else procs.checkout_retirement_blocker
-    try:
-        if blocker_fn(worktree_path):
-            return "active-checkout-process"
-    except Exception:
-        return "checkout-process-unverified"
-    if checkout_blocker is None or checkout_blocker is procs.checkout_retirement_blocker or checkout_blocker is dead_pane_recovery._default_checkout_blocker:
-        assoc = dead_pane_recovery._associated_unreadable_process_blocker(worktree_path, worktree_id=worktree_id)
-        if assoc:
-            return "checkout-process-unverified" if "unreadable" in assoc or "unverified" in assoc else "active-checkout-process"
-    return None
-
-
 def observe_occupancy_with_retirement_guard(
     wt_id: str,
     *,
@@ -539,6 +398,7 @@ def retire_for_embody(
     incarnation: str,
     pane_ids: Sequence[str],
     retire_fn: Any,
+    deadline: float | None = None,
 ) -> tuple[bool, str]:
     """Run ``embody`` dead-pane retirement inside an atomic generation-stamped marker."""
     state: dict[str, bool] = {"sent": False, "refused": False}
@@ -552,14 +412,16 @@ def retire_for_embody(
 
     try:
         with retirement_marker(record_path, incarnation=incarnation, panes=pane_ids) as outcome:
-            retired, reason = retire_fn(
-                worktree_id,
-                expected_incarnation=incarnation,
-                expected_pane_ids=frozenset(str(p) for p in pane_ids),
-                namespace_verified=True,
-                on_before_dispatch=_on_before,
-                on_confirmed_refused=_on_refused,
-            )
+            retire_kw: dict[str, Any] = {
+                "expected_incarnation": incarnation,
+                "expected_pane_ids": frozenset(str(p) for p in pane_ids),
+                "namespace_verified": True,
+                "on_before_dispatch": _on_before,
+                "on_confirmed_refused": _on_refused,
+            }
+            if deadline is not None:
+                retire_kw["deadline"] = deadline
+            retired, reason = retire_fn(worktree_id, **retire_kw)
             outcome.resolved = bool(retired or not state["sent"] or state["refused"])
             return bool(retired), str(reason)
     except RetirementMarkerError:
@@ -646,6 +508,7 @@ def prepare_restore_under_admission(
     preflight_monotonic: float | None = None,
     max_preflight_age_s: float = 5.0,
     prepared: Any | None = None,
+    deadline_box: list[float | None] | None = None,
 ) -> tuple[Any | None, dict[str, Any], Any | None, dict[str, Any] | None]:
     """Hold ``launch_admission.guard`` across bounded revalidation, durable receipt reservation, and retirement."""
     from . import launch_admission, tracking
@@ -659,6 +522,7 @@ def prepare_restore_under_admission(
             "ok": False, "restored": False, "dry_run": False,
             "resume_epoch": resume_epoch, "reason": "launch_admission_busy",
         }
+    stack = ExitStack()
     try:
         # Apply staleness cutoff ONLY when reusing preflight dead-pane evidence;
         # absent-mux restores recheck ownership directly at admission.
@@ -672,6 +536,19 @@ def prepare_restore_under_admission(
                 "ok": False, "restored": False, "dry_run": False,
                 "resume_epoch": resume_epoch, "reason": "owner_evidence_stale_retry_preflight",
             }
+        admission_deadline: float | None = None
+        if expected_dead_panes:
+            admission_deadline = time.monotonic() + 2.5
+            if deadline_box is not None:
+                deadline_box[:] = [admission_deadline]
+            try:
+                stack.enter_context(worktree_bridge_claim_guard(worktree_id, deadline=admission_deadline))
+            except (TimeoutError, OSError):
+                return None, {}, None, {
+                    "worktree_id": worktree_id, "head_session_id": head_id, "eligible": False,
+                    "ok": False, "restored": False, "dry_run": False,
+                    "resume_epoch": resume_epoch, "reason": "bridge_owner_unverified",
+                }
         try:
             fresh = tracking.load_record(yaml_path)
         except FileNotFoundError:
@@ -758,16 +635,18 @@ def prepare_restore_under_admission(
                     incarnation=dead_incarnation,
                     panes=[str(p) for p in dead_panes],
                 ) as marker_outcome:
-                    retired, retire_reason = retire_fn(
-                        worktree_id,
-                        expected_incarnation=dead_incarnation,
-                        expected_pane_ids=frozenset(str(p) for p in dead_panes),
-                        observe_mux=observe_mux,
-                        kill_pane=kill_pane,
-                        namespace_verified=True,
-                        on_before_dispatch=_on_before_dispatch,
-                        on_confirmed_refused=_on_confirmed_refused,
-                    )
+                    retire_kw: dict[str, Any] = {
+                        "expected_incarnation": dead_incarnation,
+                        "expected_pane_ids": frozenset(str(p) for p in dead_panes),
+                        "observe_mux": observe_mux,
+                        "kill_pane": kill_pane,
+                        "namespace_verified": True,
+                        "on_before_dispatch": _on_before_dispatch,
+                        "on_confirmed_refused": _on_confirmed_refused,
+                    }
+                    if admission_deadline is not None:
+                        retire_kw["deadline"] = admission_deadline
+                    retired, retire_reason = retire_fn(worktree_id, **retire_kw)
                     marker_outcome.resolved = bool(
                         retired or not dispatch_state["sent"] or dispatch_state["confirmed_refused"]
                     )
@@ -816,4 +695,5 @@ def prepare_restore_under_admission(
                 }
         return fresh, recheck, prepared, None
     finally:
+        stack.close()
         guard_cm.__exit__(None, None, None)

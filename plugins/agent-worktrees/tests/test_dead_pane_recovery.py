@@ -1641,6 +1641,148 @@ def test_round9_invalid_utf8_uncertain_marker_late_unregistered_bridge_detached_
     assert unblocked["eligible"] is True
 
 
+def test_round10_bridge_claim_coordination_omitted_pid_bounded_census_and_absent_mux_cwd(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    import time
+    from agent_worktrees import dead_pane_args, locks, procs, session_metadata_cli, windows_process_census
+
+    rec, yaml_path = _make_record(tmp_path, wt_id="wt-r10-1234")
+    state_dir = tmp_path / "session-state-r10"
+    state_dir.mkdir(parents=True)
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+
+    # 1. session-lock write --worktree ... with omitted --pid (None) uses effective PID, does not crash, and publishes JSON!
+    unreg_sid = "77777777-7777-4777-8777-777777777777"
+    (state_dir / unreg_sid).mkdir()
+    rc = session_metadata_cli.cmd_session_lock(argparse.Namespace(
+        action="write", kind="bridge", session=unreg_sid,
+        worktree=rec.worktree_id, pid=None, json=True,
+    ))
+    assert rc == 0
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["ok"] is True and payload["pid"] == os.getpid()
+    lock_data = locks.read_lock(state_dir / unreg_sid / "bridge.lock")
+    assert lock_data is not None and lock_data["pid"] == os.getpid()
+    assert dead_pane_args.snapshot_worktree_bridge_revision(rec.worktree_id) >= 2
+    (state_dir / unreg_sid / "bridge.lock").unlink()
+
+    # 2. Failed revision publication fails session-lock write closed and NEVER writes bridge.lock!
+    fail_sid = "66666666-6666-4666-8666-666666666666"
+    (state_dir / fail_sid).mkdir()
+    monkeypatch.setattr(
+        dead_pane_args, "_atomic_write_json",
+        lambda *_a: (_ for _ in ()).throw(dead_pane_args.RetirementMarkerError("disk full")),
+    )
+    rc_fail = session_metadata_cli.cmd_session_lock(argparse.Namespace(
+        action="write", kind="bridge", session=fail_sid,
+        worktree=rec.worktree_id, pid=None, json=False,
+    ))
+    assert rc_fail == 1
+    assert not (state_dir / fail_sid / "bridge.lock").exists()
+    monkeypatch.undo()
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+
+    # 3. Incomplete in-flight Bridge claim (state == "publishing", BEFORE bridge.lock exists) blocks recovery!
+    pub_sid = "55555555-5555-4555-8555-555555555555"
+    (state_dir / pub_sid).mkdir()
+    dead_pane_args.record_worktree_bridge_owner_revision(rec.worktree_id, pub_sid, os.getpid(), state="publishing")
+    assert not (state_dir / pub_sid / "bridge.lock").exists()
+    assert dead_pane_args.check_target_session_owners(
+        rec, HEAD_UUID, check_liveness=lambda _s: "dead",
+    ) == "active-bridge-owner"
+    dead_pane_args.record_worktree_bridge_owner_revision(rec.worktree_id, pub_sid, os.getpid(), state="aborted")
+
+    # 4. Held worktree_bridge_claim_guard blocks prepare_restore_under_admission fail-closed without retiring pane!
+    rstore = restore.RestoreReceiptStore(tmp_path / "receipts-r10")
+    with dead_pane_args.worktree_bridge_claim_guard(rec.worktree_id):
+        monkeypatch.setattr(
+            dead_pane_args, "worktree_bridge_claim_guard",
+            lambda *_a, **_k: (_ for _ in ()).throw(TimeoutError("busy")),
+        )
+        _, _, _, early = dpr.prepare_restore_under_admission(
+            rec.worktree_id, yaml_path, HEAD_UUID, 130,
+            store=rstore, receipt_error_cls=restore.ReceiptStoreError,
+            evaluate=lambda _r: pytest.fail("must not evaluate while bridge claim lock busy"),
+            observe_mux=lambda _s: _dead_obs(), kill_pane=lambda *_a: pytest.fail("must not retire"),
+            expected_dead_incarnation="$1:100", expected_dead_panes=["%0"],
+            preflight_monotonic=time.monotonic(),
+        )
+        assert early is not None and early["reason"] == "bridge_owner_unverified"
+    monkeypatch.undo()
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+
+    # 5. Single-pass Windows preflight census + bounded admission check skips unchanged unreadable PIDs & catches new/cd PIDs!
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setattr(procs, "_win_kernel32", lambda: object())
+    monkeypatch.setattr(dpr, "_pane_pid_running", lambda _pid: True)
+    table = {
+        os.getpid(): {"ppid": 1, "name": "python.exe", "start_time": "100"},
+        2001: {"ppid": 1, "name": "svchost.exe", "start_time": "200"},
+        2002: {"ppid": 1, "name": "pwsh.exe", "start_time": "300"},
+    }
+    cwds: dict[int, str] = {2001: "", 2002: str(tmp_path)}
+    cmd_calls: list[int] = []
+    monkeypatch.setattr(locks, "windows_process_table", lambda: dict(table))
+    monkeypatch.setattr(procs, "_win_read_cwd", lambda _k32, pid: (cwds.get(pid, ""), "proc.exe"))
+
+    def _fake_cmdline(pid: int) -> str | None:
+        cmd_calls.append(pid)
+        return "svchost.exe -k netsvcs" if pid == 2001 else f"node.exe --wt {rec.worktree_id}"
+
+    monkeypatch.setattr(windows_process_census, "command_line", _fake_cmdline)
+    census, err = dead_pane_args.capture_checkout_census(rec.worktree_path, worktree_id=rec.worktree_id)
+    assert err is None and census is not None and 2002 in census.readable_pids and 2001 not in census.readable_pids
+    assert cmd_calls == [2001]  # only unreadable PID queried in preflight
+    cmd_calls.clear()
+    # Admission recheck skips unchanged unreadable PID 2001 (ZERO command_line rescans)!
+    assert dead_pane_args.check_checkout_occupancy_at_admission(
+        rec.worktree_path, worktree_id=rec.worktree_id, preflight_census=census, deadline=time.monotonic() + 2.0,
+    ) is None
+    assert cmd_calls == []
+    # Existing readable PID 2002 cd-ing into checkout IS caught at admission!
+    cwds[2002] = rec.worktree_path
+    assert dead_pane_args.check_checkout_occupancy_at_admission(
+        rec.worktree_path, worktree_id=rec.worktree_id, preflight_census=census, deadline=time.monotonic() + 2.0,
+    ) == "active-checkout-process"
+    cwds[2002] = str(tmp_path)
+    # Newly spawned unreadable worktree-associated PID 2003 IS caught at admission!
+    table[2003] = {"ppid": 1, "name": "node.exe", "start_time": "400"}
+    assert dead_pane_args.check_checkout_occupancy_at_admission(
+        rec.worktree_path, worktree_id=rec.worktree_id, preflight_census=census, deadline=time.monotonic() + 2.0,
+    ) == "checkout-process-unverified"
+    assert cmd_calls == [2003]
+    del table[2003]
+    # Expired deadline fails closed!
+    assert dead_pane_args.check_checkout_occupancy_at_admission(
+        rec.worktree_path, worktree_id=rec.worktree_id, preflight_census=census, deadline=time.monotonic() - 0.1,
+    ) == "checkout-process-unverified"
+
+    # 6. Absent-mux restore-mux does NOT apply checkout-retirement veto even when caller CWD is inside checkout!
+    monkeypatch.undo()
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+    (state_dir / HEAD_UUID).mkdir(exist_ok=True)
+    snap = restore.LiveMuxSnapshot(
+        worktree_id=rec.worktree_id, project="demo", worktree_path=rec.worktree_path,
+        mux_session=f"wt-{rec.worktree_id}", session_incarnation="$1:100",
+        head_session_id=HEAD_UUID, head_revision=3, creation_nonce="0123456789abcdef",
+        observed_at=100.0,
+    )
+    for fenced in (False, True):
+        res_absent = restore.evaluate_worktree_for_restore(
+            rec, yaml_path=yaml_path, snapshot=snap,
+            observe_mux=lambda _s: Observation("absent"),
+            check_liveness=lambda _s: "dead", has_conversation=lambda _s: True,
+            checkout_blocker=lambda _p: "live process still uses the checkout: current process",
+            fast_fenced=fenced,
+        )
+        assert res_absent["reason"] == "qualified_for_same_head_restore"
+        assert res_absent["eligible"] is True
+
+
+
 
 
 

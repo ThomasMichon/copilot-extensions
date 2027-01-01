@@ -179,6 +179,8 @@ def evaluate_worktree_for_restore(
     fast_fenced: bool = False,
     preflight_session_dir_mtime_ns: int | None = None,
     preflight_bridge_revision: int | None = None,
+    preflight_state: dict[str, Any] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Fail-closed eligibility decision for restoring one worktree's PSMux session."""
     mux_session = sessions.mux_session_name(record.worktree_id)
@@ -246,7 +248,8 @@ def evaluate_worktree_for_restore(
     if mux_obs.status == "present":
         present_reason, dead_mux_info = dead_pane_recovery.evaluate_restore_present_mux(
             record, mux_obs, snapshot=snapshot, checkout_blocker=checkout_blocker,
-            observe_with_pid=observe_with_pid, allow_dead_pane_recovery=allow_dead_pane_recovery, fast_fenced=fast_fenced,
+            observe_with_pid=observe_with_pid, allow_dead_pane_recovery=allow_dead_pane_recovery,
+            fast_fenced=fast_fenced, preflight_state=preflight_state, deadline=deadline,
         )
         if present_reason is not None: return {**base, "reason": present_reason}
     elif mux_obs.status != "absent": return {**base, "reason": "mux_observation_unverified"}
@@ -261,8 +264,6 @@ def evaluate_worktree_for_restore(
         if scoped_reason is not None:
             reason_map = {"active-copilot-owner": "active_owner_present", "active-bridge-owner": "active_bridge_owner_present", "process-owner-unverified": "process_owner_unverified", "bridge-owner-unverified": "bridge_owner_unverified", "owner-evidence-stale-retry-preflight": "owner_evidence_stale_retry_preflight"}
             return {**base, "reason": reason_map.get(scoped_reason, "process_owner_unverified")}
-        if mux_obs.status == "absent" and (occ_err := dead_pane_recovery.check_checkout_occupancy_at_admission(record.worktree_path, worktree_id=record.worktree_id, checkout_blocker=checkout_blocker)):
-            return {**base, "reason": "process_owner_unverified" if "unverified" in occ_err else "active_owner_present"}
         return {**base, "eligible": True, "reason": "qualified_for_same_head_restore", "head_session_id": head_id, **dead_mux_info}
     registered_sids = [item.session_id for item in (record.sessions or ()) if item.session_id]
     try:
@@ -464,13 +465,14 @@ def restore_worktree_mux(
             effective_snapshot = snapshot if snapshot is not None else _load_durable_snapshot(worktree_id, project=effective_project or record.repo)
             preflight_mtime = dead_pane_recovery.snapshot_session_state_mtime_ns()
             preflight_bridge_rev = dead_pane_recovery.snapshot_worktree_bridge_revision(record.worktree_id)
+            preflight_state: dict[str, Any] = {}
             decision = evaluate_worktree_for_restore(
                 record, yaml_path=yaml_path, snapshot=effective_snapshot,
                 managed_mux_live=managed_mux_live, observe_mux=observe_mux,
                 observe_with_pid=observe_with_pid, check_liveness=check_liveness,
                 has_conversation=has_conversation, find_bound_copilots=find_bound_copilots,
                 find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
-                allow_dead_pane_recovery=allow_dead_pane_recovery,
+                allow_dead_pane_recovery=allow_dead_pane_recovery, preflight_state=preflight_state,
             )
             preflight_at = time.monotonic()
             head_id = decision.get("head_session_id")
@@ -501,6 +503,7 @@ def restore_worktree_mux(
             if repo is None:
                 return {**decision, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch, "reason": "missing_repository_config"}
             try:
+                deadline_box: list[float | None] = [None]
                 with bridge_acquisition_launch.launch_fence(repo, yaml_path, include_launch_admission=False):
                     fresh, recheck, prepared_out, early = dead_pane_recovery.prepare_restore_under_admission(
                         worktree_id, yaml_path, head_id, resume_epoch,
@@ -513,12 +516,13 @@ def restore_worktree_mux(
                             find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
                             allow_dead_pane_recovery=allow_dead_pane_recovery, fast_fenced=True,
                             preflight_session_dir_mtime_ns=preflight_mtime, preflight_bridge_revision=preflight_bridge_rev,
+                            preflight_state=preflight_state, deadline=deadline_box[0],
                         ),
                         observe_mux=observe_mux, kill_pane=kill_dead_pane,
                         expected_record=record if use_default_launcher else None,
                         expected_dead_incarnation=decision.get("dead_mux_incarnation"),
                         expected_dead_panes=decision.get("dead_mux_panes"),
-                        preflight_monotonic=preflight_at, prepared=prepared,
+                        preflight_monotonic=preflight_at, prepared=prepared, deadline_box=deadline_box,
                     )
                     if early is not None and early.get("reason") == "owner_evidence_stale_retry_preflight" and _attempt == 0:
                         continue

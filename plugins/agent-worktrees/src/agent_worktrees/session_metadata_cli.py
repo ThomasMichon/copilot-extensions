@@ -712,11 +712,19 @@ def cmd_session_lock(args: argparse.Namespace) -> int:
     extra: dict[str, Any] = {"kind": args.kind, "session_id": args.session}
     if args.worktree:
         extra["worktree_id"] = args.worktree
-    ok = locks.write_lock(lock_path, pid=args.pid, extra=extra)
-    if ok and args.kind == "bridge" and args.worktree:
+    effective_pid = os.getpid() if args.pid is None else args.pid
+    if args.kind == "bridge" and args.worktree:
         from . import dead_pane_args
 
-        dead_pane_args.record_worktree_bridge_owner_revision(args.worktree, args.session, args.pid)
+        ok = dead_pane_args.publish_worktree_bridge_lock(
+            lock_path,
+            worktree_id=args.worktree,
+            session_id=args.session,
+            pid=effective_pid,
+            extra=extra,
+        )
+    else:
+        ok = locks.write_lock(lock_path, pid=effective_pid, extra=extra)
     if getattr(args, "json", False):
         print(
             json.dumps(
@@ -725,7 +733,7 @@ def cmd_session_lock(args: argparse.Namespace) -> int:
                     "action": "write",
                     "path": str(lock_path),
                     "worktree_id": args.worktree,
-                    "pid": args.pid,
+                    "pid": effective_pid,
                 }
             )
         )
