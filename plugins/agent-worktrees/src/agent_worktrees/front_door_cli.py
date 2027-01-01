@@ -2,18 +2,139 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import TYPE_CHECKING, Any, Callable, cast
 
 from agent_procutil import no_window_kwargs  # noqa: F401 -- compatibility override seam
 
-from . import config as cfg
-from . import git_ops, sessions
-from . import installer as inst
+if TYPE_CHECKING:
+    from . import config as cfg
+    from . import git_ops, sessions
+    from . import installer as inst
+    from .manager_launch_cli import (
+        _CONTROL_PLANE_PROVIDER_ENV as _CONTROL_PLANE_PROVIDER_ENV,
+        _CONTROL_PLANE_PROVIDERS_DIR_ENV as _CONTROL_PLANE_PROVIDERS_DIR_ENV,
+        _ControlPlaneProviderManifest as _ControlPlaneProviderManifest,
+        _LeakedTestTmpPathManifestError as _LeakedTestTmpPathManifestError,
+        _WORKTREE_MANAGER_BIN as _WORKTREE_MANAGER_BIN,
+        _WORKTREE_MANAGER_ENGINE_ARGV_ENV as _WORKTREE_MANAGER_ENGINE_ARGV_ENV,
+        _WORKTREE_MANAGER_INSTALL_PS1 as _WORKTREE_MANAGER_INSTALL_PS1,
+        _WORKTREE_MANAGER_INSTALL_SH as _WORKTREE_MANAGER_INSTALL_SH,
+        _WORKTREE_MANAGER_MIN_PICKER_VERSION as _WORKTREE_MANAGER_MIN_PICKER_VERSION,
+        _WORKTREE_MANAGER_REPO_URL as _WORKTREE_MANAGER_REPO_URL,
+        _WORKTREE_MANAGER_ROOT_ENV as _WORKTREE_MANAGER_ROOT_ENV,
+        _agent_worktrees_launch_command as _agent_worktrees_launch_command,
+        _bundled_picker_available as _bundled_picker_available,
+        _control_plane_providers_dir as _control_plane_providers_dir,
+        _current_version_slot as _current_version_slot,
+        _discover_control_plane_provider_manifests as _discover_control_plane_provider_manifests,
+        _exec_worktree_manager as _exec_worktree_manager,
+        _is_headless_project as _is_headless_project,
+        _is_noninteractive_invocation as _is_noninteractive_invocation,
+        _launch_probe_env as _launch_probe_env,
+        _parse_comparable_version as _parse_comparable_version,
+        _parse_control_plane_provider_manifest as _parse_control_plane_provider_manifest,
+        _probe_worktree_manager_version as _probe_worktree_manager_version,
+        _provider_command_display_name as _provider_command_display_name,
+        _resolve_direct_launch_plan as _resolve_direct_launch_plan,
+        _run_direct_launch_fallback as _run_direct_launch_fallback,
+        _run_post_exit_for_direct_launch as _run_post_exit_for_direct_launch,
+        _select_control_plane_provider_manifest as _select_control_plane_provider_manifest,
+        _usable_worktree_manager as _usable_worktree_manager,
+        _usable_worktree_manager_launcher_dir as _usable_worktree_manager_launcher_dir,
+        _wait_for_launch_child as _wait_for_launch_child,
+        _worktree_manager_health as _worktree_manager_health,
+        _worktree_manager_path as _worktree_manager_path,
+        _worktree_manager_root as _worktree_manager_root,
+        cmd_headless_bare as cmd_headless_bare,
+        cmd_manager_install_trigger as cmd_manager_install_trigger,
+        cmd_noninteractive_bare as cmd_noninteractive_bare,
+        dispatch_bare_invocation as dispatch_bare_invocation,
+    )
+
+_LAZY_MODULES: dict[str, str] = {
+    "cfg": ".config",
+    "git_ops": ".git_ops",
+    "inst": ".installer",
+    "sessions": ".sessions",
+    "_mlc": ".manager_launch_cli",
+}
+_LAZY_MLC_ATTRS: frozenset[str] = frozenset({
+    "_WORKTREE_MANAGER_BIN",
+    "_WORKTREE_MANAGER_MIN_PICKER_VERSION",
+    "_WORKTREE_MANAGER_ENGINE_ARGV_ENV",
+    "_WORKTREE_MANAGER_ROOT_ENV",
+    "_CONTROL_PLANE_PROVIDER_ENV",
+    "_WORKTREE_MANAGER_REPO_URL",
+    "_WORKTREE_MANAGER_INSTALL_SH",
+    "_WORKTREE_MANAGER_INSTALL_PS1",
+    "_CONTROL_PLANE_PROVIDERS_DIR_ENV",
+    "_ControlPlaneProviderManifest",
+    "_parse_comparable_version",
+    "_control_plane_providers_dir",
+    "_LeakedTestTmpPathManifestError",
+    "_parse_control_plane_provider_manifest",
+    "_discover_control_plane_provider_manifests",
+    "_select_control_plane_provider_manifest",
+    "_provider_command_display_name",
+    "_worktree_manager_path",
+    "_launch_probe_env",
+    "_probe_worktree_manager_version",
+    "_worktree_manager_health",
+    "_usable_worktree_manager",
+    "_worktree_manager_root",
+    "_current_version_slot",
+    "_usable_worktree_manager_launcher_dir",
+    "_agent_worktrees_launch_command",
+    "_resolve_direct_launch_plan",
+    "_wait_for_launch_child",
+    "_run_post_exit_for_direct_launch",
+    "_run_direct_launch_fallback",
+    "_exec_worktree_manager",
+    "_bundled_picker_available",
+    "cmd_manager_install_trigger",
+    "_is_headless_project",
+    "_is_noninteractive_invocation",
+    "cmd_noninteractive_bare",
+    "cmd_headless_bare",
+    "dispatch_bare_invocation",
+})
+
+
+def _need(*names: str) -> None:
+    ns = globals()
+    pkg = __package__ or "agent_worktrees"
+    for name in names:
+        if name in ns:
+            continue
+        mod_target = _LAZY_MODULES.get(name)
+        if mod_target is not None:
+            ns[name] = importlib.import_module(mod_target, pkg)
+        elif name in _LAZY_MLC_ATTRS:
+            mlc = ns.get("_mlc")
+            if mlc is None:
+                mlc = importlib.import_module(".manager_launch_cli", pkg)
+                ns["_mlc"] = mlc
+            ns[name] = getattr(mlc, name)
+
+
+def __getattr__(name: str) -> Any:
+    if name.startswith("__") and name.endswith("__"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if name in _LAZY_MODULES or name in _LAZY_MLC_ATTRS:
+        _need(name)
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_MODULES) | _LAZY_MLC_ATTRS)
+
 from .invocation_project import (
     _anchor_for_project as _anchor_for_project,
     _cwd_is_inside_project as _cwd_is_inside_project,
@@ -87,6 +208,7 @@ def project_resolution_failure(argv: list[str], error: Exception) -> int:
         raise error
     from . import output
 
+    _need("cfg")
     cfg.set_active_project(None)
     output._json_output({
         "ok": False, "worktree": None,
@@ -195,6 +317,7 @@ def _caller_project_worktree(anchor: Path) -> Path | None:
         inside_project = cast(Callable[[Path], bool], invocation_project._cwd_is_inside_project)
         if not inside_project(anchor):
             return None
+        _need("git_ops")
         done = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
             capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL,
@@ -240,6 +363,7 @@ def _sibling_binstub_dirs(slug: str | None = None) -> list[Path]:
             seen.add(key)
             dirs.append(path)
 
+    _need("inst")
     _add(inst.local_bin())
     app = app_footprint.current()
     if app is not None:
@@ -253,6 +377,7 @@ def _sibling_binstub_dirs(slug: str | None = None) -> list[Path]:
                         _add(child / "bin")
             except OSError:
                 pass
+        _need("cfg")
         _add(cfg._home() / ".local" / "bin")
     return dirs
 
@@ -305,6 +430,8 @@ def _canonical_slug(tok: str) -> str | None:
     ``worktrees`` plural). Returns the canonical slug (matching the actual
     ``agent-<slug>`` binstub) or None. The caller still gates on the collision
     guard (a real worktrees verb is never passed here)."""
+    if not tok or tok.startswith("-"):
+        return None
     if tok in _CORE_SLUGS:
         return tok
     siblings = _core_helper("_installed_sibling_slugs", _installed_sibling_slugs)()
@@ -357,6 +484,7 @@ def _path_stat_token(path: Path) -> str:
 
 
 def _sibling_capability_cache_path() -> Path:
+    _need("inst")
     return inst.install_dir() / "cache" / "sibling-capabilities.json"
 
 
@@ -408,6 +536,7 @@ def _resolve_launcher_runtime_root(resolved_stub: Path, stub_text: str) -> Path:
     parent_root = resolved_stub.parent.parent
     if (parent_root / "current-version").is_file() or (parent_root / "deploy-manifest.json").is_file():
         return parent_root
+    _need("cfg")
     return cfg._home() / ".agent-pull-requests"
 
 
@@ -672,6 +801,7 @@ def _is_registered_project(name: str) -> bool:
     any binstub or environment cooperation.
     """
     try:
+        _need("inst")
         if name in inst.read_projects_registry().get("projects", {}):
             return True
     except Exception:
@@ -707,6 +837,7 @@ def _reverse_lookup_project(anchor: Path) -> str | None:
     """Map an anchor checkout path back to its adopted project name, or ``None``."""
     from . import projects_registry, repos
 
+    _need("cfg", "git_ops", "inst")
     return projects_registry.project_for_anchor(
         anchor, read_projects=inst.read_projects_registry,
         read_repos=repos.read_registry, platform=cfg.detect_platform,
@@ -752,6 +883,7 @@ def cmd_help_unrouted(requested: str | None = None) -> int:
         print(f"  {title + ':':<22}{cmds}", file=out)
     print(file=out)
 
+    _need("inst", "sessions")
     try:
         projects = inst.read_projects_registry().get("projects", {})
     except Exception:
@@ -802,50 +934,6 @@ def cmd_help_unrouted(requested: str | None = None) -> int:
     return 1
 
 
-# See manager_launch_cli.py (extracted from this module to stay under its
-# own zero-headroom 1000-line cap, same move already made once before for
-# control_plane_providers.py): Worktree Manager/control-plane-provider
-# resolution, direct-launch fallback, and bare-invocation dispatch. Every
-# name below is re-exported so every existing ``front_door_cli.<name>``
-# caller (``__main__``'s flat re-export block, ``managed_mux_registry.py``,
-# tests) keeps working unchanged -- a pure file-boundary move.
-from . import manager_launch_cli as _mlc  # noqa: E402
-
-_WORKTREE_MANAGER_BIN = _mlc._WORKTREE_MANAGER_BIN
-_WORKTREE_MANAGER_MIN_PICKER_VERSION = _mlc._WORKTREE_MANAGER_MIN_PICKER_VERSION
-_WORKTREE_MANAGER_ENGINE_ARGV_ENV = _mlc._WORKTREE_MANAGER_ENGINE_ARGV_ENV
-_WORKTREE_MANAGER_ROOT_ENV = _mlc._WORKTREE_MANAGER_ROOT_ENV
-_CONTROL_PLANE_PROVIDER_ENV = _mlc._CONTROL_PLANE_PROVIDER_ENV
-_WORKTREE_MANAGER_REPO_URL = _mlc._WORKTREE_MANAGER_REPO_URL
-_WORKTREE_MANAGER_INSTALL_SH = _mlc._WORKTREE_MANAGER_INSTALL_SH
-_WORKTREE_MANAGER_INSTALL_PS1 = _mlc._WORKTREE_MANAGER_INSTALL_PS1
-_CONTROL_PLANE_PROVIDERS_DIR_ENV = _mlc._CONTROL_PLANE_PROVIDERS_DIR_ENV
-_ControlPlaneProviderManifest = _mlc._ControlPlaneProviderManifest
-_parse_comparable_version = _mlc._parse_comparable_version
-_control_plane_providers_dir = _mlc._control_plane_providers_dir
-_LeakedTestTmpPathManifestError = _mlc._LeakedTestTmpPathManifestError
-_parse_control_plane_provider_manifest = _mlc._parse_control_plane_provider_manifest
-_discover_control_plane_provider_manifests = _mlc._discover_control_plane_provider_manifests
-_select_control_plane_provider_manifest = _mlc._select_control_plane_provider_manifest
-_provider_command_display_name = _mlc._provider_command_display_name
-_worktree_manager_path = _mlc._worktree_manager_path
-_launch_probe_env = _mlc._launch_probe_env
-_probe_worktree_manager_version = _mlc._probe_worktree_manager_version
-_worktree_manager_health = _mlc._worktree_manager_health
-_usable_worktree_manager = _mlc._usable_worktree_manager
-_worktree_manager_root = _mlc._worktree_manager_root
-_current_version_slot = _mlc._current_version_slot
-_usable_worktree_manager_launcher_dir = _mlc._usable_worktree_manager_launcher_dir
-_agent_worktrees_launch_command = _mlc._agent_worktrees_launch_command
-_resolve_direct_launch_plan = _mlc._resolve_direct_launch_plan
-_wait_for_launch_child = _mlc._wait_for_launch_child
-_run_post_exit_for_direct_launch = _mlc._run_post_exit_for_direct_launch
-_run_direct_launch_fallback = _mlc._run_direct_launch_fallback
-_exec_worktree_manager = _mlc._exec_worktree_manager
-_bundled_picker_available = _mlc._bundled_picker_available
-cmd_manager_install_trigger = _mlc.cmd_manager_install_trigger
-_is_headless_project = _mlc._is_headless_project
-_is_noninteractive_invocation = _mlc._is_noninteractive_invocation
-cmd_noninteractive_bare = _mlc.cmd_noninteractive_bare
-cmd_headless_bare = _mlc.cmd_headless_bare
-dispatch_bare_invocation = _mlc.dispatch_bare_invocation
+# manager_launch_cli compatibility re-exports are served lazily via __getattr__
+# (_LAZY_MLC_ATTRS above) so front-door routing never eagerly pulls in
+# manager_launch_cli / config / yaml on import.

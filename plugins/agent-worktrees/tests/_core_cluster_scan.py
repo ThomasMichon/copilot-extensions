@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Any
 
 SRC = Path(__file__).parent.parent / "src" / "agent_worktrees"
 MAIN_PATH = SRC / "__main__.py"
@@ -140,6 +141,12 @@ def classify_main_names(main_tree: ast.Module, func_start: int, func_end: int) -
         for n in names:
             cheap[n] = lineno
 
+    # Lazy compatibility exports resolved individually via __getattr__ without
+    # running _load_full_command_surface() are cluster-free ("cheap").
+    from agent_worktrees._main_lazy_exports import LAZY_NAMES as _lazy_names
+    for n in _lazy_names:
+        cheap.setdefault(n, 0)
+
     # Pass 2: names bound inside the deferred function -- only those NOT
     # already cheap (see the note above) count as heavy.
     if deferred_func_node is not None:
@@ -161,7 +168,7 @@ def classify_main_names(main_tree: ast.Module, func_start: int, func_end: int) -
     return cheap, heavy_owned, heavy_native
 
 
-def classify_all_modules() -> dict[str, dict[str, dict]]:
+def classify_all_modules() -> dict[str, dict[str, dict[str, Any]]]:
     """Classify every `_core()`-accessed attribute in every CLI submodule.
 
     Returns ``{module_name: {attr_name: {"class": "cheap"|"heavy_owned"|
@@ -174,11 +181,11 @@ def classify_all_modules() -> dict[str, dict[str, dict]]:
     func_start = func_end = -1
     for node in ast.walk(main_tree):
         if isinstance(node, ast.FunctionDef) and node.name == "_load_full_command_surface":
-            func_start, func_end = node.lineno, node.end_lineno
+            func_start, func_end = node.lineno, node.end_lineno or node.lineno
 
     cheap, heavy_owned, heavy_native = classify_main_names(main_tree, func_start, func_end)
 
-    results: dict[str, dict] = {}
+    results: dict[str, dict[str, dict[str, Any]]] = {}
     for path in sorted(SRC.glob("*.py")):
         if path.name == "__main__.py":
             continue
@@ -227,7 +234,7 @@ def compute_cluster_free_modules(candidate_modules: frozenset[str]) -> frozenset
     func_start = func_end = -1
     for node in ast.walk(main_tree):
         if isinstance(node, ast.FunctionDef) and node.name == "_load_full_command_surface":
-            func_start, func_end = node.lineno, node.end_lineno
+            func_start, func_end = node.lineno, node.end_lineno or node.lineno
     _cheap, heavy_owned, heavy_native = classify_main_names(main_tree, func_start, func_end)
     deferred_only_names = frozenset(heavy_owned.keys()) | frozenset(heavy_native)
     transitively_unsafe = find_transitively_unsafe_functions(deferred_only_names)
@@ -281,12 +288,12 @@ def find_transitively_unsafe_functions(deferred_only_names: frozenset[str]) -> d
     func_start = func_end = -1
     for node in ast.walk(main_tree):
         if isinstance(node, ast.FunctionDef) and node.name == "_load_full_command_surface":
-            func_start, func_end = node.lineno, node.end_lineno
+            func_start, func_end = node.lineno, node.end_lineno or node.lineno
 
     # Every __main__-native top-level function defined OUTSIDE the deferred
     # block, keyed by name, plus the set of bare Name loads and Call targets
     # (by name) each one's body contains.
-    native_funcs: dict[str, ast.FunctionDef] = {}
+    native_funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
     for node in main_tree.body:
         if (
             isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))

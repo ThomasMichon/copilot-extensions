@@ -1,0 +1,9 @@
+{
+  "comment": "Lazy-load heavyweight agent-worktrees __main__ and front_door_cli imports, guard __getattr__ against dunder probes, fast-reject unknown bare-word subcommands before full-cluster load, and decouple context_cli from the CLI cluster (#18038)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
