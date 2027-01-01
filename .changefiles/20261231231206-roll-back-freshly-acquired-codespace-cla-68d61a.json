@@ -1,0 +1,9 @@
+{
+  "comment": "Roll back freshly acquired CodeSpace claims on pre-remote connect failure and allow verified same-holder L2 alias continuation with normalized worktree path matching",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}

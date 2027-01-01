@@ -367,6 +367,26 @@ def _ensure_agent_bridge_plugin(name: str) -> None:
         )
 
 
+def _claim_or_exit_code_with_receipt(
+    args: argparse.Namespace, *, launch_policy: bool = True,
+) -> tuple[int | None, str | None, Any]:
+    """Claim a CodeSpace for ``copilot`` and return ``(exit_code, holder_ref, receipt)``."""
+    from .claim_admission import acquire_connect_claim
+    from .launch_policy import refused_exit_code
+
+    # The host's launch policy first, before any claim is taken or touched.
+    refused = refused_exit_code(args.name) if launch_policy else None
+    if refused is not None:
+        return refused, None, None
+    return acquire_connect_claim(
+        args.name,
+        force=bool(getattr(args, "force_claim", False)),
+        effort=getattr(args, "effort", None),
+        busy_exit=_BUSY_EXIT,
+        coordination_exit=_COORDINATION_EXIT,
+    )
+
+
 def claim_or_exit_code(args: argparse.Namespace, *, launch_policy: bool = True) -> int | None:
     """Enforce the exclusive, worktree-keyed CodeSpace claim for a connect.
 
@@ -377,52 +397,11 @@ def claim_or_exit_code(args: argparse.Namespace, *, launch_policy: bool = True) 
     is for a rejoin of a running worker, which launches nothing; its caller
     asks the policy itself should the rejoin create a session after all.
     """
-    from . import consumer_telemetry as ct
-    from .lease import ClaimConflict, CoordinationRejected, claim_for_connect
-    from .launch_policy import refused_exit_code
-    from ._peer_launch import ContextRefused
+    claim_rc, _, _ = _claim_or_exit_code_with_receipt(args, launch_policy=launch_policy)
+    return claim_rc
 
-    # The host's launch policy first, before any claim is taken or touched.
-    refused = refused_exit_code(args.name) if launch_policy else None
-    if refused is not None:
-        return refused
-    started = ct.clock()
-    forced = bool(getattr(args, "force_claim", False))
-    try:
-        claim_for_connect(
-            args.name,
-            force=forced,
-            effort=getattr(args, "effort", None),
-        )
-    except ClaimConflict as exc:
-        ct.note("claim", "failure", "claim_busy", started=started)
-        print(
-            f"[BUSY] {exc}\n"
-            f"       A CodeSpace is fronted by a single bridge, so a second "
-            f"worktree cannot drive it concurrently. Options:\n"
-            f"       - let the owner finish, or dispatch to a different "
-            f"CodeSpace; or\n"
-            f"       - take over with --force-claim (evicts the current "
-            f"owner's claim -- its in-flight work may be disrupted).",
-            file=sys.stderr,
-        )
-        return _BUSY_EXIT
-    except (CoordinationRejected, ContextRefused) as exc:
-        ct.note("claim", "failure",
-                "lease_conflict" if isinstance(exc, CoordinationRejected) else "other",
-                started=started)
-        print(
-            f"[BLOCKED] CodeSpace claim requires durable coordination: {exc}",
-            file=sys.stderr,
-        )
-        return _COORDINATION_EXIT
-    except RuntimeError as exc:
-        # Never let a claim-bookkeeping error block a connect.
-        ct.note("claim", "failure", "other", started=started)
-        print(f"[WARN] CodeSpace claim skipped: {exc}", file=sys.stderr)
-        return None
-    ct.note("claim", "success", "force_claimed" if forced else "none", started=started)
-    return None
+
+_DEFAULT_CLAIM_OR_EXIT_CODE = claim_or_exit_code
 
 
 def github_credential_preflight(name: str) -> GithubCredentialPreflight:
@@ -561,7 +540,14 @@ def cmd_copilot(
     except (RuntimeError, OSError) as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
         return 1
-    claim_rc = claim_or_exit_code(args)
+    from . import claim_admission as _claim_adm
+
+    claim_holder_ref = None
+    claim_receipt = None
+    if claim_or_exit_code is _DEFAULT_CLAIM_OR_EXIT_CODE:
+        claim_rc, claim_holder_ref, claim_receipt = _claim_or_exit_code_with_receipt(args)
+    else:
+        claim_rc = claim_or_exit_code(args)
     if claim_rc is not None:
         return claim_rc
 
@@ -571,11 +557,20 @@ def cmd_copilot(
     try:
         target_lock.acquire(force=getattr(args, "force", False))
     except TargetBusyError as busy:
+        _claim_adm.rollback_fresh_connect_claim(args.name, claim_receipt, claim_holder_ref)
         print(busy.user_message(), file=sys.stderr)
         return _BUSY_EXIT
+    except BaseException:
+        _claim_adm.rollback_fresh_connect_claim(args.name, claim_receipt, claim_holder_ref)
+        raise
 
     try:
-        return _cmd_copilot_connect(args, interactive_ssh=interactive_ssh)
+        return _cmd_copilot_connect(
+            args,
+            interactive_ssh=interactive_ssh,
+            claim_receipt=claim_receipt,
+            claim_holder_ref=claim_holder_ref,
+        )
     finally:
         target_lock.release()
 
@@ -584,17 +579,21 @@ def _cmd_copilot_connect(
     args: argparse.Namespace,
     *,
     interactive_ssh: Callable[..., int],
+    claim_receipt: Any = None,
+    claim_holder_ref: str | None = None,
 ) -> int:
     """The actual reserve/connect/release body of ``cmd_copilot``, run only
     once both the worktree claim and the same-machine target lock are held.
     Split out purely so ``cmd_copilot`` itself can wrap it in a
     ``try/finally`` releasing ``target_lock`` regardless of outcome.
     """
+    from . import claim_admission as _claim_adm
     from .copilot_detach import read_seed
 
     try:
         seed = read_seed(args)
     except (OSError, ValueError) as exc:
+        _claim_adm.rollback_fresh_connect_claim(args.name, claim_receipt, claim_holder_ref)
         print(f"[FAIL] {exc}", file=sys.stderr)
         return 2
 
