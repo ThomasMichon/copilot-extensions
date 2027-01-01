@@ -671,3 +671,99 @@ async def test_core_v2_provider_only_container_derives_pinned_state_command_for_
     assert await legacy_venue._transport.reconnect_allowed() is True
     assert seen_commands[0] == ["agent-containers", "session-host-state", "odsp-web-1"]
     assert seen_commands[1][1] == "session-host-ssh"
+
+
+@pytest.mark.asyncio
+async def test_healthy_15s_polling_reuses_ssh_activity_and_invalidates_on_transport_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    cfg_file = tmp_path / "odsp-web-1.config"
+    cfg_file.write_text("Host " + _ALIAS_A + "\n    Port 55555\n", encoding="utf-8")
+    now = [1000.0]
+    provider_calls: list[list[str]] = []
+
+    async def fake_provider(command: list[str], *, timeout: float) -> tuple[int, bytes, bytes]:
+        provider_calls.append(command)
+        return 0, _ssh_reply(str(cfg_file)), b""
+
+    monkeypatch.setattr(container_transport, "_run_provider", fake_provider)
+    monkeypatch.setattr("agent_bridge.session_host.container_transport.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("agent_bridge.session_host.endpoints.time.monotonic", lambda: now[0])
+
+    # 1. Transport-backed 15s polling reuses successful SSH activity with 0 extra
+    # provider calls across 5 ticks (75s > 60s TTL), then refreshes on exit 255.
+    exec_rcs = [0, 0, 0, 0, 0, 255, 0]
+
+    class _SeqManager(_FakeManager):
+        async def exec_command(
+            self, name: str, command: str, *, timeout: float = 60.0, input_bytes: bytes | None = None,
+        ) -> Any:
+            return SimpleNamespace(exit_code=exec_rcs.pop(0), stdout="OK", stderr="")
+
+    transport = ContainerTransport(
+        "odsp-web-1",
+        {
+            "host_alias": _ALIAS_A,
+            "user": "vscode",
+            "identity_file": "C:/ssh/id_ed25519",
+            "config_file": str(cfg_file),
+            "proxy_command": None,
+        },
+        state_command=["agent-containers", "session-host-state", "odsp-web-1"],
+        expected_instance=_CID_A,
+        manager=cast(ConnectionManager, _SeqManager()),
+        refresh_ssh=True,
+    )
+    for _ in range(5):
+        rc, _out, _err = await transport.run("ping")
+        assert rc == 0
+        now[0] += 15.0
+    assert len(provider_calls) == 1
+
+    # SSH transport failure (exit 255) invalidates the cache so the next call refreshes.
+    rc_fail, _out, _err = await transport.run("ping")
+    assert rc_fail == 255
+    assert len(provider_calls) == 1
+    rc_after, _out, _err = await transport.run("ping")
+    assert rc_after == 0
+    assert len(provider_calls) == 2
+
+    # 2. Endpoint serving probe factory reuses successful SSH probes across 15s
+    # monitor ticks with 1 initial refresh, and forces one refresh+retry on exit 255.
+    provider_calls.clear()
+    probe_rcs = [0, 0, 0, 0, 255, 0]
+
+    class _FakeProbeProc:
+        def __init__(self, rc: int) -> None:
+            self.returncode = rc
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return (b"OK\n" if self.returncode == 0 else b""), b""
+
+    async def fake_probe_ssh(*argv: str, config: SSHConfig, **kwargs: Any) -> _FakeProbeProc:
+        return _FakeProbeProc(probe_rcs.pop(0))
+
+    monkeypatch.setattr(endpoints, "create_ssh_subprocess", fake_probe_ssh)
+    endpoint = {
+        "kind": "container",
+        "container": "odsp-web-1",
+        "expected_instance": _CID_A,
+        "state_command": ["agent-containers", "session-host-state", "odsp-web-1"],
+        "ssh": {
+            "host_alias": _ALIAS_A,
+            "user": "vscode",
+            "identity_file": "C:/ssh/id_ed25519",
+            "config_file": str(cfg_file),
+            "proxy_command": None,
+        },
+    }
+    probe = endpoints.endpoint_serving_probe_factory(endpoint, fail_open=False)(9857)
+    for _ in range(4):
+        assert await probe() is True
+        now[0] += 15.0
+    assert len(provider_calls) == 1
+
+    # Simulated broker exit mid-window (exit 255) invalidates warm cache, refreshes
+    # once via session-host-ssh, and succeeds on the single idempotent retry.
+    assert await probe() is True
+    assert len(provider_calls) == 2

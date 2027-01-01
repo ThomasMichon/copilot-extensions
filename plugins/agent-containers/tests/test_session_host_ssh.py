@@ -127,9 +127,16 @@ def test_refresh_ssh_config_renews_port_without_reprojecting_keys(
     def fail_if_called(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("fast broker refresh must not re-run key projection")
 
+    sshd_checks: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> Any:
+        sshd_checks.append(args)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
     monkeypatch.setattr(transport, "_SSH_DIR", tmp_path)
     monkeypatch.setattr(transport, "_ensure_host_key", fail_if_called)
     monkeypatch.setattr(transport, "_install_authorized_key", fail_if_called)
+    monkeypatch.setattr(transport, "_run", fake_run)
     monkeypatch.setattr(transport, "_is_windows", lambda: True)
     monkeypatch.setattr(docker_proxy, "ensure_broker", fake_broker)
 
@@ -142,6 +149,10 @@ def test_refresh_ssh_config_renews_port_without_reprojecting_keys(
     )
 
     assert seen_broker == [(_CID_A, _CID_A, tmp_path / f"{_CID_A}.proxy.json")]
+    # Restores ephemeral /run/sshd after a container restart without re-projecting keys.
+    assert len(sshd_checks) == 1
+    assert sshd_checks[0][:5] == ["docker", "exec", "-u", "root", _CID_A]
+    assert "/run/sshd" in sshd_checks[0][-1]
     assert config.host_alias == alias
     assert config.config_file == str(config_path)
     assert config.proxy_command is None
@@ -336,6 +347,11 @@ def test_windows_broker_startup_serializes_by_immutable_container_id(
 
     monkeypatch.setattr(transport, "_SSH_DIR", tmp_path)
     monkeypatch.setattr(transport, "_prepare_lock", tracking_lock)
+    monkeypatch.setattr(
+        transport,
+        "_run",
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
     monkeypatch.setattr(transport, "_is_windows", lambda: True)
     monkeypatch.setattr(docker_proxy, "ensure_broker", lambda *args: 54321)
 
@@ -346,3 +362,34 @@ def test_windows_broker_startup_serializes_by_immutable_container_id(
         expected_host_alias=f"agent-container-repo-1-{_CID_A[:12]}",
     )
     assert f"__broker-{_CID_A}__" in locks_held
+
+
+def test_refresh_ssh_config_fails_closed_when_sshd_runtime_dir_cannot_be_restored(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    (tmp_path / "id_ed25519").write_text("dummy", encoding="utf-8")
+    (tmp_path / "repo-1.config").write_text("Host x\n", encoding="utf-8")
+    broker_called = False
+
+    def fail_broker(*args: Any) -> int:
+        nonlocal broker_called
+        broker_called = True
+        return 54321
+
+    monkeypatch.setattr(transport, "_SSH_DIR", tmp_path)
+    monkeypatch.setattr(
+        transport,
+        "_run",
+        lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr="sshd missing"),
+    )
+    monkeypatch.setattr(transport, "_is_windows", lambda: True)
+    monkeypatch.setattr(docker_proxy, "ensure_broker", fail_broker)
+
+    with pytest.raises(RuntimeError, match="could not restore /run/sshd"):
+        transport.refresh_ssh_config(
+            _CID_A,
+            _CID_A,
+            "vscode",
+            expected_host_alias=f"agent-container-repo-1-{_CID_A[:12]}",
+        )
+    assert broker_called is False

@@ -540,6 +540,9 @@ def relay_forwards_from_endpoint(
     )
 
 
+_CONTAINER_PROBE_FRESH_TTL = 60.0
+
+
 def endpoint_serving_probe_factory(
     endpoint: dict[str, Any],
     *,
@@ -580,22 +583,11 @@ def endpoint_serving_probe_factory(
 
     def _for_port(relay_port: int) -> Callable[[], Awaitable[bool]]:
         probe = build_relay_ping_probe_command(relay_port)
+        is_container = endpoint.get("kind") == "container"
 
-        async def _round_trip() -> bool:
+        async def _exec_probe(probe_config: SSHConfig) -> tuple[int | None, bytes]:
             proc = None
             try:
-                if endpoint.get("kind") == "container":
-                    now = time.monotonic()
-                    if container_cache and (now - container_cache[0][0]) < 10.0:
-                        probe_config = container_cache[0][1]
-                    else:
-                        probe_config = await enrich_endpoint_ssh_config(
-                            container_cache[0][1] if container_cache else base_config,
-                            endpoint,
-                        )
-                        container_cache[:] = [(time.monotonic(), probe_config)]
-                else:
-                    probe_config = await enrich_endpoint_ssh_config(base_config, endpoint)
                 argv = build_remote_exec_args(
                     probe_config, wrap_login_shell(probe), connect_timeout=timeout,
                 )
@@ -608,7 +600,8 @@ def endpoint_serving_probe_factory(
                     **redaction_kwargs(redact),
                 )
                 out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            except BaseException as exc:
+                return proc.returncode, out or b""
+            except BaseException:
                 if proc is not None:
                     # Under the policy the cleanup task's body leaves value-free,
                     # so what it stores (and asyncio may report at shutdown) is
@@ -627,10 +620,61 @@ def endpoint_serving_probe_factory(
                             log.warning("SSH probe cleanup failed (%s)", describe(cleanup_exc))
                         else:
                             log.warning("SSH probe cleanup failed", exc_info=True)
-                if fail_open and isinstance(exc, Exception):
+                raise
+
+        async def _round_trip() -> bool:
+            used_warm_cache = False
+            try:
+                if is_container:
+                    now = time.monotonic()
+                    if container_cache and (now - container_cache[0][0]) < _CONTAINER_PROBE_FRESH_TTL:
+                        probe_config = container_cache[0][1]
+                        used_warm_cache = True
+                    else:
+                        probe_config = await enrich_endpoint_ssh_config(
+                            container_cache[0][1] if container_cache else base_config,
+                            endpoint,
+                        )
+                        container_cache[:] = [(time.monotonic(), probe_config)]
+                else:
+                    probe_config = await enrich_endpoint_ssh_config(base_config, endpoint)
+                rc, out = await _exec_probe(probe_config)
+                if is_container:
+                    if rc == SSH_TRANSPORT_FAILURE_EXIT:
+                        container_cache.clear()
+                        if used_warm_cache:
+                            probe_config = await enrich_endpoint_ssh_config(base_config, endpoint)
+                            container_cache[:] = [(time.monotonic(), probe_config)]
+                            rc, out = await _exec_probe(probe_config)
+                            if rc == SSH_TRANSPORT_FAILURE_EXIT:
+                                container_cache.clear()
+                            else:
+                                container_cache[:] = [(time.monotonic(), probe_config)]
+                    else:
+                        # Successful SSH traffic keeps the Windows broker alive.
+                        container_cache[:] = [(time.monotonic(), probe_config)]
+            except Exception:
+                if is_container:
+                    container_cache.clear()
+                    if used_warm_cache:
+                        try:
+                            probe_config = await enrich_endpoint_ssh_config(base_config, endpoint)
+                            container_cache[:] = [(time.monotonic(), probe_config)]
+                            rc, out = await _exec_probe(probe_config)
+                            if rc == SSH_TRANSPORT_FAILURE_EXIT:
+                                container_cache.clear()
+                            else:
+                                container_cache[:] = [(time.monotonic(), probe_config)]
+                            return _probe_result(rc, out, fail_open=fail_open)
+                        except Exception:
+                            container_cache.clear()
+                            if fail_open:
+                                return True
+                            raise
+                if fail_open:
                     return True
                 raise
-            return _probe_result(proc.returncode, out or b"", fail_open=fail_open)
+            return _probe_result(rc, out, fail_open=fail_open)
 
         async def _probe() -> bool:
             return await redacted_call(redact, "relay probe", _round_trip())

@@ -346,6 +346,10 @@ async def cleanup_container_session_host(
     return True
 
 
+_CONTAINER_ROUTE_FRESH_TTL = 60.0
+_SSH_TRANSPORT_FAILURE_EXIT = 255
+
+
 class ContainerTransport:
     """OpenSSH transport into one trusted local dev container."""
 
@@ -363,7 +367,7 @@ class ContainerTransport:
         expected_instance: str | None = None,
         refresh_ssh: bool = False,
         initially_fresh: bool = False,
-        route_fresh_ttl: float = 10.0,
+        route_fresh_ttl: float = _CONTAINER_ROUTE_FRESH_TTL,
     ) -> None:
         self._name = name
         self._config = _ssh_config(ssh)
@@ -451,13 +455,22 @@ class ContainerTransport:
         input_bytes: bytes | None = None,
     ) -> tuple[int, str, str]:
         await self.ensure_route()
-        await self._ensure()
-        result = await self._manager.exec_command(
-            f"container:{self._name}",
-            command,
-            timeout=timeout,
-            input_bytes=input_bytes,
-        )
+        try:
+            await self._ensure()
+            result = await self._manager.exec_command(
+                f"container:{self._name}",
+                command,
+                timeout=timeout,
+                input_bytes=input_bytes,
+            )
+        except Exception:
+            self._route_verified_at = None
+            raise
+        if result.exit_code == _SSH_TRANSPORT_FAILURE_EXIT:
+            self._route_verified_at = None
+        elif self._refresh_ssh and needs_container_ssh_refresh(self._config):
+            # Successful SSH traffic resets the Windows broker's idle timer.
+            self._route_verified_at = time.monotonic()
         return result.exit_code, result.stdout, result.stderr
 
     async def path_exists(self, remote_path: str) -> bool:

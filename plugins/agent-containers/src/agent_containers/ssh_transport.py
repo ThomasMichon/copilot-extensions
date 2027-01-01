@@ -207,6 +207,26 @@ def _container_id(container: str) -> str:
     return container_id.lower()
 
 
+def _ensure_sshd_runtime_dir(exec_target: str) -> None:
+    """Restore ephemeral /run/sshd after a container restart without re-projecting keys."""
+    ready = _run([
+        "docker", "exec", "-u", "root", exec_target,
+        "sh", "-c",
+        "test -d /run/sshd || "
+        "{ test -x /usr/sbin/sshd && install -d -m 755 /run/sshd && /usr/sbin/sshd -t; }",
+    ])
+    if ready.returncode != 0:
+        detail = (
+            ready.stderr.strip()
+            or ready.stdout.strip()
+            or f"exit {ready.returncode}"
+        )
+        raise RuntimeError(
+            f"Trusted container '{exec_target}' is not SSH-ready; "
+            f"could not restore /run/sshd: {detail}"
+        )
+
+
 def _install_authorized_key(container: str, user: str, public_key: str) -> None:
     """Idempotently authorize the machine-local key for the configured user."""
     probe = _run([
@@ -481,6 +501,8 @@ def refresh_ssh_config(
         if not private_key.is_file() or not config_file.is_file():
             private_key, public_key = _ensure_host_key()
             _install_authorized_key(exec_target, user, public_key)
+        else:
+            _ensure_sshd_runtime_dir(exec_target)
         return _write_ssh_config(
             exec_target=exec_target,
             container_id=normalized_id,
