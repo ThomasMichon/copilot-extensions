@@ -28,6 +28,10 @@ if TYPE_CHECKING:
 log = logging.getLogger("agent-bridge.core-v2.resume")
 
 
+def dormant_startup_session(record: CoreV2SessionRecord) -> bool:
+    return record.state is SessionState.STOPPED and not record.background_recovery_enabled
+
+
 async def reattach_startup_v2(
     facade: CoreV2SessionFacade, *, remaining: Callable[[], float], claim_hosts: bool,
     recover_exact_ends: bool,
@@ -48,14 +52,16 @@ async def reattach_startup_v2(
         startup_receipt_sessions(facade, records, timeout=remaining()),
     )
     dormant_receipts: set[str] = facade.__dict__.setdefault("_dormant_startup_receipts", set())
+    if receipt_sessions is None:
+        dormant_receipts.update(record.session_id for record in records if dormant_startup_session(record))
+        receipt_sessions = set()
     dormant_receipts.update(receipt_sessions)
     if preparations is None:
         record_v2_reattach_outcomes(facade, {}, [(record.session_id, False) for record in records])
         return 0
     eligible_states: dict[str, SessionState] = {}
 
-    def dormant(record: CoreV2SessionRecord) -> bool:
-        return record.state is SessionState.STOPPED and not record.background_recovery_enabled
+    dormant = dormant_startup_session
 
     def current(sid: str) -> CoreV2SessionRecord | None:
         if (
@@ -194,12 +200,12 @@ async def startup_end_candidates(
 
 async def startup_receipt_sessions(
     facade: CoreV2SessionFacade, records: list[CoreV2SessionRecord], *, timeout: float,
-) -> set[str]:
-    dormant = [
-        rec.session_id for rec in records if rec.state is SessionState.STOPPED and not rec.background_recovery_enabled
-    ]
-    if not dormant or timeout <= 0.0:
+) -> set[str] | None:
+    dormant = [rec.session_id for rec in records if dormant_startup_session(rec)]
+    if not dormant:
         return set()
+    if timeout <= 0.0:
+        return None
 
     def pending() -> set[str]:
         registry = facade._registry
@@ -216,7 +222,7 @@ async def startup_receipt_sessions(
         return await asyncio.wait_for(coordinator._run_store(pending), timeout)
     except Exception:
         log.warning("Dormant receipt census deferred at startup", exc_info=True)
-        return set()
+        return None
 
 
 @contextlib.asynccontextmanager
@@ -361,25 +367,37 @@ async def reconcile_startup_receipts(
 async def retry_dormant_startup_receipts(facade: CoreV2SessionFacade, *, timeout: float = .25) -> None:
     """Settle deferred startup receipts without giving dormant sessions an attach path."""
     pending: set[str] = facade.__dict__.get("_dormant_startup_receipts", set())
+    if not pending:
+        return
+    debt: dict[str, tuple[float, str, str | None]] = facade.__dict__.get("_startup_receipt_debt", {})
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-
-    async def retry(sid: str) -> None:
+    candidates: dict[str, tuple[CoreV2SessionRecord, int]] = {}
+    for sid in tuple(pending):
         record = facade._registry.get(sid)
-        seq = facade._stop_seqs().get(sid, 0)
+        if record is None or not dormant_startup_session(record) or debt.get(sid) != _receipt_incarnation(record):
+            pending.discard(sid)
+        else:
+            candidates[sid] = record, facade._stop_seqs().get(sid, 0)
+    receipt_sessions = await startup_receipt_sessions(
+        facade, [record for record, _ in candidates.values()], timeout=deadline - loop.time(),
+    )
+    if receipt_sessions is None:
+        return
+    pending.difference_update(candidates.keys() - receipt_sessions)
+
+    async def retry(record: CoreV2SessionRecord, seq: int) -> None:
+        sid = record.session_id
 
         def current() -> bool:
             fresh = facade._registry.get(sid)
             return (
-                record is not None and fresh is not None and _receipt_incarnation(fresh) == _receipt_incarnation(record)
-                and fresh.state is SessionState.STOPPED and not fresh.background_recovery_enabled
+                fresh is not None and _receipt_incarnation(fresh) == _receipt_incarnation(record)
+                and dormant_startup_session(fresh)
                 and facade._stop_seqs().get(sid, 0) == seq and not facade._is_stopping(sid)
                 and not facade._is_starting(sid) and not facade._is_draining()
             )
 
-        if record is None or record.state is not SessionState.STOPPED or record.background_recovery_enabled:
-            pending.discard(sid)
-            return
         if not current() or facade._turn_lock_for(sid).locked():
             return
         async with reattach_admission(facade, record, timeout=deadline - loop.time()) as allowed:
@@ -388,8 +406,10 @@ async def retry_dormant_startup_receipts(facade: CoreV2SessionFacade, *, timeout
             ):
                 pending.discard(sid)
 
-    if pending:
-        await asyncio.gather(*(retry(sid) for sid in tuple(pending)), return_exceptions=True)
+    await asyncio.gather(
+        *(retry(*candidates[sid]) for sid in receipt_sessions),
+        return_exceptions=True,
+    )
 
 
 async def wait_startup_end_record(

@@ -3642,10 +3642,10 @@ async def test_absent_startup_reattach_rolls_back_unbound_local_placement(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry_later", [False, True])
+@pytest.mark.parametrize("defer_at", ["none", "turn-lock", "census"])
 async def test_startup_marks_dispatched_turn_unknown_without_resuming_dormant_session(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_later: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defer_at: str,
 ) -> None:
     transport = _FakeTransport()
     before, db = reopen_facade(transport)
@@ -3667,11 +3667,26 @@ async def test_startup_marks_dispatched_turn_unknown_without_resuming_dormant_se
         restore = Mock()
         monkeypatch.setattr(after.engine._reconciler, "_attach_fn", attach)
         monkeypatch.setattr(after, "_restore_progress_from_events", restore)
-        if retry_later:
+        if defer_at == "turn-lock":
             async with after._turn_lock_for(sid):
                 assert await after.reattach_session_hosts() == 0
                 assert after._registry.list_turns_by_status(sid, "dispatched")
                 assert after.heartbeat_work_pending()
+            await after.refresh_host_reapable()
+        elif defer_at == "census":
+            coordinator = after.engine._coordinator
+            run_store = coordinator._run_store
+
+            async def census_busy(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+                if fn.__qualname__ == "startup_receipt_sessions.<locals>.pending":
+                    raise sqlite3.OperationalError("fixture: dormant census busy")
+                return await run_store(fn, *args, **kwargs)
+
+            with monkeypatch.context() as census:
+                census.setattr(coordinator, "_run_store", census_busy)
+                assert await after.reattach_session_hosts() == 0
+            assert after._registry.list_turns_by_status(sid, "dispatched")
+            assert after.heartbeat_work_pending()
             await after.refresh_host_reapable()
         else:
             assert await after.reattach_session_hosts() == 0
