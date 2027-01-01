@@ -1144,3 +1144,135 @@ def test_additive_policy_preserves_incumbent_fingerprints_and_refuses_widening(t
     assert (keys_dir / "fleet-bridge.pem").is_file()
     assert (keys_dir / "bridge-caller.pem").is_file()
     assert (keys_dir / "spoke-example1.pem").is_file()
+
+
+def test_import_orders_buffered_prestart_close_single_chunk_abort_and_fairness() -> None:
+    import subprocess
+    import sys
+
+    # 1. Both import orders (gateway_policy_update first, gateway_bootstrap first) succeed cleanly.
+    for stmt in (
+        "import fleet_manager.gateway_policy_update, fleet_manager.gateway_bootstrap",
+        "import fleet_manager.gateway_bootstrap, fleet_manager.gateway_policy_update",
+    ):
+        proc = subprocess.run([sys.executable, "-c", stmt], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+    async def scenario() -> None:
+        # 2. Buffered ws_open + ws_close(1001) before task starts retires active_ws cleanly.
+        from fleet_manager.gateway_service_handler import CallerContext
+
+        async def _dummy_http(req: ServiceRequest) -> ServiceResponse:
+            return ServiceResponse(200)
+
+        async def _dummy_ws(sess: WebSocketSession) -> None:
+            await sess.accept()
+
+        conn = ServiceConnector(
+            slot="bridge",
+            gateway_origin="https://127.0.0.1:8443",
+            proof_key=object(),
+            handler=HandlerBinding("f", "g", _dummy_http, websocket_handle=_dummy_ws),
+            machine_principal="fleet-bridge",
+            machine_audience="https://127.0.0.1:8443",
+        )
+
+        class _NoopSocket:
+            async def send_str(self, raw: str) -> None:
+                return
+
+            async def close(self, *, code: int = 1000, message: bytes = b"") -> bool:
+                return True
+
+        conn._channel_writer = ws_mod.ChannelWriter(_NoopSocket())
+        conn._ws_budget = ReassemblyBudget()
+        cid = "d" * 48
+        conn._dispatch_ws_frame(
+            "ws_open",
+            cid,
+            {
+                "type": "ws_open",
+                "id": cid,
+                "target": "/ws",
+                "headers": {},
+                "context": {
+                    "fleet": "f",
+                    "gateway": "g",
+                    "slot": "bridge",
+                    "principal": "p",
+                    "expires_at": int(time.time()) + 60,
+                },
+            },
+        )
+        # Immediately deliver abortive ws_close BEFORE yielding to the event loop.
+        conn._dispatch_ws_frame(
+            "ws_close", cid, {"type": "ws_close", "id": cid, "code": 1001, "reason": "gone"},
+        )
+        await asyncio.sleep(0.02)
+        assert cid not in conn.active_ws
+        assert cid in conn.retired_ws
+        await conn._channel_writer.close()
+
+        # 3. Single-chunk and empty-message queued send timeout invokes on_partial_abort.
+        block_send = asyncio.Event()
+
+        class _BlockedSocket:
+            async def send_str(self, raw: str) -> None:
+                await block_send.wait()
+
+            async def close(self, *, code: int = 1000, message: bytes = b"") -> bool:
+                return True
+
+        for payload in (b"", b"small-single-chunk"):
+            aborted = False
+
+            def _mark_aborted() -> None:
+                nonlocal aborted
+                aborted = True
+
+            bw = ws_mod.ChannelWriter(_BlockedSocket())
+            # Occupy pump with one high-priority frame so the queued low frame times out.
+            h_task = asyncio.create_task(bw.send({"type": "h"}, high_priority=True))
+            await asyncio.sleep(0.01)
+            flow = ws_mod.WindowFlow()
+            with pytest.raises(TransportError, match="ws-stalled"):
+                await ws_mod.send_chunked_ws_message(
+                    bw,
+                    "e" * 48,
+                    flow,
+                    "text",
+                    payload,
+                    on_partial_abort=_mark_aborted,
+                    stall_timeout=0.05,
+                )
+            assert aborted
+            block_send.set()
+            await h_task
+            await bw.close()
+            block_send.clear()
+
+        # 4. Weighted fairness: sustained high-priority frames still drain low-priority ws_data.
+        emitted: list[str] = []
+
+        class _RecordSocket:
+            async def send_str(self, raw: str) -> None:
+                emitted.append(json.loads(raw)["type"])
+                await asyncio.sleep(0)
+
+            async def close(self, *, code: int = 1000, message: bytes = b"") -> bool:
+                return True
+
+        rw = ws_mod.ChannelWriter(_RecordSocket())
+        tasks = [
+            asyncio.create_task(rw.send({"type": f"h{i}"}, high_priority=True))
+            for i in range(12)
+        ]
+        low_task = asyncio.create_task(rw.send({"type": "ws_data"}, high_priority=False))
+        await asyncio.gather(*tasks, low_task)
+        assert "ws_data" in emitted
+        # Low-priority frame ran before all 12 high frames finished (HIGH_BURST_BEFORE_LOW == 8).
+        assert emitted.index("ws_data") <= 9
+        await rw.close()
+        del CallerContext
+
+    asyncio.run(scenario())

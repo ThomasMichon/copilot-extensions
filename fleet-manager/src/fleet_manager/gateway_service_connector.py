@@ -428,6 +428,11 @@ class ServiceConnector:
 
             task = asyncio.create_task(_runner())
             self.active_ws[correlation] = (ws_session, task)
+
+            def _retire_on_done(_task: asyncio.Task[None]) -> None:
+                self._retire_ws(correlation, ws_session)
+
+            task.add_done_callback(_retire_on_done)
             return
         entry = self.active_ws.get(correlation)
         if entry is None:

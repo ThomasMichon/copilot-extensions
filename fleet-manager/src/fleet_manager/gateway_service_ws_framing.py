@@ -372,25 +372,34 @@ async def send_chunked_ws_message(
     check(opcode in ("text", "binary"), "invalid-ws-opcode")
     check(len(payload) <= WS_MESSAGE_BYTES, "ws-message-limit")
     if not payload:
-        if before_chunk is not None:
-            before_chunk()
-        await flow.wait_credit(timeout=stall_timeout)
-        seq = flow.next_seq()
-        await writer.send(
-            {
-                "type": "ws_data",
-                "id": tunnel_id,
-                "seq": seq,
-                "opcode": opcode,
-                "data": "",
-                "fin": True,
-            },
-            high_priority=False,
-            timeout=stall_timeout,
-        )
+        seq_allocated = False
+        completed = False
+        try:
+            if before_chunk is not None:
+                before_chunk()
+            await flow.wait_credit(timeout=stall_timeout)
+            seq = flow.next_seq()
+            seq_allocated = True
+            await writer.send(
+                {
+                    "type": "ws_data",
+                    "id": tunnel_id,
+                    "seq": seq,
+                    "opcode": opcode,
+                    "data": "",
+                    "fin": True,
+                },
+                high_priority=False,
+                timeout=stall_timeout,
+            )
+            completed = True
+        except BaseException:
+            if seq_allocated and not completed and on_partial_abort is not None:
+                on_partial_abort()
+            raise
         return
     total = len(payload)
-    started_partial = False
+    seq_allocated = False
     completed = False
     try:
         for offset in range(0, total, CHUNK_BYTES):
@@ -399,9 +408,8 @@ async def send_chunked_ws_message(
             await flow.wait_credit(timeout=stall_timeout)
             chunk = payload[offset : offset + CHUNK_BYTES]
             seq = flow.next_seq()
+            seq_allocated = True
             fin = offset + CHUNK_BYTES >= total
-            if not fin:
-                started_partial = True
             await writer.send(
                 {
                     "type": "ws_data",
@@ -417,6 +425,6 @@ async def send_chunked_ws_message(
             if fin:
                 completed = True
     except BaseException:
-        if started_partial and not completed and on_partial_abort is not None:
+        if seq_allocated and not completed and on_partial_abort is not None:
             on_partial_abort()
         raise

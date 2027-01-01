@@ -2,32 +2,33 @@
 
 from __future__ import annotations
 
-import json
-import sys
-import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+import json
+import os
 from pathlib import Path
-from typing import Any
+import sys
+import threading
+import time
+from typing import TYPE_CHECKING, Any
 
-from .gateway_bootstrap import (
-    _PREFIX_RE,
-    METHODS,
-    POLICY_SCHEMA,
-    GatewaySlotTemplate,
-    _generate_p256_principal_key,
-    _write_private_file,
-)
 from .planning import PlanError, canonical, decode, identifier
 
-BRIDGE_SLOT_TEMPLATE = GatewaySlotTemplate(
-    name="bridge",
-    role="bridge",
-    principal="fleet-bridge",
-    prefix="/api/v1/bridge",
-    methods=("DELETE", "GET", "PATCH", "POST", "PUT"),
-    capabilities=("http", "websocket"),
-)
+if TYPE_CHECKING:
+    from .gateway_bootstrap import GatewaySlotTemplate
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _thread_lock_for(path: Path) -> threading.Lock:
+    key = os.path.abspath(path)
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
 
 
 @contextmanager
@@ -35,40 +36,40 @@ def _policy_update_lock(policy_path: Path) -> Iterator[None]:
     """Serialize read-modify-write policy updates across threads and processes."""
     lock_path = policy_path.with_name(f".{policy_path.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    stream = lock_path.open("a+b")
-    try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            stream.seek(0)
-            if lock_path.stat().st_size == 0:
-                stream.write(b"0")
-                stream.flush()
-            stream.seek(0)
-            while True:
-                try:
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
-                    break
-                except OSError:
-                    time.sleep(0.01)
-        else:
-            import fcntl
-
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+    with _thread_lock_for(lock_path):
+        stream = lock_path.open("a+b")
         try:
-            yield
-        finally:
             if sys.platform == "win32":
                 import msvcrt
 
+                if lock_path.stat().st_size == 0:
+                    stream.write(b"0")
+                    stream.flush()
                 stream.seek(0)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                while True:
+                    try:
+                        msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.01)
             else:
                 import fcntl
 
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-    finally:
-        stream.close()
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        finally:
+            stream.close()
 
 
 def add_slot_to_policy(
@@ -108,6 +109,14 @@ def _add_slot_to_policy_locked(
     dry_run: bool = False,
     now_epoch: int | None = None,
 ) -> dict[str, Any]:
+    from .gateway_bootstrap import (
+        _PREFIX_RE,
+        METHODS,
+        POLICY_SCHEMA,
+        _generate_p256_principal_key,
+        _write_private_file,
+    )
+
     try:
         from .gateway_service_context import parse_context
     except ImportError as exc:
