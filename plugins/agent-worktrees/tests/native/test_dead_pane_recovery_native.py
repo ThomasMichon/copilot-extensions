@@ -172,24 +172,49 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
         assert (dpr._tcp_exchange(live_port, live_key, "show-options -v remain-on-exit") or "").strip() == "on"
         assert (dpr._tcp_exchange(live_port, live_key, f"show-options -p -t {live_pane_id} -v remain-on-exit") or "").strip() != "off"
 
-        # (b) 2-PANE session (%1 dead, %2 live): server-side window_panes==1 guard refuses without retiring %1!
-        two_obs = _observe_private(two_sess)
+        # (b) 2-PANE session (%1 dead, %2 live): poll until 1 dead + 1 live, then verify server window_panes==1 refuses!
+        two_deadline = time.monotonic() + 15
+        two_obs = Observation("unknown")
+        while time.monotonic() < two_deadline:
+            two_obs = _observe_private(two_sess)
+            if len(two_obs.panes) == 2 and any(p.dead for p in two_obs.panes) and any(not p.dead for p in two_obs.panes):
+                break
+            time.sleep(0.15)
+        assert len(two_obs.panes) == 2 and any(p.dead for p in two_obs.panes), f"Expected 1 dead + 1 live; got {two_obs}"
         two_dead_pane = next(p.pane_id for p in two_obs.panes if p.dead)
         assert dpr._default_kill_pane(
             two_sess, two_dead_pane, expected_incarnation=two_obs.incarnation, namespace=ns,
         ) is False
         assert len(_observe_private(two_sess).panes) == 2
 
-        # (c) RENAMED session between probe and dispatch: server-side session_name guard refuses without retiring!
-        ren_obs = _observe_private(rename_sess)
+        # (c) RENAMED session AFTER identity probe & right BEFORE if-shell dispatch: server returns REFUSED!
+        ren_deadline = time.monotonic() + 15
+        ren_obs = Observation("unknown")
+        while time.monotonic() < ren_deadline:
+            ren_obs = _observe_private(rename_sess)
+            if ren_obs.status == "present" and len(ren_obs.panes) == 1 and ren_obs.panes[0].dead:
+                break
+            time.sleep(0.15)
+        assert ren_obs.status == "present" and len(ren_obs.panes) == 1 and ren_obs.panes[0].dead
         ren_pane = ren_obs.panes[0].pane_id
         ren_port, ren_key, ren_inc = owned_endpoints[-1][2], owned_endpoints[-1][3], owned_endpoints[-1][4]
-        dpr._tcp_exchange(ren_port, ren_key, f"rename-session {rename_sess}-moved", timeout=2.0)
-        owned_endpoints[-1] = (ns, f"{rename_sess}-moved", ren_port, ren_key, ren_inc)
+        server_refused: list[bool] = []
+
+        def _rename_right_before_dispatch() -> bool:
+            dpr._tcp_exchange(ren_port, ren_key, f"rename-session {rename_sess}-moved", timeout=2.0)
+            owned_endpoints[-1] = (ns, f"{rename_sess}-moved", ren_port, ren_key, ren_inc)
+            return True
+
+        def _record_server_refused() -> None:
+            server_refused.append(True)
+
         assert dpr._default_kill_pane(
             rename_sess, ren_pane, expected_incarnation=ren_inc, namespace=ns,
+            on_before_dispatch=_rename_right_before_dispatch,
+            on_confirmed_refused=_record_server_refused,
         ) is False
-        assert (dpr._tcp_exchange(ren_port, ren_key, "display-message -p '#{session_name}'") or "").strip() == f"{rename_sess}-moved"
+        assert server_refused == [True]
+        assert (dpr._tcp_exchange(ren_port, ren_key, "display-message -p '#{session_name}\t#{pane_dead}'") or "").strip() == f"{rename_sess}-moved\t1"
 
         refused_ok, refused_reason = dpr.retire_dead_psmux_session(
             live_id,

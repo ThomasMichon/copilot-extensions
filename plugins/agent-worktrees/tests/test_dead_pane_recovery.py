@@ -1463,15 +1463,19 @@ def test_round8_atomic_marker_generation_overlap_absent_cutoff_and_scoped_fenced
     assert early is None
 
     # 5. fast_fenced=True uses scoped target-only owner check (ZERO host-wide scans inside .finalize.lock)!
+    from agent_worktrees import procs
+
     monkeypatch.setattr(dpr, "_default_bound_copilots", lambda *_a, **_k: pytest.fail("must not run host-wide bound_copilots under lock"))
     monkeypatch.setattr(dpr, "_default_bridge_worktrees", lambda: pytest.fail("must not run host-wide bridge scan under lock"))
     monkeypatch.setattr(dpr, "_pane_pid_running", lambda _pid: False)
     monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_path / "empty-session-state")
+    monkeypatch.setattr(procs, "_win_kernel32", lambda: object())
+    monkeypatch.setattr(procs, "_win_enum_pids", lambda strict=True: [100, 200])
     assert dpr.check_dead_pane_recovery_safety(
         rec2, yaml_path=yaml2, resume_target=HEAD_UUID, occupancy=dpr.classify_observation(_dead_obs()),
         check_liveness=lambda _sid: "dead", has_conversation=lambda _sid: True,
         observe_with_pid=lambda _s: _dead_pid_obs(), check_provenance=lambda _r, _o: None,
-        check_creation_binary=lambda: None, fast_fenced=True,
+        check_creation_binary=lambda: None, fast_fenced=True, preflight_pids=frozenset({100, 200}),
     ) is None
 
 
@@ -1489,9 +1493,13 @@ def test_round9_invalid_utf8_uncertain_marker_late_unregistered_bridge_detached_
     assert dpr.retirement_in_progress(yaml_path) is True
     marker.unlink()
 
-    # 2. Uncertain retirement marker stays visible for matching (incarnation, pane) and clears once absent!
-    with dead_pane_args.retirement_marker(yaml_path, incarnation="$1:100", panes=["%0"]) as outcome:
-        outcome.resolved = False
+    # 2. Abandoned active marker (dead sender PID) persists target and treats it as uncertain; probe stays read-only!
+    marker.write_text(
+        json.dumps({"active": True, "generation": 7, "incarnation": "$1:100", "panes": ["%0"], "pid": 999997, "started_at": 1.0}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(dpr, "_pane_pid_running", lambda _pid: False)
+    before_bytes = marker.read_bytes()
     still_there = dpr.observe_occupancy_with_retirement_guard(
         rec.worktree_id, yaml_path=yaml_path,
         probe_fn=lambda _w: dpr.PaneOccupancy(status="live", incarnation="$1:100", clients=0, panes=(Pane("%0", False, True, ""),)),
@@ -1502,20 +1510,32 @@ def test_round9_invalid_utf8_uncertain_marker_late_unregistered_bridge_detached_
         probe_fn=lambda _w: dpr.PaneOccupancy(status="absent"),
     )
     assert resolved_absent.status == "absent"
+    assert marker.read_bytes() == before_bytes  # read-only probe never rewrites marker!
+    marker.unlink()
 
-    # 3. Late UNREGISTERED Bridge lock carrying worktree_id is caught by production check_target_session_owners!
+    # 3. New unregistered session/Bridge dir detected in O(1) via session-state mtime_ns change!
     state_dir = tmp_path / "session-state-r9"
-    unreg_dir = state_dir / "99999999-9999-4999-8999-999999999999"
-    unreg_dir.mkdir(parents=True)
-    (unreg_dir / "bridge.lock").write_text(
+    state_dir.mkdir(parents=True)
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+    mtime_before = dead_pane_args.snapshot_session_state_mtime_ns()
+    assert mtime_before is not None
+    # Simulate directory mtime change when an unregistered Bridge/Copilot dir appears after preflight.
+    assert dead_pane_args.check_target_session_owners(
+        rec, HEAD_UUID, check_liveness=lambda _s: "dead",
+        preflight_session_dir_mtime_ns=mtime_before - 1,
+    ) == "owner-evidence-stale-retry-preflight"
+
+    # Registered session Bridge lock caught directly in O(1)!
+    head_dir = state_dir / HEAD_UUID
+    head_dir.mkdir(parents=True)
+    (head_dir / "bridge.lock").write_text(
         json.dumps({"pid": os.getpid(), "worktree_id": rec.worktree_id}), encoding="utf-8",
     )
-    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
     monkeypatch.setattr(locks, "lock_is_running", lambda data: data.get("pid") == os.getpid())
     assert dead_pane_args.check_target_session_owners(
         rec, HEAD_UUID, check_liveness=lambda _s: "dead",
     ) == "active-bridge-owner"
-    (unreg_dir / "bridge.lock").unlink()
+    (head_dir / "bridge.lock").unlink()
 
     # 4. Detached non-head historical session is skipped for native session_liveness (no false 'unknown' refusal)!
     detached_sid = "22222222-3333-4444-8555-666666666666"
@@ -1525,14 +1545,41 @@ def test_round9_invalid_utf8_uncertain_marker_late_unregistered_bridge_detached_
         rec, HEAD_UUID, check_liveness=lambda sid: "dead" if sid == HEAD_UUID else "unknown",
     ) is None
 
-    # 5. Late non-Copilot Windows process spawned after preflight is caught by delta-PID check_new_checkout_processes!
+    # 5. Missing Windows PID baseline fails closed; late non-Copilot Windows process is caught by delta-PID check!
     monkeypatch.setattr("platform.system", lambda: "Windows")
+    assert dead_pane_args.check_new_checkout_processes(
+        rec.worktree_path, worktree_id=rec.worktree_id, preflight_pids=None,
+    ) == "checkout-process-unverified"
     monkeypatch.setattr(procs, "_win_kernel32", lambda: object())
     monkeypatch.setattr(procs, "_win_enum_pids", lambda strict=True: [100, 200, 77777])
     monkeypatch.setattr(procs, "_win_read_cwd", lambda _k, pid: (rec.worktree_path, "pwsh.exe") if pid == 77777 else ("", ""))
     assert dead_pane_args.check_new_checkout_processes(
         rec.worktree_path, worktree_id=rec.worktree_id, preflight_pids=frozenset({100, 200}),
     ) == "active-checkout-process"
+
+    # 6. Pre-send TCP failure (0 bytes sent) invokes on_confirmed_refused so no false uncertain receipt/marker is left!
+    (tmp_path / "wt-presend.port").write_text("45123\n", encoding="utf-8")
+    (tmp_path / "wt-presend.key").write_text("0123456789abcdef0123456789abcdef\n", encoding="utf-8")
+    monkeypatch.setenv("PSMUX_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
+    refused_called: list[bool] = []
+
+    def _presend_tcp(port: int, key: str, command: str, *, timeout: float = 2.0, deadline: float | None = None) -> str | None:
+        if command.startswith("display-message"):
+            return "wt-presend\t$0:100\t3.4.0\n"
+        if command.startswith("show-options -p"):
+            return "on\n"
+        dpr._LAST_TCP_BYTES_SENT.set(False)
+        return None
+
+    def _mark_refused() -> None:
+        refused_called.append(True)
+
+    monkeypatch.setattr(dpr, "_tcp_exchange", _presend_tcp)
+    assert dpr._default_kill_pane(
+        "wt-presend", "%1", expected_incarnation="$0:100", on_confirmed_refused=_mark_refused,
+    ) is False
+    assert refused_called == [True]
 
 
 

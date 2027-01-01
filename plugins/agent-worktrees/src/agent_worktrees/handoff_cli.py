@@ -329,6 +329,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
     profile_resume = None
     dead_pane_preflight_at: float | None = None
     dead_pane_preflight_pids: frozenset[int] | None = None
+    dead_pane_preflight_mtime: int | None = None
     selection = profile_assignment.LaunchProfileSelection(profile=None)
     explicit_seed = bool(seed)
     if not already:
@@ -344,7 +345,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
                 return output._json_error(backend_error, exit_code=3)
             try:
                 profile_resume = embody_resume.resume_target(args, record, seed, make_new=make_new)
-                if dead_pane_present: dead_pane_preflight_pids = dead_pane_recovery.snapshot_host_pids()
+                if dead_pane_present: dead_pane_preflight_pids, dead_pane_preflight_mtime = dead_pane_recovery.snapshot_host_pids(), dead_pane_recovery.snapshot_session_state_mtime_ns()
                 if dead_pane_present and (refusal_reason := dead_pane_recovery.check_dead_pane_recovery_safety(
                     record, yaml_path=cfg.tracking_dir() / f"{wt_id}.yaml", resume_target=profile_resume, occupancy=initial_occupancy,
                 )): return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: {refusal_reason}", exit_code=3)
@@ -538,7 +539,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
         if retiring_dead_pane and (dead_pane_preflight_at is None or (time.monotonic() - dead_pane_preflight_at) > 5.0 or not dead_pane_recovery.embody_dead_pane_target_matches(
             dead_pane_present=dead_pane_present, record=record, admitted_record=admitted_record, profile_resume=profile_resume, admitted_resume=admitted_resume, initial_occupancy=initial_occupancy, admitted_occupancy=admitted_occupancy,
         )): return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: dead-pane-target-changed-retry-preflight", exit_code=3)
-        if retiring_dead_pane and (refusal_reason := dead_pane_recovery.check_dead_pane_recovery_safety(admitted_record, yaml_path=record_path, resume_target=admitted_resume, occupancy=admitted_occupancy, fast_fenced=True, preflight_pids=dead_pane_preflight_pids)):
+        if retiring_dead_pane and (refusal_reason := dead_pane_recovery.check_dead_pane_recovery_safety(admitted_record, yaml_path=record_path, resume_target=admitted_resume, occupancy=admitted_occupancy, fast_fenced=True, preflight_pids=dead_pane_preflight_pids, preflight_session_dir_mtime_ns=dead_pane_preflight_mtime)):
             return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: {refusal_reason}", exit_code=3)
         if head_refusal := embody_resume.live_head_refusal(admitted_resume, wt_id):
             return output._json_error(head_refusal, exit_code=3)

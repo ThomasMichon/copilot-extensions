@@ -22,6 +22,7 @@ Safety invariants:
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextvars
 from dataclasses import dataclass
 import inspect
 import platform
@@ -69,6 +70,7 @@ from .dead_pane_args import (
     retirement_state as retirement_state,
     retire_for_embody as _retire_for_embody_impl,
     snapshot_host_pids as snapshot_host_pids,
+    snapshot_session_state_mtime_ns as snapshot_session_state_mtime_ns,
     supports_automatic_restore as supports_automatic_restore,
 )
 from .session_end_helpers import parse_psmux_major_minor
@@ -78,6 +80,7 @@ OccupancyStatus = Literal["absent", "live", "all-dead", "unknown", "not-applicab
 _INCARNATION_RE = re.compile(r"^\$[0-9]{1,20}:[0-9]{1,20}$")
 _PANE_ID_RE = re.compile(r"^%[0-9]{1,20}$")
 _SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,160}$")
+_LAST_TCP_BYTES_SENT: contextvars.ContextVar[bool] = contextvars.ContextVar("dead_pane_last_tcp_bytes_sent", default=True)
 
 
 @dataclass(frozen=True)
@@ -397,17 +400,9 @@ def _verify_rendezvous_endpoint(
 
 
 def verify_running_server_version(
-    session_name: str,
-    *,
-    expected_incarnation: str,
-    namespace: str | None = None,
-    deadline: float | None = None,
+    session_name: str, *, expected_incarnation: str, namespace: str | None = None, deadline: float | None = None,
 ) -> str | None:
-    """Read-only server capability probe: require matching incarnation and PSMux 3.4+."""
-    _port, _key, err = _verify_rendezvous_endpoint(
-        session_name, expected_incarnation=expected_incarnation,
-        namespace=namespace, deadline=deadline,
-    )
+    _port, _key, err = _verify_rendezvous_endpoint(session_name, expected_incarnation=expected_incarnation, namespace=namespace, deadline=deadline)
     return err
 
 
@@ -466,24 +461,13 @@ def embody_mux_occupancy(
     return inspect_windows_psmux_occupancy(worktree_id, observe_mux=observe_mux)
 
 
-def _default_bound_copilots(
-    worktree_id: str,
-    worktree_path: str,
-    session_ids: list[str] | None = None,
-) -> list[dict[str, Any]]:
+def _default_bound_copilots(worktree_id: str, worktree_path: str, session_ids: list[str] | None = None) -> list[dict[str, Any]]:
     from . import psmux_restore_store
-
-    return psmux_restore_store.strict_bound_copilots_for_worktree(
-        worktree_id, worktree_path, session_ids=session_ids,
-    )
+    return psmux_restore_store.strict_bound_copilots_for_worktree(worktree_id, worktree_path, session_ids=session_ids)
 
 
-def _default_bridge_worktrees() -> set[str]:
-    return reclaim.live_bridge_worktrees(strict=True)
-
-
-def _default_checkout_blocker(worktree_path: str) -> str | None:
-    return procs.checkout_retirement_blocker(worktree_path)
+def _default_bridge_worktrees() -> set[str]: return reclaim.live_bridge_worktrees(strict=True)
+def _default_checkout_blocker(worktree_path: str) -> str | None: return procs.checkout_retirement_blocker(worktree_path)
 
 
 def check_unresolved_launch_seed(
@@ -521,6 +505,7 @@ def check_dead_pane_recovery_safety(
     namespace: str | None = None,
     fast_fenced: bool = False,
     preflight_pids: frozenset[int] | None = None,
+    preflight_session_dir_mtime_ns: int | None = None,
 ) -> str | None:
     """Return ``None`` only when retiring a dead occupying PSMux pane is strictly safe."""
     liveness_fn = check_liveness if check_liveness is not None else session_liveness
@@ -604,7 +589,10 @@ def check_dead_pane_recovery_safety(
                     return "active-bridge-owner"
             except Exception:
                 return "bridge-owner-unverified"
-        if owner_err := check_target_session_owners(record, resume_target, check_liveness=liveness_fn):
+        if owner_err := check_target_session_owners(
+            record, resume_target, check_liveness=liveness_fn,
+            preflight_session_dir_mtime_ns=preflight_session_dir_mtime_ns,
+        ):
             return owner_err
         worktree_path = getattr(record, "worktree_path", "")
         if checkout_blocker is not None:
@@ -663,6 +651,7 @@ def _tcp_exchange(
     deadline: float | None = None,
 ) -> str | None:
     """Send one authenticated command to a verified PSMux server under one monotonic deadline."""
+    _LAST_TCP_BYTES_SENT.set(False)
     eff_deadline = deadline if deadline is not None else (time.monotonic() + max(0.1, float(timeout)))
     scheme = "AU" + "TH "
     payload = (scheme + key + "\n" + command + "\n").encode("utf-8")
@@ -675,6 +664,7 @@ def _tcp_exchange(
             if remaining <= 0:
                 return None
             stream.settimeout(remaining)
+            _LAST_TCP_BYTES_SENT.set(True)
             stream.sendall(payload)
             chunks = bytearray()
             while len(chunks) < 65536:
@@ -738,10 +728,13 @@ def _default_kill_pane(
         f'display-message -p RETIRED" '
         '"display-message -p REFUSED"'
     )
+    _LAST_TCP_BYTES_SENT.set(True)
     retire_reply = _tcp_exchange(port, key, retire_cmd, deadline=eff_deadline)
     if retire_reply is not None and retire_reply.strip() == "RETIRED":
         return True
-    if retire_reply is not None and retire_reply.strip() == "REFUSED":
+    if (retire_reply is not None and retire_reply.strip() == "REFUSED") or (
+        retire_reply is None and not _LAST_TCP_BYTES_SENT.get()
+    ):
         if on_confirmed_refused is not None:
             on_confirmed_refused()
         return False

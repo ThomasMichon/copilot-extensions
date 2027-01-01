@@ -178,6 +178,7 @@ def evaluate_worktree_for_restore(
     allow_dead_pane_recovery: bool = False,
     fast_fenced: bool = False,
     preflight_pids: frozenset[int] | None = None,
+    preflight_session_dir_mtime_ns: int | None = None,
 ) -> dict[str, Any]:
     """Fail-closed eligibility decision for restoring one worktree's PSMux session."""
     mux_session = sessions.mux_session_name(record.worktree_id)
@@ -256,6 +257,7 @@ def evaluate_worktree_for_restore(
     if fast_fenced and find_bound_copilots is _default_bound_copilots and find_bridge_worktrees is _default_live_bridge_worktrees:
         scoped_reason = dead_pane_recovery.check_target_session_owners(
             record, head_id, check_liveness=check_liveness,
+            preflight_session_dir_mtime_ns=preflight_session_dir_mtime_ns,
         )
         if scoped_reason is not None:
             reason_map = {
@@ -263,8 +265,14 @@ def evaluate_worktree_for_restore(
                 "active-bridge-owner": "active_bridge_owner_present",
                 "process-owner-unverified": "process_owner_unverified",
                 "bridge-owner-unverified": "bridge_owner_unverified",
+                "owner-evidence-stale-retry-preflight": "owner_evidence_stale_retry_preflight",
             }
             return {**base, "reason": reason_map.get(scoped_reason, "process_owner_unverified")}
+        if mux_obs.status == "absent":
+            if new_err := dead_pane_recovery.check_new_checkout_processes(
+                record.worktree_path, worktree_id=record.worktree_id, preflight_pids=preflight_pids,
+            ):
+                return {**base, "reason": "process_owner_unverified" if "unverified" in new_err else "active_owner_present"}
         return {**base, "eligible": True, "reason": "qualified_for_same_head_restore", "head_session_id": head_id, **dead_mux_info}
     registered_sids = [item.session_id for item in (record.sessions or ()) if item.session_id]
     try:
@@ -465,6 +473,7 @@ def restore_worktree_mux(
                 return {"contract": CONTRACT, "ok": False, "restored": False, "dry_run": dry_run, "worktree_id": worktree_id, "reason": "missing_worktree_record"}
             effective_snapshot = snapshot if snapshot is not None else _load_durable_snapshot(worktree_id, project=effective_project or record.repo)
             preflight_pids = dead_pane_recovery.snapshot_host_pids()
+            preflight_mtime = dead_pane_recovery.snapshot_session_state_mtime_ns()
             decision = evaluate_worktree_for_restore(
                 record, yaml_path=yaml_path, snapshot=effective_snapshot,
                 managed_mux_live=managed_mux_live, observe_mux=observe_mux,
@@ -513,7 +522,7 @@ def restore_worktree_mux(
                             has_conversation=has_conversation, find_bound_copilots=find_bound_copilots,
                             find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
                             allow_dead_pane_recovery=allow_dead_pane_recovery, fast_fenced=True,
-                            preflight_pids=preflight_pids,
+                            preflight_pids=preflight_pids, preflight_session_dir_mtime_ns=preflight_mtime,
                         ),
                         observe_mux=observe_mux, kill_pane=kill_dead_pane,
                         expected_record=record if use_default_launcher else None,
