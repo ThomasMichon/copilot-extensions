@@ -316,7 +316,7 @@ exclude-newer = "7 days"
 
 [project]
 "name" = "agent-bridge"
-"version" = "0.25.41-dev1"
+"version" = "0.25.42-dev1"
 "description" = "Persistent inter-agent communication service for Copilot CLI"
 "readme" = "README.md"
 "license" = "MIT"
@@ -324,12 +324,15 @@ exclude-newer = "7 days"
 "authors" = [{ "name" = "Thomas Michon" }]
 "dependencies" = ["agent-procutil", "agent-repository-policy", "agent-zdd", "websockets>=15,<16", "agent-zdd; sys_platform == 'win32'", "fastapi>=0.166.0", "opentelemetry-api>=1.44.0,<1.47.0", "uvicorn>=0.52.1", "wsproto>=1.2", "httpx[http2]>=0.28.1,<1", "websockets>=15,<18", "pyyaml>=6.0", "packaging>=25.0", "pydantic>=2.0", "typing-extensions>=4.12", "agent-client-protocol>=0.12.0,<2", "agent-procutil>=0.1.0.dev7", "agent-procutil[metrics]", "pyyaml>=6.0.3"]
 "scripts" = { "agent-bridge" = "agent_bridge.__main__:main" }
-"optional-dependencies" = { "dev" = ["setuptools>=83.0.0", "pytest>=9.1.1", "pytest-xdist>=3.8,<4", "pytest-asyncio>=0.24", "httpx>=0.27", "hypercorn>=0.17.3,<1", "cryptography>=44"] }
+"optional-dependencies" = { "fleet" = [], "dev" = ["agent-bridge[fleet]", "setuptools>=83.0.0", "pytest>=9.1.1", "pytest-xdist>=3.8,<4", "pytest-asyncio>=0.24", "httpx>=0.27", "hypercorn>=0.17.3,<1", "cryptography>=44"] }
 
 [tool.uv.sources]
 "agent-repository-policy" = { "path" = "libs/repository-policy" }
 "agent-zdd" = { "path" = "libs/zdd" }
 "agent-procutil" = { "path" = "libs/agent-procutil" }
+
+[tool.copilot-extensions.application-sources]
+fleet-manager = "standalone:fleet-manager"
 
 [tool.copilot-extensions.application]
 setup = []

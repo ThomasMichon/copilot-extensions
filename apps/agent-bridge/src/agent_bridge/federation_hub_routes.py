@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import __version__
 from .events import SseEvent
-from .federation_config import FederationHubConfig, extract_federation_token
+from .federation_config import FederationHubConfig
 from .federation_freshness import CAPABILITY, EVENT, VERSION
 from .federation_hub_rpc import (
     FederationRpcRouter,
@@ -60,14 +60,12 @@ def _hub_rpc(app: Any) -> FederationRpcRouter:
 
 
 def _require_caller_auth(request: Request) -> None:
-    cfg = _hub_cfg(request.app)
-    if cfg.allow_insecure_no_auth:
-        return
-    token = extract_federation_token(request.headers.get("Authorization"))
-    if not token:
-        raise HTTPException(status_code=401, detail="Missing Authorization header")
-    if not cfg.authorize_caller(token):
-        raise HTTPException(status_code=403, detail="Invalid caller token")
+    from .federation_hub_gateway import authorize_caller_request
+    denied = authorize_caller_request(
+        _hub_cfg(request.app), request.scope, request.headers.get("Authorization"),
+    )
+    if denied is not None:
+        raise HTTPException(status_code=denied[0], detail=denied[1])
 
 
 async def _json_body_optional(request: Request) -> Any:
@@ -264,15 +262,11 @@ async def stream_fleet_ws(
     session_id: str | None = None,
     worktree_id: str | None = None,
 ) -> None:
-    cfg = _hub_cfg(ws.app)
-    if not cfg.allow_insecure_no_auth:
-        token = extract_federation_token(ws.headers.get("Authorization"))
-        if not token:
-            await ws.close(code=4401, reason="Missing Authorization header")
-            return
-        if not cfg.authorize_caller(token):
-            await ws.close(code=4403, reason="Invalid caller token")
-            return
+    from .federation_hub_gateway import authorize_caller_ws
+    denied = authorize_caller_ws(_hub_cfg(ws.app), ws.scope, ws.headers.get("Authorization"))
+    if denied is not None:
+        await ws.close(code=denied[0], reason=denied[1])
+        return
     await ws.accept()
     store = _hub_store(ws.app)
     cursor = max(0, after)

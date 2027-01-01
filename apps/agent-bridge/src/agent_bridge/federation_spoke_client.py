@@ -554,16 +554,20 @@ class FederationSpokeClient:
             cycle_started = time.monotonic()
             immediate_reconnect = False
             try:
-                token = await asyncio.to_thread(self.config.resolve_token)
-                headers = build_federation_auth_headers(token)
-                try:
+                if self.config.uses_gateway:
+                    headers: dict[str, str] = {}
                     await self._run_ws_cycle(headers)
-                except _WsFallbackNeeded as exc:
-                    log.info(
-                        "Federation WS upgrade unavailable (%s); falling back to HTTP/SSE",
-                        exc,
-                    )
-                    await self._run_http_fallback_cycle(headers)
+                else:
+                    token = await asyncio.to_thread(self.config.resolve_token)
+                    headers = build_federation_auth_headers(token)
+                    try:
+                        await self._run_ws_cycle(headers)
+                    except _WsFallbackNeeded as exc:
+                        log.info(
+                            "Federation WS upgrade unavailable (%s); falling back to HTTP/SSE",
+                            exc,
+                        )
+                        await self._run_http_fallback_cycle(headers)
             except _EpochResetRequested:
                 immediate_reconnect = True
             except asyncio.CancelledError:
@@ -597,6 +601,11 @@ class FederationSpokeClient:
     def _open_ws_context(self, ws_url: str, headers: dict[str, str]) -> Any:
         if self._ws_connector is not None:
             return self._ws_connector(ws_url, headers)
+        if self.config.uses_gateway:
+            from .federation_gateway_client import make_gateway_ws_connector
+
+            gw_cfg = self.config.resolve_gateway_config()
+            return make_gateway_ws_connector(gw_cfg)(ws_url, headers)
         from .remote_acp_ws import _NoRedirectConnect
 
         connect_kwargs: dict[str, Any] = {
@@ -625,7 +634,11 @@ class FederationSpokeClient:
         )
 
     async def _run_ws_cycle(self, headers: dict[str, str]) -> None:
-        ws_url = self.config.ws_url()
+        ws_url = (
+            self.config.resolve_gateway_config().ws_url()
+            if self.config.uses_gateway
+            else self.config.ws_url()
+        )
         try:
             ctx = self._open_ws_context(ws_url, headers)
             ws = await ctx.__aenter__()
@@ -633,7 +646,7 @@ class FederationSpokeClient:
             status = getattr(getattr(exc, "response", None), "status_code", None)
             if status is None:
                 status = getattr(exc, "status_code", None)
-            if status in _WS_FALLBACK_STATUSES:
+            if status in _WS_FALLBACK_STATUSES and not self.config.uses_gateway:
                 raise _WsFallbackNeeded(f"HTTP {status}") from exc
             if status in _AUTH_FAILURE_STATUSES:
                 raise PermissionError(

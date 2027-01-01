@@ -38,8 +38,8 @@ from installer_engine import _package_roots, _source_files  # noqa: E402
 from versioned_runtime import fingerprint_source  # noqa: E402
 
 FLEET_TEST_CONSUMERS = frozenset({
-    "agent-index", "agent-pull-requests", "agent-dispatch", "agent-ssh", "agent-worktrees",
-    "agent-vault", "gateway-entra",
+    "agent-bridge", "agent-index", "agent-pull-requests", "agent-dispatch", "agent-ssh",
+    "agent-worktrees", "agent-vault", "gateway-entra",
 })
 PREPARATION_GENERATION = ".preparation-generation"
 
@@ -122,6 +122,7 @@ def _dependency_entries(name: str, plugin: Path, repo: Path) -> list[tuple[Path,
         entries.append((plugin, ("dev",) if "dev" in extras else ()))
     if name in FLEET_TEST_CONSUMERS:
         extra = {
+            "agent-bridge": ("service-gateway",),
             "agent-index": ("auth",), "agent-pull-requests": ("service-gateway",),
             "agent-dispatch": ("service-gateway",), "agent-ssh": (), "agent-worktrees": ("auth",),
             "agent-vault": ("service-gateway",), "gateway-entra": ("runtime-authentication",),
@@ -466,6 +467,7 @@ def run_with_test_tooling(entry: Callable[[], int]) -> int:
 
 
 _EXTRA_EDITABLE_SOURCES: dict[str, tuple[tuple[str, str], ...]] = {
+    "agent-bridge": (("fleet-manager", "[service-gateway]"),),
     "agent-index": (("fleet-manager", "[auth]"),),
     "agent-worktrees": (("fleet-manager", "[auth]"),),
     "agent-dispatch": (
