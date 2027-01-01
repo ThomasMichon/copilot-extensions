@@ -608,3 +608,68 @@ def test_doctor_repair_terminal_task_with_dead_handle_clears_releasing_with_full
     assert payload["repaired"][0]["reservation"] == {"state": "failed"}
     after = q.get_reservation(reserved.key)
     assert after is not None and after.state == SpawnState.FAILED
+
+
+def test_pool_releasing_refuses_conflicting_execution_machine(q: TaskQueue) -> None:
+    publish(q, pool(machine="host-b"))
+    requested = task(q)
+    reserved, _ = place(q, requested)
+    q.record_spawn_worktree(
+        reserved.key,
+        "wt-remote-exec",
+        ownership="created",
+        execution_machine="host-b",
+        creating_host="host-a",
+        driver="cli",
+        allocation_project="repo-a",
+    )
+    q.request_spawn_release(reserved.key)
+    client = cast(DispatchClient, _AtomicQueueClient(q))
+    probed: list[tuple[str, str | None]] = []
+
+    def probe(wt: str, proj: str | None) -> bool:
+        probed.append((wt, proj))
+        return False
+
+    supervisor = Supervisor(
+        client,
+        machine="host-a",
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        worktree_directory_present_fn=probe,
+    )
+    assert supervisor.recover_stranded_releasing_reservations(now=701) == 0
+    assert probed == []
+    current = q.get_reservation(reserved.key)
+    assert current is not None and current.state == SpawnState.RELEASING
+
+
+def test_doctor_repair_refuses_queued_task_whose_reservation_is_reserving(
+    q: TaskQueue, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    publish(q, pool())
+    requested = task(q, exclusive_key="shared")
+    reserved, _ = place(q, requested)
+    q.record_spawn_worktree(
+        reserved.key,
+        "wt-launching",
+        ownership="created",
+        execution_machine="host-a",
+        creating_host="host-a",
+        driver="cli",
+        allocation_project="repo-a",
+    )
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET status = 'queued' WHERE id = ?", (requested.id,))
+        conn.commit()
+    atomic_client = _AtomicQueueClient(q)
+    queued_task = atomic_client.get(requested.id)
+    monkeypatch.setattr(doctor, "_default_local_machine", lambda: "host-a")
+    monkeypatch.setattr(doctor, "resolve_worktree", lambda _wt, **_k: {"status": "absent"})
+
+    payload = doctor.diagnose_many(
+        cast(DispatchClient, atomic_client), [queued_task], repair_orphaned=True,
+    )
+    assert payload["diagnoses"][0]["verdict"] == doctor.REPAIRABLE_VERDICT
+    assert "error" in payload["repaired"][0]["reservation"]
+    still = q.get_reservation(reserved.key)
+    assert still is not None and still.state == SpawnState.RESERVING
