@@ -286,10 +286,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.cold_recovery_ready = previous_endpoint is None and not independent_source
     app.state.relay_predecessor = previous_endpoint
     app.state.cold_predecessor = None
-    # Keep slow Host recovery off the readiness/watchdog path.
     async def _reattach_session_hosts_bg() -> None:
         from .core_v2.facade import CoreV2SessionFacade
-
         if getattr(app.state, "passive", False):
             return  # passive: ATTACHing would disconnect the old generation
         try:
@@ -297,6 +295,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             if source_published is not None:
                 await source_published.wait()
                 reattach_options = app.state.source_exact_end_reattach_options
+            elif reattach_options:
+                await asyncio.shield(readiness_task)
+                if not app.state.ready:
+                    return
             if isinstance(mgr, CoreV2SessionFacade):
                 n = await mgr.reattach_session_hosts(
                     recover_cold=app.state.cold_recovery_ready,
@@ -323,9 +325,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             logging.getLogger("agent-bridge").warning("Retiring Session Host target reservation failed", exc_info=True)
     if not getattr(app.state, "passive", False):
         (_mark_pending := getattr(mgr, "mark_startup_reattach_pending", None)) and _mark_pending()
-    reattach_task = asyncio.create_task(_reattach_session_hosts_bg())
-    app.state.cold_initial_recovery_task = reattach_task
-
     relay_start_lock = asyncio.Lock()
 
     async def _ensure_relay(*, bind_retry_timeout: float | None = None) -> bool:
@@ -408,6 +407,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 retry_delay = min(retry_delay * 2, 5.0)
 
     readiness_task = asyncio.create_task(_initialize_readiness())
+    reattach_task = asyncio.create_task(_reattach_session_hosts_bg())
+    app.state.cold_initial_recovery_task = reattach_task
     if not getattr(app.state, "background_readiness", False):
         await readiness_task
         if app.state.readiness_error:

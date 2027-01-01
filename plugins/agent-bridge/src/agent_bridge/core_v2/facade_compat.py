@@ -480,7 +480,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         legacy_fn = getattr(facade._legacy, "heartbeat_work_pending", None)
         if callable(legacy_fn) and bool(legacy_fn()):
             return True
-        if has_any_adopted_hosts(facade):
+        if has_any_adopted_hosts(facade) or facade.__dict__.get("_dormant_startup_receipts"):
             return True
         # Cheap query excluding dormant stopped sessions with background recovery disabled.
         with facade._registry._lock:
@@ -504,6 +504,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
     async def refresh_host_reapable(self) -> None:
         """Run legacy reapable refresh plus ``core_v2`` adopted-turn & managed-message backstops."""
         from .adopted_reconcile import inspect_adopted_hosts_due
+        from .end_startup import retry_dormant_startup_receipts
 
         facade = cast("CoreV2SessionFacade", self)
         legacy_fn = getattr(facade._legacy, "refresh_host_reapable", None)
@@ -511,6 +512,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             await legacy_fn()
         if facade._closed or facade._is_draining():
             return
+        await retry_dormant_startup_receipts(facade)
         for sid in await inspect_adopted_hosts_due(facade):
             facade._schedule_pending_drain(sid)
             facade._schedule_managed_message_drain(sid)

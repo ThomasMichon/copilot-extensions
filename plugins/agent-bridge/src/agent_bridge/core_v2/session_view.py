@@ -294,7 +294,10 @@ class SessionRegistryStore:
             )
             """
         )
+        from .end_retirement import init_end_retirement_index
         from .session_lineage import init_launch_lineage
+
+        init_end_retirement_index(self._conn)
         init_launch_lineage(self._conn)
         cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(v2_sessions)")}
         if "turn_count" not in cols:

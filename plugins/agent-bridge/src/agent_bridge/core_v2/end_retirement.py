@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from .session_view import CoreV2SessionRecord, SessionRegistryStore
 
 _FENCE = "exact_end_transport_fence"
+_DELETING = f"CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.{_FENCE}.phase') END = 'deleting'"
 _UNSUPPORTED_TARGET = {
     "type": "remote-acp",
     "remote_acp": {"unsupported_contract": "exact_end_retirement"},
@@ -42,12 +43,12 @@ def deleting_records(store: SessionRegistryStore) -> list[CoreV2SessionRecord]:
     uri = store._db_path.absolute().as_uri() + "?mode=ro"
     with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=.25)) as reader:
         reader.row_factory = sqlite3.Row
-        rows = reader.execute(
-            "SELECT * FROM v2_sessions WHERE CASE WHEN json_valid(metadata_json) "
-            "THEN json_extract(metadata_json, ?) END = 'deleting'",
-            (f"$.{_FENCE}.phase",),
-        ).fetchall()
+        rows = reader.execute(f"SELECT * FROM v2_sessions WHERE {_DELETING}").fetchall()
     return [record for row in rows if (record := store._row_to_record(row)).exact_end_phase == "deleting"]
+
+
+def init_end_retirement_index(conn: sqlite3.Connection) -> None:
+    conn.execute(f"CREATE INDEX IF NOT EXISTS idx_v2_end_deleting ON v2_sessions(session_id) WHERE {_DELETING}")
 
 
 def wake_released_end_drains(facade: CoreV2SessionFacade, sid: str, *, released: bool = False) -> None:

@@ -25,6 +25,8 @@ _monotonic = time.monotonic
 class _FacadeOpsMixin:
     """ACP event reduction, background/adopted busy checks, and interactive/resync/handoff ops."""
 
+    _exact_end_recovery_guard: EndRecoveryWriteGuard | None = None
+
     def _detach_meta_patches(self) -> dict[str, dict[str, Any]]:
         """Atomically detach a deep copy of pending metadata patches on the owner loop."""
         facade = cast("CoreV2SessionFacade", self)
@@ -549,6 +551,8 @@ class _FacadeOpsMixin:
     ) -> int:
         """Passively rediscover/reattach persisted ``core_v2`` sessions plus legacy hosts."""
         facade = cast("CoreV2SessionFacade", self)
+        if exact_end_write_guard is not None:
+            facade._exact_end_recovery_guard = exact_end_write_guard
         if recover_cold and claim_hosts:
             from agent_bridge.placement_locality import reconcile_interrupted_v2_reservations
 

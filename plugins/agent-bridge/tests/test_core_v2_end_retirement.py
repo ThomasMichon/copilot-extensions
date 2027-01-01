@@ -3642,9 +3642,10 @@ async def test_absent_startup_reattach_rolls_back_unbound_local_placement(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retry_later", [False, True])
 async def test_startup_marks_dispatched_turn_unknown_without_resuming_dormant_session(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_later: bool,
 ) -> None:
     transport = _FakeTransport()
     before, db = reopen_facade(transport)
@@ -3666,7 +3667,14 @@ async def test_startup_marks_dispatched_turn_unknown_without_resuming_dormant_se
         restore = Mock()
         monkeypatch.setattr(after.engine._reconciler, "_attach_fn", attach)
         monkeypatch.setattr(after, "_restore_progress_from_events", restore)
-        assert await after.reattach_session_hosts() == 0
+        if retry_later:
+            async with after._turn_lock_for(sid):
+                assert await after.reattach_session_hosts() == 0
+                assert after._registry.list_turns_by_status(sid, "dispatched")
+                assert after.heartbeat_work_pending()
+            await after.refresh_host_reapable()
+        else:
+            assert await after.reattach_session_hosts() == 0
         assert not after._registry.list_turns_by_status(sid, "dispatched")
         interrupted, = after._registry.list_turns_by_status(sid, "unknown_interrupted")
         assert interrupted["dedup_key"] == "old"
@@ -4298,6 +4306,52 @@ async def test_unqualified_fence_keeps_custody_without_blocking_healthy_startup(
 
 
 @pytest.mark.asyncio
+async def test_guarded_recovery_timeout_keeps_one_worker_and_its_turn_lock(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    from contextlib import contextmanager
+
+    from agent_bridge.core_v2.end_startup import drain_startup_end_workers, wait_startup_end_record
+
+    facade, db = reopen_facade(_FakeTransport())
+    sid, key = "guarded-worker-timeout", "pending"
+    scope = f"session:{sid}"
+    entered, release = threading.Event(), threading.Event()
+    calls = 0
+
+    @contextmanager
+    def guard() -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            assert release.wait(3), "guarded database write never settled"
+        yield
+
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        facade.engine._store.acquire(scope=scope, dedup_key=key, kind="end-stop")
+        facade._retain_end_worktree(sid, receipt=(scope, key))
+        record = facade._require_record(sid)
+        facade._exact_end_recovery_guard = guard
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(wait_startup_end_record(facade, record, timeout=.1), 1)
+        assert entered.is_set() and facade._turn_lock_for(sid).locked() and calls == 1
+        with pytest.raises(TimeoutError):
+            await wait_startup_end_record(facade, record, timeout=.05)
+        assert calls == 1
+        release.set()
+        await asyncio.wait_for(drain_startup_end_workers(facade), 1)
+        assert not facade._turn_lock_for(sid).locked()
+        assert not db.exact_end_worktree_held(sid) and facade._require_record(sid).exact_end_phase is None
+    finally:
+        release.set()
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["hold", "reserve"])
 async def test_startup_releases_late_reattach_admission_without_attaching(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
@@ -4395,9 +4449,10 @@ async def test_transport_confirmed_absence_rechecks_idle_before_local_teardown(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("confirmed", [False, True])
+@pytest.mark.parametrize("idle", [False, True])
 async def test_idle_end_uses_cached_registration_for_read_only_absence(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, confirmed: bool,
+    tmp_path: Path, confirmed: bool, idle: bool,
 ) -> None:
     class CachedIdentity(_FakeTransport):
         probes: list[HostRegistration]
@@ -4420,11 +4475,12 @@ async def test_idle_end_uses_cached_registration_for_read_only_absence(
         original = transport.registrations.pop(sid)
         await actor.on_child_exit(0)
         facade._sync_record(actor.snapshot(), background_recovery_enabled=False)
+        end = facade.end_session_if_idle if idle else facade.end_session
         if confirmed:
-            assert (await facade.end_session_if_idle(sid)).status.value == "ended"
+            assert (await end(sid, dedup_key="cached-birth")).status.value == "ended"
         else:
             with pytest.raises(TransportUnavailableError, match="stop-unconfirmed"):
-                await facade.end_session_if_idle(sid)
+                await end(sid, dedup_key="cached-birth")
             assert facade._registry.get(sid) is not None
         assert transport.probes == [original] and transport.stop_calls == 0
     finally:

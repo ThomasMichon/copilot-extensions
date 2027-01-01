@@ -47,6 +47,8 @@ async def reattach_startup_v2(
         startup_end_candidates(facade, records, timeout=remaining()),
         startup_receipt_sessions(facade, records, timeout=remaining()),
     )
+    dormant_receipts: set[str] = facade.__dict__.setdefault("_dormant_startup_receipts", set())
+    dormant_receipts.update(receipt_sessions)
     if preparations is None:
         record_v2_reattach_outcomes(facade, {}, [(record.session_id, False) for record in records])
         return 0
@@ -144,6 +146,8 @@ async def reattach_startup_v2(
                     facade, candidate, restore_progress=not was_dormant, timeout=remaining(),
                     is_current=receipt_is_current,
                 )
+                if reconciled and was_dormant:
+                    dormant_receipts.discard(sid)
                 if not reconciled or was_dormant or not await attach(candidate):
                     return False
             if (candidate := current(sid)) is None or dormant(candidate):
@@ -354,6 +358,40 @@ async def reconcile_startup_receipts(
         return False
 
 
+async def retry_dormant_startup_receipts(facade: CoreV2SessionFacade, *, timeout: float = .25) -> None:
+    """Settle deferred startup receipts without giving dormant sessions an attach path."""
+    pending: set[str] = facade.__dict__.get("_dormant_startup_receipts", set())
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+
+    async def retry(sid: str) -> None:
+        record = facade._registry.get(sid)
+        seq = facade._stop_seqs().get(sid, 0)
+
+        def current() -> bool:
+            fresh = facade._registry.get(sid)
+            return (
+                record is not None and fresh is not None and _receipt_incarnation(fresh) == _receipt_incarnation(record)
+                and fresh.state is SessionState.STOPPED and not fresh.background_recovery_enabled
+                and facade._stop_seqs().get(sid, 0) == seq and not facade._is_stopping(sid)
+                and not facade._is_starting(sid) and not facade._is_draining()
+            )
+
+        if record is None or record.state is not SessionState.STOPPED or record.background_recovery_enabled:
+            pending.discard(sid)
+            return
+        if not current() or facade._turn_lock_for(sid).locked():
+            return
+        async with reattach_admission(facade, record, timeout=deadline - loop.time()) as allowed:
+            if allowed and await reconcile_startup_receipts(
+                facade, record, restore_progress=False, timeout=deadline - loop.time(), is_current=current,
+            ):
+                pending.discard(sid)
+
+    if pending:
+        await asyncio.gather(*(retry(sid) for sid in tuple(pending)), return_exceptions=True)
+
+
 async def wait_startup_end_record(
     facade: CoreV2SessionFacade, record: CoreV2SessionRecord, *, timeout: float,
     write_guard: EndRecoveryWriteGuard | None = None,
@@ -361,16 +399,19 @@ async def wait_startup_end_record(
     if facade._closed or timeout <= 0:
         raise TransportUnavailableError("session-end-startup-recovery-deferred")
     sid = record.session_id
-    if write_guard is not None:
-        outcome = await asyncio.wait_for(_prepare(facade, sid, write_guard=write_guard), timeout)
+    write_guard = write_guard or facade._exact_end_recovery_guard
+    workers: dict[str, tuple[EndRecoveryWriteGuard | None, asyncio.Task[tuple[CoreV2SessionRecord | None] | None]]]
+    workers = facade.__dict__.setdefault("_startup_end_workers", {})
+    entry = workers.get(sid)
+    if entry is None:
+        worker = asyncio.create_task(_prepare(facade, sid, write_guard=write_guard))
+        workers[sid] = (write_guard, worker)
+        worker.add_done_callback(lambda _: workers.pop(sid, None))
     else:
-        workers: dict[str, asyncio.Task[tuple[CoreV2SessionRecord | None] | None]] = facade.__dict__.setdefault(
-            "_startup_end_workers", {},
-        )
-        if (worker := workers.get(sid)) is None:
-            worker = workers[sid] = asyncio.create_task(_prepare(facade, sid))
-            worker.add_done_callback(lambda _: workers.pop(sid, None))
-        outcome = await asyncio.wait_for(asyncio.shield(worker), timeout)
+        prior_guard, worker = entry
+        if prior_guard is not write_guard:
+            raise TransportUnavailableError("session-end-startup-recovery-deferred")
+    outcome = await asyncio.wait_for(asyncio.shield(worker), timeout)
     if outcome is None:
         raise TransportUnavailableError("session-end-startup-recovery-deferred")
     return outcome[0]
@@ -378,7 +419,7 @@ async def wait_startup_end_record(
 
 async def drain_startup_end_workers(facade: CoreV2SessionFacade) -> None:
     tasks = (
-        *facade.__dict__.get("_startup_end_workers", {}).values(),
+        *(task for _, task in facade.__dict__.get("_startup_end_workers", {}).values()),
         *facade.__dict__.get("_reattach_admission_workers", set()),
     )
     if tasks:

@@ -255,7 +255,9 @@ class _SessionActorLifecycleMixin:
                             await actor._verify_unbound_end_absence(remember=False)
                             reg = None
                         else:
-                            reg = await actor._verify_end_target(launch_id, verify_cached_absence=if_idle or local_teardown)
+                            reg = await actor._verify_end_target(
+                                launch_id, verify_cached_absence=if_idle or require_incumbent or local_teardown,
+                            )
                         if reg is not None and local_teardown:
                             raise _EndStopUnconfirmed("session-end-stop-unconfirmed")
                         if reg is not None and other_completed:
