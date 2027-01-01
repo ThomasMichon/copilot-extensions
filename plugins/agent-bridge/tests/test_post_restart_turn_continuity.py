@@ -831,7 +831,61 @@ async def test_completion_only_reattach_for_restored_root_tool_persists_output()
     assert len(persisted) == 1
     assert persisted[0].tool_call_count == 1
     assert persisted[0].tool_calls[0]["tool_call_id"] == "tc-restored"
+    assert persisted[0].tool_calls[0]["title"] == "bash"
+    assert persisted[0].tool_calls[0]["raw_input"] == {"command": "pytest"}
     assert any(et == "turn_complete" and d.get("turn_index") == 3 for et, d in events)
+
+
+@pytest.mark.asyncio
+async def test_sparse_progress_update_without_status_does_not_reactivate_completed_tool() -> None:
+    """A sparse ToolCallProgress with status=None after completion must not reactivate the tool."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    persisted: list[UntrackedTurnRecord] = []
+
+    def _rec(r: UntrackedTurnRecord) -> int:
+        persisted.append(r)
+        return 0
+
+    client = AcpClient(on_event=lambda et, d: events.append((et, dict(d))))
+    client._acp_session_id = "native-sparse"
+    client._host_mode = True
+    client._connection = SimpleNamespace()  # type: ignore[assignment]
+    client._host_transport_alive = True
+    client._out_of_turn_settle_delay = 5.0
+    client.set_untracked_turn_recorder(_rec)
+
+    client._handle_session_update(ToolCallStart(
+        session_update="tool_call",
+        tool_call_id="tc-sparse",
+        title="bash",
+        kind="execute",
+        status="pending",
+        raw_input={"command": "echo ok"},
+    ))
+    client._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update",
+        tool_call_id="tc-sparse",
+        status="completed",
+        content=[ContentToolCallContent(type="content", content=TextContentBlock(type="text", text="ok"))],
+    ))
+    # Sparse follow-up progress update omitting status must NOT reactivate tc-sparse!
+    client._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update",
+        tool_call_id="tc-sparse",
+        status=None,
+    ))
+    assert client._out_of_turn.has_active_tools is False
+
+    client._subagent_attr.handle_raw_event({
+        "sessionId": "native-sparse",
+        "type": "session.idle",
+        "data": {},
+    })
+    assert client._out_of_turn_open is False
+    assert len(persisted) == 1
+    assert persisted[0].tool_calls[0]["status"] == "completed"
+    assert persisted[0].tool_calls[0]["title"] == "bash"
+    assert persisted[0].tool_calls[0]["raw_input"] == {"command": "echo ok"}
 
 
 @pytest.mark.asyncio

@@ -932,11 +932,22 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
                 not self._prompt_in_flight and not self._loading_session
                 and (self._out_of_turn.open or self._subagent_attr.native_turn_active or had_pending_root_tool)
             ):
+                eff_status = existing.status if existing is not None else status
+                eff_terminal = terminal or (
+                    bool(eff_status) and str(eff_status).lower() in _TERMINAL_TOOL_STATUSES
+                )
+                eff_title = (
+                    existing.title if (existing is not None and existing.title)
+                    else (progress_title if isinstance(progress_title, str) else None)
+                )
+                eff_raw_input = (
+                    existing.raw_input if (existing is not None and existing.raw_input is not None)
+                    else progress_raw_input
+                )
                 self._out_of_turn.note_tool_progress(
-                    update.tool_call_id, status=status, terminal=terminal,
-                    title=progress_title if isinstance(progress_title, str) else None,
-                    raw_input=progress_raw_input,
-                    content=list(existing.content) if (terminal and existing) else None,
+                    update.tool_call_id, status=eff_status, terminal=eff_terminal,
+                    title=eff_title, raw_input=eff_raw_input,
+                    content=list(existing.content) if (eff_terminal and existing) else None,
                     emit=self._emit, on_fire=self._on_out_of_turn_timer,
                 )
             update_payload: dict[str, Any] = {
