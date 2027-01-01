@@ -36,6 +36,15 @@ class _AtomicQueueClient(QueueBackedClient):
         super().__init__(cast(RepoDefaultingQueue, queue))
         self.list_reservation_calls: list[dict[str, Any]] = []
 
+    def get(self, task_id: str) -> dict[str, Any]:
+        task_obj = self._q.get(task_id)
+        if task_obj is None:
+            raise DispatchError(404, f"no such task: {task_id}")
+        data = asdict(task_obj)
+        reservations = self._q.list_reservations(task_id=task_id, limit=1)
+        data["spawn_reservation"] = asdict(reservations[0]) if reservations else None
+        return data
+
     def list_reservations(self, **kwargs: Any) -> list[dict[str, Any]]:
         self.list_reservation_calls.append(dict(kwargs))
         task_status = kwargs.get("task_status")
@@ -446,3 +455,51 @@ def test_diagnose_many_repairs_queued_task_with_confirmed_absent_releasing_workt
     assert client.fail_calls == [("k-1", True, True)]
     assert payload["repaired"][0]["reservation"] == {"state": "failed"}
     assert "skipped" in payload["repaired"][0]["task"]
+
+
+@pytest.mark.parametrize("raw_worktrees", ["not-a-list", {"id": "wt-1"}, 42])
+def test_resolve_worktree_returns_none_for_malformed_non_list_payload(
+    monkeypatch: pytest.MonkeyPatch, raw_worktrees: object,
+) -> None:
+    class _Proc:
+        returncode = 0
+        stdout = json.dumps({"worktrees": raw_worktrees})
+
+    monkeypatch.setattr(doctor, "agent_worktrees_launch_prefix", lambda: ["agent-worktrees"])
+    monkeypatch.setattr(subprocess, "run", lambda _argv, **_kw: _Proc())
+    assert doctor.resolve_worktree("wt-1", project="repo-a") is None
+
+
+def test_doctor_repair_queued_pool_releasing_closes_startup_and_frees_capacity(
+    q: TaskQueue, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    publish(q, pool())
+    requested = task(q, exclusive_key="shared")
+    reserved, _ = place(q, requested)
+    q.record_spawn_worktree(
+        reserved.key,
+        "wt-gone",
+        ownership="created",
+        execution_machine="host-a",
+        creating_host="host-a",
+        driver="cli",
+        allocation_project="repo-a",
+    )
+    q.request_spawn_release(reserved.key)
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET status = 'queued' WHERE id = ?", (requested.id,))
+        conn.commit()
+    atomic_client = _AtomicQueueClient(q)
+    queued_task = atomic_client.get(requested.id)
+    assert queued_task["status"] == "queued"
+    monkeypatch.setattr(doctor, "_default_local_machine", lambda: "host-a")
+    monkeypatch.setattr(doctor, "resolve_worktree", lambda _wt, **_k: {"status": "absent"})
+
+    payload = doctor.diagnose_many(
+        cast(DispatchClient, atomic_client), [queued_task], repair_orphaned=True,
+    )
+    assert payload["diagnoses"][0]["verdict"] == doctor.REPAIRABLE_VERDICT
+    assert payload["repaired"][0]["reservation"] == {"state": "failed"}
+    after = q.get_reservation(reserved.key)
+    assert after is not None and after.state == SpawnState.FAILED and after.startup_fenced
+    assert place(q, task(q, exclusive_key="shared"))[1]

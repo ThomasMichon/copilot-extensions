@@ -51,6 +51,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .client import DispatchError
+from .ordinary_native_bindings import RESERVATION_NATIVE_IDENTITY_PROTOCOL
 from .procutil import agent_worktrees_launch_prefix, no_window_kwargs
 from .queue_records import SpawnState, Status
 from .spawn_factories import _parse_fleet_body_handle, _parse_local_body_handle
@@ -332,7 +333,9 @@ def resolve_worktree(
     if result.returncode != 0 or not isinstance(payload, dict):
         return None
     worktrees = payload.get("worktrees")
-    if not isinstance(worktrees, list) or not worktrees:
+    if not isinstance(worktrees, list):
+        return None
+    if not worktrees:
         return {"status": "absent"}
     first = worktrees[0]
     return first if isinstance(first, dict) else None
@@ -474,6 +477,62 @@ def diagnose(
     return result("healthy", "no orphan signal found")
 
 
+def _retire_queued_releasing_reservation(
+    diagnosis: Diagnosis, client: DispatchClient, *, reason: str,
+) -> dict[str, Any] | None:
+    """Atomically close startup and retire a qualified handle-less RELEASING row.
+
+    Returns ``None`` when the caller is a minimal test stub without
+    ``get_reservation``/``retire_spawn`` or when the reservation is not in
+    ``RELEASING``, letting ``repair()`` fall back to ``fail_spawn``.
+    """
+    get_res = getattr(client, "get_reservation", None)
+    retire = getattr(client, "retire_spawn", None)
+    if not callable(get_res) or not callable(retire) or not diagnosis.reservation_key:
+        return None
+    current = get_res(diagnosis.reservation_key)
+    if not isinstance(current, dict) or current.get("state") != SpawnState.RELEASING:
+        return None
+    if (
+        current.get("session_handle")
+        or current.get("cooling_token")
+        or current.get("reservation_native_identity_protocol") != RESERVATION_NATIVE_IDENTITY_PROTOCOL
+        or "reservation_native_session_id" not in current
+        or "reservation_native_identity_error" not in current
+        or current.get("reservation_native_identity_error")
+        or current.get("reservation_native_session_id") is not None
+        or not isinstance(current.get("startup_revision"), int)
+    ):
+        return {
+            "error": (
+                f"reservation {diagnosis.reservation_key} lacks qualified handle-less "
+                "identity or has a live/cooling native; refusing queued retirement"
+            )
+        }
+    snapshot_fn = getattr(client, "pool_startup_snapshot", None)
+    if callable(snapshot_fn):
+        snapshot = snapshot_fn(diagnosis.task_id)
+        if isinstance(snapshot, dict):
+            budget = snapshot.get("budget")
+            if isinstance(budget, dict) and budget.get("retry_invocation") is not None:
+                return {
+                    "error": (
+                        f"reservation {diagnosis.reservation_key} has an unresolved "
+                        "retry invocation; refusing queued retirement"
+                    )
+                }
+    retired = retire(
+        diagnosis.reservation_key,
+        exact_absence=True,
+        detail=reason,
+        conclusion_state="skipped",
+        expected_worktree=diagnosis.worktree_id,
+        expected_startup_revision=current["startup_revision"],
+        require_no_native=True,
+    )
+    return {"state": retired.get("state") if isinstance(retired, dict) else None}
+
+
 def repair(diagnosis: Diagnosis, client: DispatchClient, *, reason: str) -> dict[str, Any]:
     """Execute the one supported repair for a confirmed-orphaned task: fail its
     stale reservation (freeing the exclusive key for a fresh attempt) and
@@ -505,14 +564,20 @@ def repair(diagnosis: Diagnosis, client: DispatchClient, *, reason: str) -> dict
     reservation_only = task_is_terminal or diagnosis.status == Status.QUEUED
     if diagnosis.reservation_key:
         try:
-            fail_result = client.fail_spawn(
-                diagnosis.reservation_key,
-                detail=reason,
-                force=reservation_only,
-                confirmed_absent=reservation_only,
-                release_requested=True,
+            retired = _retire_queued_releasing_reservation(
+                diagnosis, client, reason=reason,
             )
-            actions["reservation"] = {"state": fail_result.get("state")}
+            if retired is not None:
+                actions["reservation"] = retired
+            else:
+                fail_result = client.fail_spawn(
+                    diagnosis.reservation_key,
+                    detail=reason,
+                    force=reservation_only,
+                    confirmed_absent=reservation_only,
+                    release_requested=True,
+                )
+                actions["reservation"] = {"state": fail_result.get("state")}
         except Exception as exc:
             actions["reservation"] = {"error": str(exc)}
     if reservation_only:
@@ -763,3 +828,37 @@ def find_stranded_releasing_reservations(
         stale_lease_seconds=stale_lease_seconds,
         repair_orphaned=repair_orphaned,
     )
+
+
+def merge_queued_reservation_sweeps(
+    client: DispatchClient,
+    payload: dict[str, Any],
+    *,
+    repo: str,
+    label: str | None = None,
+    limit: int = 200,
+    check_live_sessions: bool = False,
+    stale_lease_seconds: float = DEFAULT_STALE_LEASE_GRACE_SECONDS,
+    repair_orphaned: bool = False,
+) -> None:
+    """Append stuck FAILED and stranded RELEASING queued-task sweeps into ``payload``."""
+    stuck_queued = find_stuck_queued_reservations(
+        client, repo=repo, label=label, limit=limit
+    )
+    if stuck_queued:
+        payload["examined"] += len(stuck_queued)
+        payload["diagnoses"].extend(d.as_dict() for d in stuck_queued)
+    releasing_queued = find_stranded_releasing_reservations(
+        client,
+        repo=repo,
+        label=label,
+        limit=limit,
+        check_live_sessions=check_live_sessions,
+        stale_lease_seconds=stale_lease_seconds,
+        repair_orphaned=repair_orphaned,
+    )
+    if releasing_queued["examined"]:
+        payload["examined"] += releasing_queued["examined"]
+        payload["diagnoses"].extend(releasing_queued["diagnoses"])
+        if repair_orphaned and releasing_queued.get("repaired"):
+            payload.setdefault("repaired", []).extend(releasing_queued["repaired"])
