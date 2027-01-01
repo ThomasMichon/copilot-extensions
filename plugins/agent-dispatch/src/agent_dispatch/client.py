@@ -765,6 +765,15 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
         expected_startup_revision: int | None = None,
         require_no_native: bool = False,
     ) -> dict[str, Any]:
+        if require_no_native or expected_worktree is not None or expected_startup_revision is not None:
+            contract = self.pool_placement_contract()
+            versions = contract.get("guarded_handleless_retire_versions")
+            if not isinstance(versions, list) or not any(
+                type(v) is int and v == 1 for v in versions
+            ):
+                raise DispatchError(
+                    426, "coordinator lacks guarded_handleless_retire_versions v1 support"
+                )
         payload: dict[str, Any] = {
             "exact_absence": exact_absence,
             "detail": detail,

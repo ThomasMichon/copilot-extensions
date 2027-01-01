@@ -158,16 +158,36 @@ def recover_stranded_releasing_reservations(
             candidates[key] = res
     if getattr(supervisor, "labels", None) or getattr(supervisor, "_configured_pool_mode", False):
         concluded_statuses = ",".join(sorted(Status.CONCLUDED))
+        page_limit = 200
+        cursor = getattr(supervisor, "_concluded_releasing_cursor", None)
+        query_kwargs: dict[str, Any] = {
+            "state": SpawnState.RELEASING,
+            "repo": getattr(supervisor, "repo", None),
+            "task_status": concluded_statuses,
+            "limit": page_limit,
+        }
+        if isinstance(cursor, tuple) and len(cursor) == 2:
+            query_kwargs["before_reserved_at"] = cursor[0]
+            query_kwargs["before_key"] = cursor[1]
         try:
-            concluded_rows = supervisor.client.list_reservations(
-                state=SpawnState.RELEASING,
-                repo=getattr(supervisor, "repo", None),
-                task_status=concluded_statuses,
-                limit=200,
-            )
+            concluded_rows = supervisor.client.list_reservations(**query_kwargs)
         except (DispatchError, httpx.TransportError, TypeError) as exc:
             log.warning("concluded releasing reservation scan failed: %s", exc)
             concluded_rows = []
+            next_cursor = cursor
+        else:
+            if len(concluded_rows) >= page_limit:
+                last = concluded_rows[-1]
+                last_ts = last.get("reserved_at")
+                last_key = last.get("key")
+                next_cursor = (
+                    (float(last_ts), str(last_key))
+                    if isinstance(last_ts, (int, float)) and isinstance(last_key, str) and last_key
+                    else None
+                )
+            else:
+                next_cursor = None
+        setattr(supervisor, "_concluded_releasing_cursor", next_cursor)
         for res in concluded_rows:
             key = str(res.get("key") or "")
             if key and key not in candidates:

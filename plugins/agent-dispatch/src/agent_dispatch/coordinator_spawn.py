@@ -731,6 +731,8 @@ def register_spawn_routes(
         resume_requested: bool | None = None,
         task_status: str | None = None,
         latest_only: bool = False,
+        before_reserved_at: float | None = None,
+        before_key: str | None = None,
         limit: int = 200,
     ) -> list[Json]:
         instance = None
@@ -769,6 +771,8 @@ def register_spawn_routes(
                 resume_requested=resume_requested,
                 task_status=task_statuses,
                 latest_only=latest_only,
+                before_reserved_at=before_reserved_at,
+                before_key=before_key,
                 limit=limit,
             ))
         ]

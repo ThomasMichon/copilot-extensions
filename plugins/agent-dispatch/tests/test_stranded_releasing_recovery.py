@@ -503,3 +503,74 @@ def test_doctor_repair_queued_pool_releasing_closes_startup_and_frees_capacity(
     after = q.get_reservation(reserved.key)
     assert after is not None and after.state == SpawnState.FAILED and after.startup_fenced
     assert place(q, task(q, exclusive_key="shared"))[1]
+
+
+def test_client_refuses_guarded_handleless_retire_against_old_coordinator() -> None:
+    """New client against an older coordinator lacking guarded_handleless_retire_versions
+    must fail closed with HTTP 426 before ever posting to /retire."""
+    import httpx
+    from agent_dispatch.queue_pool_placement import pool_placement_contract
+
+    older_contract = {
+        k: v for k, v in pool_placement_contract().items()
+        if k != "guarded_handleless_retire_versions"
+    }
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path == "/pool-placements/contract":
+            return httpx.Response(200, json=older_contract)
+        raise AssertionError(f"must not call {request.url.path} on unsupported coordinator")
+
+    client = DispatchClient("http://127.0.0.1:9999", token="tok")
+    client._http = httpx.Client(base_url="http://127.0.0.1:9999", transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(DispatchError) as exc_info:
+            client.retire_spawn(
+                "dispatch-task:t-1:1",
+                exact_absence=True,
+                expected_worktree="wt-1",
+                expected_startup_revision=1,
+                require_no_native=True,
+            )
+        assert exc_info.value.status_code == 426
+        assert "guarded_handleless_retire_versions" in str(exc_info.value)
+        assert seen_paths == ["/pool-placements/contract"]
+    finally:
+        client.close()
+
+
+def test_concluded_releasing_cursor_reaches_row_behind_200_retained_rows(
+    q: TaskQueue,
+) -> None:
+    """Cursor progression guarantees an older recoverable unbound concluded row
+    behind 200 newer retained handle-carrying rows is reached and recovered."""
+    older = q.create("older abandoned task", repo="example", labels=["unmatched"])
+    assert isinstance(older, Task)
+    older_res, _ = q.reserve_spawn(older.id, reserved_by="cli:older", now=10.0)
+    q.request_spawn_release(older_res.key, detail="embody exited 1", now=11.0)
+    q.abandon(older.id, permitted=True, reason="obsolete", now=12.0)
+
+    for idx in range(200):
+        newer = q.create(f"retained {idx}", repo="example", labels=["unmatched"])
+        assert isinstance(newer, Task)
+        res, _ = q.reserve_spawn(newer.id, reserved_by="cli:newer", now=100.0 + idx)
+        q.record_spawn(res.key, session_handle=f"live-{idx}", now=100.0 + idx)
+        q.request_spawn_release(res.key, now=100.0 + idx)
+        q.abandon(newer.id, permitted=True, reason="done", now=100.0 + idx)
+
+    atomic_client = _AtomicQueueClient(q)
+    supervisor = Supervisor(
+        cast(DispatchClient, atomic_client),
+        labels=["pool-label"],
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+    )
+    # Cycle 1 inspects the 200 newest retained rows and advances the cursor.
+    assert supervisor.recover_stranded_releasing_reservations(now=1000.0) == 0
+    still = q.get_reservation(older_res.key)
+    assert still is not None and still.state == SpawnState.RELEASING
+    # Cycle 2 continues from the cursor, reaches row #201, and recovers it.
+    assert supervisor.recover_stranded_releasing_reservations(now=1000.0) == 1
+    recovered = q.get_reservation(older_res.key)
+    assert recovered is not None and recovered.state == SpawnState.FAILED
