@@ -440,10 +440,12 @@ class ServiceConnector:
             return
         ws_session, task = entry
         if kind == "ws_data":
-            ws_session.enqueue_frame(value)
+            if not ws_session.enqueue_frame(value) and not task.done():
+                task.cancel()
         elif kind == "ws_ack":
             shape(value, {"type", "id", "seq"})
-            ws_session.on_ack(value["seq"])
+            if not ws_session.on_ack(value["seq"]) and not task.done():
+                task.cancel()
         elif kind == "ws_close":
             shape(value, {"type", "id", "code", "reason"})
             code = valid_ws_close_code(value["code"])

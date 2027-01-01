@@ -600,19 +600,23 @@ class WebSocketSession:
             high_priority=True,
         )
 
-    def enqueue_frame(self, frame: dict[str, Any]) -> None:
+    def enqueue_frame(self, frame: dict[str, Any]) -> bool:
         if self._closed:
-            return
+            return False
         try:
             self._inbox.put_nowait(frame)
+            return True
         except asyncio.QueueFull:
-            self.disconnect(1008, "ws-window-overflow")
+            self.notify_closed_nowait(1008, "ws-window-overflow")
+            return False
 
-    def on_ack(self, seq: object) -> None:
+    def on_ack(self, seq: object) -> bool:
         try:
             self._outbound.on_ack(seq)
+            return True
         except TransportError:
-            self.disconnect(1002, "invalid-ws-ack")
+            self.notify_closed_nowait(1002, "invalid-ws-ack")
+            return False
 
     def disconnect(self, code: int = 1001, reason: str = "channel-disconnected") -> None:
         if self._closed:
@@ -782,6 +786,7 @@ async def run_ws_handler(
 ) -> None:
     """Execute a connector WS handler with idempotent rejection/close guarantees."""
     try:
+        session._check_standing()
         await handler(session)
     except TransportError as exc:
         if not session.accepted and not session.closed:

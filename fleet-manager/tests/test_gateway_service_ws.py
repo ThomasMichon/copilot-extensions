@@ -1370,3 +1370,85 @@ def test_cancelled_close_releases_grant_and_writer_failure_recovers_connector(
                 monkeypatch.setattr(ws_mod, "close_socket", orig_close)
 
     asyncio.run(scenario())
+
+
+def test_expired_context_skips_handler_and_ack_inbox_faults_notify_gateway() -> None:
+    async def scenario() -> None:
+        from fleet_manager.gateway_service_handler import CallerContext
+
+        sent: list[dict[str, Any]] = []
+
+        class _RecSocket:
+            async def send_str(self, raw: str) -> None:
+                sent.append(json.loads(raw))
+
+            async def close(self, *, code: int = 1000, message: bytes = b"") -> bool:
+                return True
+
+        writer = ws_mod.ChannelWriter(_RecSocket())
+        budget = ReassemblyBudget()
+
+        # 1. Expired caller context never invokes handler and sends ws_reject(401, caller-context-expired).
+        invoked = False
+
+        async def _should_not_run(session: WebSocketSession) -> None:
+            nonlocal invoked
+            invoked = True
+            await session.accept()
+
+        expired_sess = WebSocketSession(
+            tunnel_id="1" * 48,
+            context=CallerContext("f", "g", "s", "p", int(time.time()) - 10),
+            target_path="/ws",
+            request_headers=(),
+            writer=writer,
+            budget=budget,
+        )
+        await ws_mod.run_ws_handler(expired_sess, _should_not_run)
+        assert not invoked
+        assert any(
+            f.get("type") == "ws_reject"
+            and f.get("status") == 401
+            and f.get("code") == "caller-context-expired"
+            for f in sent
+        )
+
+        # 2. Invalid ACK and inbox overflow notify Gateway with ws_close and return False.
+        sent.clear()
+        live_sess = WebSocketSession(
+            tunnel_id="2" * 48,
+            context=CallerContext("f", "g", "s", "p", int(time.time()) + 60),
+            target_path="/ws",
+            request_headers=(),
+            writer=writer,
+            budget=budget,
+        )
+        await live_sess.accept()
+        assert live_sess.on_ack(999) is False
+        await asyncio.sleep(0.02)
+        assert any(
+            f.get("type") == "ws_close" and f.get("id") == "2" * 48 and f.get("code") == 1002
+            for f in sent
+        )
+
+        sent.clear()
+        ov_sess = WebSocketSession(
+            tunnel_id="3" * 48,
+            context=CallerContext("f", "g", "s", "p", int(time.time()) + 60),
+            target_path="/ws",
+            request_headers=(),
+            writer=writer,
+            budget=budget,
+        )
+        await ov_sess.accept()
+        while not ov_sess._inbox.full():
+            assert ov_sess.enqueue_frame({"type": "ws_data"}) is True
+        assert ov_sess.enqueue_frame({"type": "ws_data"}) is False
+        await asyncio.sleep(0.02)
+        assert any(
+            f.get("type") == "ws_close" and f.get("id") == "3" * 48 and f.get("code") == 1008
+            for f in sent
+        )
+        await writer.close()
+
+    asyncio.run(scenario())
