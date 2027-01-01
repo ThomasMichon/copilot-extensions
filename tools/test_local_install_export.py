@@ -218,3 +218,32 @@ def test_selected_project_paths_names_absent_project(repository: tuple[Path, str
         match=r"selected Python project is absent or not ordinary at the source commit: budget-guidance",
     ):
         export.selected_project_paths(repo, commit, ("demo", "budget-guidance"), time.monotonic() + 30)
+
+
+def test_rename_with_retry_recovers_from_transient_windows_winerror_5(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    src = tmp_path / "candidate"
+    src.mkdir()
+    (src / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    dst = tmp_path / "target"
+    attempts = 0
+    real_rename = Path.rename
+
+    def flaky_rename(self: Path, target: Path) -> Path:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            err = PermissionError("Access is denied")
+            setattr(err, "winerror", 5)
+            raise err
+        return real_rename(self, target)
+
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(Path, "rename", flaky_rename)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    export._rename_with_retry(src, dst, deadline=time.monotonic() + 10.0)
+    assert attempts == 3
+    assert (dst / "mod.py").read_text(encoding="utf-8") == "X = 1\n"

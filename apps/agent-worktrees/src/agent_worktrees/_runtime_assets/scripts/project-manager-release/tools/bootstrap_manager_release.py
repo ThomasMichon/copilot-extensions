@@ -393,14 +393,22 @@ def _github_runner(command: list[str]) -> discovery.ReleaseRunner:
                     gh = shutil.which("gh") or ""
                     if gh:
                         pe = {k: v for k, v in os.environ.items() if k != "ARTIFACT_VERIFY_TOKEN"}
-                        try:
-                            p = subprocess.run([*command, "auth", "token"], capture_output=True, text=True, env=pe, timeout=min(timeout, 60), creationflags=flags)
-                        except FileNotFoundError as e:
-                            raise ReleaseInputsUnavailable("Repository-scoped GitHub CLI is unavailable") from e
-                        _chk(p, binary=False)
-                        t = p.stdout.strip() if p.returncode == 0 else ""
-                        if 1 <= len(t) <= 512 and not any(c.isspace() or ord(c) < 32 for c in t):
-                            direct[0], direct[1] = gh, t
+                        for i in range(2):
+                            try:
+                                p = subprocess.run([*command, "auth", "token"], capture_output=True, text=True, env=pe, timeout=min(timeout, 60), creationflags=flags)
+                            except FileNotFoundError as e:
+                                raise ReleaseInputsUnavailable("Repository-scoped GitHub CLI is unavailable") from e
+                            except subprocess.TimeoutExpired:
+                                if i == 0:
+                                    time.sleep(1.0); continue
+                                break
+                            _chk(p, binary=False)
+                            t = p.stdout.strip() if p.returncode == 0 else ""
+                            if 1 <= len(t) <= 512 and not any(c.isspace() or ord(c) < 32 for c in t):
+                                direct[0], direct[1] = gh, t; break
+                            if i == 0 and any(w in (p.stderr or "").lower() for w in ("timeout", "timed out")):
+                                time.sleep(1.0); continue
+                            break
                     resolved[0] = True
         tok = direct[1]
         if tok:
@@ -446,15 +454,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     local_fp, comps = args.local_promoted_footprint, args.component or []
+    lpf = "--local-promoted-footprint"
     if local_fp is not None:
         if args.checkout is not None or args.repository is not None:
-            parser.error("--local-promoted-footprint cannot be combined with --checkout or --repository")
+            parser.error(f"{lpf} cannot be combined with --checkout or --repository")
         if args.frozen_seeds or args.github_command is not None or args.toolchain_source != "governed":
-            parser.error("--local-promoted-footprint cannot be combined with --frozen-seeds, --github-command, or --toolchain-source")
+            parser.error(f"{lpf} cannot be combined with --frozen-seeds, --github-command, or --toolchain-source")
     elif args.checkout is None or not args.commit or not args.repository:
-        parser.error("--checkout, --commit, and --repository are required unless --local-promoted-footprint is set")
+        parser.error(f"--checkout, --commit, and --repository are required unless {lpf} is set")
     if args.published_applications and not (comps and (args.frozen_seeds or local_fp is not None)):
-        parser.error("--published-applications requires a component roster and --frozen-seeds or --local-promoted-footprint")
+        parser.error(f"--published-applications requires a component roster and --frozen-seeds or {lpf}")
     if args.toolchain_source != "governed":
         if not (args.frozen_seeds and comps):
             parser.error("--toolchain-source requires a component roster and --frozen-seeds")
@@ -480,11 +489,10 @@ def main(argv: list[str] | None = None) -> int:
             if comp_key not in comps:
                 parser.error(f"{flag_name} requires {comp_key}")
             extras[comp_key] = tuple(dict.fromkeys((*extras.get(comp_key, ()), *extra_vals)))
-    output = args.output.absolute()
-    deadline = args.deadline if args.deadline is not None else time.monotonic() + 1500
+    output, deadline = args.output.absolute(), args.deadline if args.deadline is not None else time.monotonic() + 1500
     source.preparation._remaining(deadline)
     if local_fp is not None:
-        local_folder = _promoted_footprint().parse_promoted_footprint_path(local_fp, source="--local-promoted-footprint")
+        local_folder = _promoted_footprint().parse_promoted_footprint_path(local_fp, source=lpf)
         if args.marketplace:
             if comps:
                 parser.error("marketplace export takes no component selection")
@@ -495,8 +503,8 @@ def main(argv: list[str] | None = None) -> int:
     uv_path = Path(uv)
     if local_fp is not None:
         if args.snapshot:
-            comp = comps[0]
-            print(json.dumps({"snapshot": str(prepare_local_snapshot(local_folder, output, uv_path, deadline, component=comp, extras=extras.get(comp, ()), expected_commit=args.commit))}, sort_keys=True))
+            c = comps[0]
+            print(json.dumps({"snapshot": str(prepare_local_snapshot(local_folder, output, uv_path, deadline, component=c, extras=extras.get(c, ()), expected_commit=args.commit))}, sort_keys=True))
         elif args.snapshots:
             print(json.dumps({k: str(v) for k, v in prepare_local_snapshots(local_folder, output, uv_path, deadline, components=tuple(comps), extras=extras, expected_commit=args.commit).items()}, sort_keys=True))
         else:

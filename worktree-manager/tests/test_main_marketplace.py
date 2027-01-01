@@ -319,6 +319,8 @@ def test_sync_main_marketplace_propagates_walk_error_without_advancing_state(
         suite_root=suite_root,
     )
     marker = target / main_marketplace.IN_PROGRESS_MARKER_NAME
+    # Force full-sync recovery path so os.walk pruning runs and propagates errors.
+    marker.write_text("{}\n", encoding="utf-8")
 
     def failing_walk(
         top: Path | str,
@@ -411,9 +413,11 @@ def test_sync_main_marketplace_in_place_rejects_windows_escaping_members_and_dup
     repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
     suite_root = tmp_path / "suite"
     selection = RuntimeSource("main", repo=str(repo))
-    main_marketplace.sync_main_marketplace(
+    target = main_marketplace.sync_main_marketplace(
         ResolvedSource(selection, repo, c1, t1, c2, c2), suite_root=suite_root,
     )
+    # Mark interrupted so in-place recovery runs the full _git_archive path.
+    (target / main_marketplace.IN_PROGRESS_MARKER_NAME).write_text("{}\n", encoding="utf-8")
 
     def _tar_with(member_name: str, payload: bytes) -> bytes:
         buf = io.BytesIO()
@@ -614,6 +618,193 @@ def test_sync_tree_in_place_cancels_remaining_files_on_worker_failure(
     # Expired deadline fails before writing any file.
     with pytest.raises(TimeoutError, match="Timed out syncing main-marketplace"):
         main_marketplace._sync_tree_in_place(src, dst, deadline=time.monotonic() - 1.0)
+
+
+def test_sync_main_marketplace_uses_incremental_git_diff_and_falls_back_on_lock_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+    selection = RuntimeSource("main", repo=str(repo))
+
+    target = main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
+    )
+    assert (target / "plugins" / "agent-roles" / "stale.txt").is_file()
+
+    # Clean c1 -> c2 update must use incremental git diff without full _git_archive.
+    def fail_full_archive(*_a: object, **_k: object) -> bytes:
+        raise AssertionError("incremental update must not call full _git_archive")
+
+    monkeypatch.setattr(main_marketplace, "_git_archive", fail_full_archive)
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+    )
+    assert not (target / "plugins" / "agent-roles" / "stale.txt").exists()
+    assert json.loads((target / "plugins" / "agent-roles" / "plugin.json").read_text(encoding="utf-8"))["version"] == "0.8.3-dev1"
+
+    # If state mutates before _exclusive_lock is acquired, sync releases the lock,
+    # prepares full _git_archive outside the lock, and reacquires the lock to apply.
+    monkeypatch.undo()
+    events: list[str] = []
+    real_archive = main_marketplace._git_archive
+    real_lock = main_marketplace._exclusive_lock
+    state_path = suite_root / main_marketplace.MAIN_MARKETPLACE_STATE_NAME
+    # Rewind state to c1 cleanly so incremental plan prepares for c1 -> c2, then race under lock.
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
+    )
+    from contextlib import contextmanager
+    from collections.abc import Iterator
+
+    first_lock = {"fired": False}
+
+    @contextmanager
+    def racing_lock(lock_path: Path, *, timeout: float = 30.0, deadline: float | None = None) -> Iterator[None]:
+        if not first_lock["fired"]:
+            first_lock["fired"] = True
+            (target / main_marketplace.IN_PROGRESS_MARKER_NAME).write_text("{}\n", encoding="utf-8")
+        events.append("lock_enter")
+        with real_lock(lock_path, timeout=timeout, deadline=deadline):
+            yield
+        events.append("lock_exit")
+
+    def traced_archive(co: Path, cm: str, *, deadline: float | None = None) -> bytes:
+        events.append("archive")
+        return real_archive(co, cm, deadline=deadline)
+
+    monkeypatch.setattr(main_marketplace, "_exclusive_lock", racing_lock)
+    monkeypatch.setattr(main_marketplace, "_git_archive", traced_archive)
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+    )
+    assert events == ["lock_enter", "lock_exit", "archive", "lock_enter", "lock_exit"]
+    assert json.loads(state_path.read_text(encoding="utf-8"))["commit"] == c2
+
+
+def test_incremental_sync_rejects_case_collisions_symlink_deletions_and_handles_e2big(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+    selection = RuntimeSource("main", repo=str(repo))
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
+    )
+
+    # 1. Case-insensitive collision in full ls-tree listing fails closed.
+    real_run_git = main_marketplace._run_git
+
+    def colliding_git(checkout: Path, args: list[str], **kw: object) -> subprocess.CompletedProcess[object]:
+        res = real_run_git(checkout, args, **kw)  # type: ignore[arg-type]
+        if args[:2] == ["ls-tree", "-r"]:
+            extra = b"plugins/agent-roles/README.md\0plugins/agent-roles/readme.md\0"
+            return subprocess.CompletedProcess(res.args, 0, bytes(res.stdout) + extra, b"")
+        return res
+
+    monkeypatch.setattr(main_marketplace, "_run_git", colliding_git)
+    with pytest.raises(ValueError, match="Conflicting path in main-marketplace tree"):
+        main_marketplace.sync_main_marketplace(
+            ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+        )
+
+    # 2. E2BIG on incremental git archive cleanly falls back to full _git_archive.
+    e2big_injected: list[str] = []
+    full_archive_calls: list[str] = []
+    real_archive = main_marketplace._git_archive
+
+    def e2big_git(checkout: Path, args: list[str], **kw: object) -> subprocess.CompletedProcess[object]:
+        if args[:2] == ["archive", "--format=tar"] and len(args) > 4 and args[3] == "--" and "plugins" not in args[4:]:
+            e2big_injected.append(args[2])
+            raise OSError(errno.E2BIG, "Argument list too long")
+        return real_run_git(checkout, args, **kw)  # type: ignore[arg-type]
+
+    def traced_archive(co: Path, cm: str, *, deadline: float | None = None) -> bytes:
+        full_archive_calls.append(cm)
+        return real_archive(co, cm, deadline=deadline)
+
+    monkeypatch.setattr(main_marketplace, "_run_git", e2big_git)
+    monkeypatch.setattr(main_marketplace, "_git_archive", traced_archive)
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+    )
+    assert e2big_injected == [c2]
+    assert full_archive_calls == [c2]
+    assert json.loads((suite_root / main_marketplace.MAIN_MARKETPLACE_STATE_NAME).read_text(encoding="utf-8"))["commit"] == c2
+
+    # 2b. Partial archive omitting an updated path (e.g. export-ignore) falls back to full _git_archive.
+    monkeypatch.undo()
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
+    )
+    omitted_fallback: list[str] = []
+    import io
+    import tarfile
+
+    empty_buf = io.BytesIO()
+    with tarfile.open(fileobj=empty_buf, mode="w:"):
+        pass
+    empty_tar = empty_buf.getvalue()
+
+    def omitting_git(checkout: Path, args: list[str], **kw: object) -> subprocess.CompletedProcess[object]:
+        if args[:2] == ["archive", "--format=tar"] and len(args) > 4 and args[3] == "--" and "plugins" not in args[4:]:
+            return subprocess.CompletedProcess(args, 0, empty_tar, b"")
+        return real_run_git(checkout, args, **kw)  # type: ignore[arg-type]
+
+    def traced_archive_2(co: Path, cm: str, *, deadline: float | None = None) -> bytes:
+        omitted_fallback.append(cm)
+        return real_archive(co, cm, deadline=deadline)
+
+    monkeypatch.setattr(main_marketplace, "_run_git", omitting_git)
+    monkeypatch.setattr(main_marketplace, "_git_archive", traced_archive_2)
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+    )
+    assert omitted_fallback == [c2]
+    assert json.loads((suite_root / main_marketplace.MAIN_MARKETPLACE_STATE_NAME).read_text(encoding="utf-8"))["commit"] == c2
+
+    # 3. Incremental deletion refuses to traverse a symlinked/reparse ancestor.
+    monkeypatch.undo()
+    dst = tmp_path / "del-target"
+    (dst / "sub").mkdir(parents=True)
+    real_lstat = Path.lstat
+
+    import stat as stat_mod
+
+    def reparse_lstat(self: Path) -> os.stat_result:
+        info = real_lstat(self)
+        if self == dst / "sub":
+            return os.stat_result((stat_mod.S_IFLNK | stat_mod.S_IMODE(info.st_mode), *info[1:]))
+        return info
+
+    monkeypatch.setattr(Path, "lstat", reparse_lstat)
+    with pytest.raises(ValueError, match="traverses linked path"):
+        main_marketplace._sync_tree_in_place((set(), {}, [Path("sub/stale.txt")]), dst)
+
+    # 4. Delete-before-write preserves case-only renames on case-insensitive filesystems.
+    monkeypatch.undo()
+    ci_dst = tmp_path / "case-rename"
+    ci_dst.mkdir()
+    (ci_dst / "readme.md").write_bytes(b"old\n")
+    main_marketplace._sync_tree_in_place((set(), {Path("README.md"): (b"new\n", False)}, [Path("readme.md")]), ci_dst)
+    assert (ci_dst / "README.md").read_bytes() == b"new\n"
+
+    # 5. Missing unchanged plugin.json in target triggers full-sync fallback to restore it.
+    (suite_root / main_marketplace.MAIN_MARKETPLACE_DIR_NAME / "plugins" / "efforts" / "plugin.json").unlink()
+    missing_fallback: list[str] = []
+
+    def traced_archive_3(co: Path, cm: str, *, deadline: float | None = None) -> bytes:
+        missing_fallback.append(cm)
+        return real_archive(co, cm, deadline=deadline)
+
+    monkeypatch.setattr(main_marketplace, "_git_archive", traced_archive_3)
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
+    )
+    assert missing_fallback == [c1]
+    assert (suite_root / main_marketplace.MAIN_MARKETPLACE_DIR_NAME / "plugins" / "efforts" / "plugin.json").is_file()
 
 
 
