@@ -200,3 +200,74 @@ def test_publication_directory_preserves_current_and_retained_slots(
         application.publication_directory(directory, root=tmp_path)
     assert launcher.read_bytes() == b"owned slot-local launcher\n"
     assert application.publication_directory(tmp_path / "commands", root=tmp_path) == tmp_path / "commands"
+
+
+def test_qualified_completed_slot_skips_zip_reparse_and_pre_probe_wheel_rehash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import installer_wheel_inputs as wi
+
+    slot = tmp_path / "versions" / "1.0"
+    runtime_path, bootstrap = slot / "runtime", slot / ".runtime-bootstrap"
+    runtime_path.mkdir(parents=True)
+    bootstrap.mkdir()
+    for name in (
+        "runtime_launcher.py", "versioned_runtime.py", "versioned_runtime_leases.py",
+        "versioned_runtime_source.py", "versioned_runtime_construction.py",
+        "versioned_runtime_identity.py", "versioned_runtime_fingerprint.py",
+        "versioned_runtime_publication.py", "versioned_runtime_cache.py",
+        "daemon_instance_runtime.pyz",
+    ):
+        (runtime_path / name).write_bytes(b"fixture")
+        (bootstrap / name).write_bytes(b"fixture")
+    record: dict[str, Any] = {"module": "fixture_app", "setup": [], "start": ["serve"]}
+    declaration = json.dumps(record).encode()
+    (slot / "application.json").write_bytes(declaration)
+    (slot / "runtime-source.json").write_bytes(b"{}")
+    (slot / ".runtime-input-origins.json").write_bytes(b"{}")
+
+    sha = "sha256:" + "a" * 64
+    wheel_row = {"name": "demo", "version": "1.0.0", "filename": "demo-1.0.0-py3-none-any.whl", "sha256": sha}
+    receipt = {
+        "distributions": {"demo": {"version": "1.0.0", "filename": wheel_row["filename"], "sha256": sha}},
+        "binding": {"wheels": [wheel_row]},
+    }
+    wheels = SimpleNamespace(distributions=(("demo", "1.0.0", wheel_row["filename"], sha),))
+    association = SimpleNamespace(
+        inputs={"payload_hash": "fixture", "extras": [], "local_packages": [], "excluded_packages": []},
+        source={"plugin": "fixture-app"}, source_bytes=b"{}", declaration=declaration,
+        wheels=wheels, receipt=receipt, origins={}, proof={},
+    )
+    runtime, engine = ModuleType("fixture_runtime"), ModuleType("fixture_engine")
+    setattr(runtime, "construction_lease", lambda *_a, **_kw: nullcontext())
+    setattr(runtime, "retention_lease", lambda *_a, **_kw: nullcontext())
+    setattr(runtime, "check_admission", lambda *_a, **_kw: None)
+    setattr(runtime, "is_complete", lambda *_a, **_kw: True)
+    setattr(engine, "_refuse", lambda *_a, **_kw: None)
+
+    verify_calls: list[str] = []
+    pre_verified_flags: list[bool] = []
+
+    def _verify(_w: Any, _s: Path) -> None:
+        verify_calls.append("wheels")
+
+    def _verify_installed(*_a: Any, pre_verified_wheels: bool = False, **_kw: Any) -> None:
+        pre_verified_flags.append(pre_verified_wheels)
+        if not pre_verified_wheels:
+            _verify(_a, slot)
+        _verify(_a, slot)
+
+    setattr(engine, "verify_application_wheels", _verify)
+    setattr(engine, "verify_installed_inputs", _verify_installed)
+    monkeypatch.setattr(application, "_resources", lambda _slot: (runtime, engine))
+    monkeypatch.setattr(application, "_construction_inputs", lambda *_args: association)
+    monkeypatch.setattr(
+        wi, "inspect_archive",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("completed slot must not re-parse ZIP metadata")),
+    )
+
+    with application._qualified(slot, record) as (_rt, _unchanged):
+        pass
+    assert pre_verified_flags == [True]
+    # 1 pre-probe in _inspect_application_wheels(completed=True) + 1 post-probe in verify_installed_inputs + 1 verify_on_exit
+    assert len(verify_calls) == 3
