@@ -272,7 +272,7 @@ def recover_stranded_releasing_reservations(
                     expected_startup_revision=current.get("startup_revision"),
                     require_no_native=True,
                 )
-            except (DispatchError, TaskError):
+            except (DispatchError, TaskError, httpx.TransportError):
                 log.exception(
                     "failed to auto-recover confirmed-absent pool releasing reservation %s",
                     key,
@@ -307,7 +307,7 @@ def recover_stranded_releasing_reservations(
                     "(copilot-extensions#3179)"
                 ),
             )
-        except DispatchError:
+        except (DispatchError, httpx.TransportError):
             log.exception(
                 "failed to auto-recover stranded releasing reservation %s", key
             )

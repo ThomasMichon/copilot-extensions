@@ -493,6 +493,7 @@ def test_doctor_repair_queued_pool_releasing_closes_startup_and_frees_capacity(
     queued_task = atomic_client.get(requested.id)
     assert queued_task["status"] == "queued"
     monkeypatch.setattr(doctor, "_default_local_machine", lambda: "host-a")
+    monkeypatch.setattr(doctor, "_default_worktree_directory_present", lambda _wt, **_k: False)
     monkeypatch.setattr(doctor, "resolve_worktree", lambda _wt, **_k: {"status": "absent"})
 
     payload = doctor.diagnose_many(
@@ -779,5 +780,72 @@ def test_doctor_repair_retains_queued_releasing_on_advisory_or_stale_envelope(
     )
     assert payload["diagnoses"][0]["verdict"] != doctor.REPAIRABLE_VERDICT
     assert payload["repaired"] == []
+    still = q.get_reservation(reserved.key)
+    assert still is not None and still.state == SpawnState.RELEASING
+
+
+@pytest.mark.parametrize("wt_status", ["finalized", "orphaned"])
+def test_doctor_repair_refuses_queued_pool_releasing_when_directory_still_present(
+    q: TaskQueue, monkeypatch: pytest.MonkeyPatch, wt_status: str,
+) -> None:
+    publish(q, pool())
+    requested = task(q, exclusive_key="shared")
+    reserved, _ = place(q, requested)
+    q.record_spawn_worktree(
+        reserved.key,
+        "wt-still-on-disk",
+        ownership="created",
+        execution_machine="host-a",
+        creating_host="host-a",
+        driver="cli",
+        allocation_project="repo-a",
+    )
+    q.request_spawn_release(reserved.key)
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET status = 'queued' WHERE id = ?", (requested.id,))
+        conn.commit()
+    atomic_client = _AtomicQueueClient(q)
+    queued_task = atomic_client.get(requested.id)
+    monkeypatch.setattr(doctor, "_default_local_machine", lambda: "host-a")
+    monkeypatch.setattr(doctor, "resolve_worktree", lambda _wt, **_k: {"status": wt_status})
+    monkeypatch.setattr(doctor, "_default_worktree_directory_present", lambda _wt, **_k: True)
+
+    payload = doctor.diagnose_many(
+        cast(DispatchClient, atomic_client), [queued_task], repair_orphaned=True,
+    )
+    assert payload["diagnoses"][0]["verdict"] == doctor.REPAIRABLE_VERDICT
+    assert "error" in payload["repaired"][0]["reservation"]
+    still = q.get_reservation(reserved.key)
+    assert still is not None and still.state == SpawnState.RELEASING and not still.startup_fenced
+
+
+def test_supervisor_recovery_catches_transport_error_on_retire_spawn(q: TaskQueue) -> None:
+    import httpx
+
+    publish(q, pool())
+    requested = task(q, exclusive_key="shared")
+    reserved, _ = place(q, requested)
+    q.record_spawn_worktree(
+        reserved.key,
+        "wt-missing",
+        ownership="created",
+        execution_machine="host-a",
+        creating_host="host-a",
+        driver="cli",
+        allocation_project="repo-a",
+    )
+    q.request_spawn_release(reserved.key)
+
+    class _FlakyClient(_AtomicQueueClient):
+        def retire_spawn(self, *_a: Any, **_k: Any) -> dict[str, Any]:
+            raise httpx.ConnectTimeout("transient timeout")
+
+    supervisor = Supervisor(
+        cast(DispatchClient, _FlakyClient(q)),
+        machine="host-a",
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        worktree_directory_present_fn=lambda _wt, _proj: False,
+    )
+    assert supervisor.recover_stranded_releasing_reservations(now=701) == 0
     still = q.get_reservation(reserved.key)
     assert still is not None and still.state == SpawnState.RELEASING

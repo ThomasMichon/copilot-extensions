@@ -485,6 +485,14 @@ def diagnose(
     return result("healthy", "no orphan signal found")
 
 
+def _default_worktree_directory_present(
+    worktree: str, *, project: str | None = None,
+) -> bool | None:
+    from .tracking import worktree_directory_present
+
+    return worktree_directory_present(worktree, project=project)
+
+
 def _retire_queued_releasing_reservation(
     diagnosis: Diagnosis, client: DispatchClient, *, reason: str,
 ) -> dict[str, Any] | None:
@@ -523,6 +531,40 @@ def _retire_queued_releasing_reservation(
                 "identity or has a live/cooling native; refusing queued retirement"
             )
         }
+    if current.get("reservation_pool_bound") is not False:
+        local_host = _default_local_machine()
+        worktree = diagnosis.worktree_id
+        creating_host = current.get("creating_host")
+        probe_project = current.get("allocation_project")
+        if (
+            not isinstance(worktree, str)
+            or not worktree
+            or current.get("worktree_ownership") != "created"
+            or not isinstance(creating_host, str)
+            or not isinstance(local_host, str)
+            or not local_host.strip()
+            or creating_host.strip().casefold() != local_host.strip().casefold()
+            or _reservation_is_remote(current, local_host)
+            or not isinstance(probe_project, str)
+            or not probe_project
+        ):
+            return {
+                "error": (
+                    f"reservation {diagnosis.reservation_key} lacks same-host "
+                    "created-worktree provenance; refusing queued pool retirement"
+                )
+            }
+        try:
+            present = _default_worktree_directory_present(worktree, project=probe_project)
+        except Exception:
+            present = None
+        if present is not False:
+            return {
+                "error": (
+                    f"worktree {worktree!r} directory is still present or "
+                    "indeterminate on disk; refusing queued pool retirement"
+                )
+            }
     snapshot_fn = getattr(client, "pool_startup_snapshot", None)
     if callable(snapshot_fn):
         snapshot = snapshot_fn(diagnosis.task_id)
