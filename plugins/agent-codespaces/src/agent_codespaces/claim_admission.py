@@ -393,15 +393,27 @@ def _admit_claim_with_receipt(
                 created_local = False
             else:
                 family = _check_owner(codespace, held, owner, force, active)
-                is_same = bool(held and lease._same_owner(lease._claim_owner(held), owner))
-                if held and not is_same:
+                existing_live_same = bool(
+                    live is not None
+                    and raw_held == live
+                    and lease._same_owner(lease._claim_owner(live), owner)
+                )
+                held_same = bool(held and lease._same_owner(lease._claim_owner(held), owner))
+                if held and not held_same:
                     lease.log.info(
                         "Taking CodeSpace '%s' claim from '%s' for '%s' (%s)",
                         codespace, lease._claim_owner(held), owner,
                         "forced" if force else "same worktree family" if family else "prior owner gone",
                     )
-                acquired_at = held.acquired_at if held and is_same else now
-                created_local = held is None or not held.worktree
+                acquired_at = (
+                    held.acquired_at if held and held_same
+                    else live.acquired_at if existing_live_same and live is not None
+                    else now
+                )
+                created_local = (
+                    not (existing_live_same and live is not None and bool(live.worktree))
+                    and (held is None or not held.worktree)
+                )
             claimed = lease.Lease(
                 codespace=codespace, effort="", pid=os.getpid(), host=lease._this_host(),
                 acquired_at=acquired_at,

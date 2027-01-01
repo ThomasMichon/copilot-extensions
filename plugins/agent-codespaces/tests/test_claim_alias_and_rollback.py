@@ -513,6 +513,28 @@ def test_interrupted_journaling_unwinds_fresh_claim_without_reacquiring_guard(
     assert retained.worktree == "/wt/a"
     assert retained.acquired_at == existing.acquired_at
 
+    # Pre-existing tokenless exclusive claim that was live at the initial snapshot
+    # but crosses TTL while L2 acquisition is unavailable must STILL be treated as
+    # pre-existing custody (not fresh), so interrupted journaling preserves it.
+    real_time = time.time
+    clock = [real_time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    existing_ttl = lease_mod.claim("cs-j3", "/wt/a", active={"/wt/a"}, coordinate=False)
+
+    def slow_unavailable_acquire(cs: str, holder: str, **kw: Any) -> coord.L2Result:
+        clock[0] += lease_mod.DEFAULT_TTL + 60.0
+        return coord.L2Result("unavailable")
+
+    monkeypatch.setattr(coord, "acquire", slow_unavailable_acquire)
+    with pytest.raises(KeyboardInterrupt):
+        claim_admission.claim_with_receipt(
+            "cs-j3", "/wt/a", active={"/wt/a"}, holder_ref="m/p/a", journal=True,
+        )
+    retained_ttl = lease_mod.get_lease("cs-j3")
+    assert retained_ttl is not None
+    assert retained_ttl.worktree == "/wt/a"
+    assert retained_ttl.acquired_at == existing_ttl.acquired_at
+
 
 def test_ssh_target_lock_busy_rolls_back_fresh_claim_restores_borrow_and_preserves_preexisting(
     isolated_leases: Path,
