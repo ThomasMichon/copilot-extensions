@@ -719,6 +719,20 @@ def _claim_owner(lease: Lease) -> str:
     return lease.worktree or lease.effort
 
 
+def _norm_owner(owner: str) -> str:
+    """Normalize absolute worktree paths for platform-aware owner comparison."""
+    if owner and os.path.isabs(owner):
+        return os.path.normcase(os.path.normpath(owner))
+    return owner
+
+
+def _same_owner(a: str | None, b: str | None) -> bool:
+    """Compare two local claim owners, normalizing absolute paths."""
+    if not a or not b:
+        return False
+    return a == b or (os.path.isabs(a) and os.path.isabs(b) and _norm_owner(a) == _norm_owner(b))
+
+
 def _same_holder_ref(a: str | None, b: str | None) -> bool:
     """Compare the complete owner scope, ignoring only its session suffix."""
     if not isinstance(a, str) or not isinstance(b, str) or not a or not b:
@@ -808,9 +822,14 @@ def _worktree_alive(owner: str, active: set[str] | None) -> bool:
     """Treat a holder as dead only when absence is positively confirmed."""
     if not owner:
         return True
-    if active is not None and owner in active:
-        return True
     is_path = os.path.isabs(owner)
+    if active is not None:
+        if owner in active:
+            return True
+        if is_path:
+            norm = _norm_owner(owner)
+            if any(os.path.isabs(item) and _norm_owner(item) == norm for item in active):
+                return True
     if is_path:
         try:
             if os.path.exists(owner):
@@ -878,6 +897,9 @@ def claim(
         raise ClaimAdmissionRejected(str(error)) from error
 
 
+_DEFAULT_CLAIM = claim
+
+
 def claim_for_connect(
     codespace: str,
     *,
@@ -886,26 +908,15 @@ def claim_for_connect(
     session_id: str | None = None,
 ) -> str | None:
     """Resolve the caller's worktree, take the claim, and journal obligation."""
-    from . import coordination
+    from .claim_admission import claim_for_connect_with_receipt
 
-    fence_holder_ref = coordination.owner_ref(session_id=session_id)
-    if os.environ.get("AGENT_CODESPACES_DISABLE_CLAIM"):
-        return fence_holder_ref
-    claim_owner = resolve_owner_worktree(explicit=effort, session_id=session_id)
-    if not claim_owner:
-        if fence_holder_ref:
-            readiness = coordination.preflight(fence_holder_ref)
-            if readiness.rejected:
-                raise CoordinationRejected(
-                    f"{readiness.code}: {readiness.detail}"
-                )
-        return fence_holder_ref
-    claim(
-        codespace, claim_owner, force=force,
-        active=active_worktree_ids(), holder_ref=fence_holder_ref,
-        journal=True,
+    fence_holder_ref, _ = claim_for_connect_with_receipt(
+        codespace, force=force, effort=effort, session_id=session_id,
     )
     return fence_holder_ref
+
+
+_DEFAULT_CLAIM_FOR_CONNECT = claim_for_connect
 
 
 def lease_token_for(codespace: str, ttl: float = DEFAULT_TTL) -> str | None:
@@ -935,7 +946,7 @@ def release_worktree_claims(owner: str, ttl: float = DEFAULT_TTL) -> list[str]:
         selected = [
             (cs, lease)
             for cs, lease in leases.items()
-            if _claim_owner(lease) == owner
+            if _same_owner(_claim_owner(lease), owner)
         ]
     return [
         name for name, held in selected

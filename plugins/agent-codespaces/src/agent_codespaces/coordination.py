@@ -40,6 +40,9 @@ from agent_procutil import no_window_flags
 
 log = logging.getLogger("agent-codespaces")
 _RUN_CWD: ContextVar[str | None] = ContextVar("agent_codespaces_coordination_cwd", default=None)
+_RUN_TIMEOUT: ContextVar[float | None] = ContextVar(
+    "agent_codespaces_coordination_timeout", default=None,
+)
 
 #: Exit codes from ``agent-worktrees lease`` (see lease_cli.run_lease).
 _EXIT_OK = 0
@@ -172,6 +175,16 @@ def working_directory(cwd: str | None) -> Iterator[None]:
         _RUN_CWD.reset(token)
 
 
+@contextmanager
+def bounded_timeout(seconds: float | None) -> Iterator[None]:
+    """Cap nested ``agent-worktrees`` coordination probes to ``seconds``."""
+    token = _RUN_TIMEOUT.set(seconds)
+    try:
+        yield
+    finally:
+        _RUN_TIMEOUT.reset(token)
+
+
 class LeaseTimeoutError(RuntimeError):
     """Raised when a strict lease operation exceeds its subprocess timeout."""
 
@@ -185,14 +198,18 @@ def _run(
     from . import worktrees
 
     effective_cwd = cwd if cwd is not None else _RUN_CWD.get()
+    timeout_override = _RUN_TIMEOUT.get()
+    effective_timeout = (
+        min(timeout, timeout_override) if timeout_override is not None else timeout
+    )
     if worktrees.explicit_context():
         try:
-            return worktrees.run(*args, timeout=timeout, cwd=effective_cwd)
+            return worktrees.run(*args, timeout=effective_timeout, cwd=effective_cwd)
         except ContextRefused as exc:
             if raise_on_timeout and isinstance(exc.__cause__, subprocess.TimeoutExpired):
                 cmd = " ".join(args[:2])
                 raise LeaseTimeoutError(
-                    f"agent-worktrees {cmd} timed out after {timeout:g}s"
+                    f"agent-worktrees {cmd} timed out after {effective_timeout:g}s"
                 ) from exc.__cause__
             raise
     aw = _aw()
@@ -201,21 +218,35 @@ def _run(
     try:
         return subprocess.run(
             [aw, *args],
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True, text=True, timeout=effective_timeout,
             cwd=effective_cwd,
             creationflags=_creationflags(),
         )
     except subprocess.TimeoutExpired as exc:
-        log.debug("agent-worktrees %s timed out after %gs", args[:2], timeout)
+        log.debug("agent-worktrees %s timed out after %gs", args[:2], effective_timeout)
         if raise_on_timeout:
             cmd = " ".join(args[:2])
             raise LeaseTimeoutError(
-                f"agent-worktrees {cmd} timed out after {timeout:g}s"
+                f"agent-worktrees {cmd} timed out after {effective_timeout:g}s"
             ) from exc
         return None
     except Exception as exc:  # binstub vanished / exec error -> unavailable
         log.debug("agent-worktrees %s failed to run: %s", args[:2], exc)
         return None
+
+
+def owner_worktree_dir(*, session_id: str | None = None) -> str | None:
+    """Resolve the authoritative worktree directory for the current scoped cwd."""
+    from .worktrees import validate_context
+
+    validate_context()
+    args = ["get", "worktree-dir"]
+    if session_id:
+        args += ["--session-id", session_id]
+    proc = _run(args, timeout=10)
+    if proc is None or proc.returncode != _EXIT_OK:
+        return None
+    return proc.stdout.strip() or None
 
 
 def owner_ref(explicit: str | None = None, session_id: str | None = None) -> str | None:

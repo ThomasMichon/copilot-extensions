@@ -166,7 +166,7 @@ def _original_holder(name: str, held: lease.Lease, shared: dict[str, Any]) -> st
     )
     if (
         held.host == lease._this_host()
-        and (lease.resolve_owner_worktree() == owner or same_epoch)
+        and (lease._same_owner(lease.resolve_owner_worktree(), owner) or same_epoch)
         and lease._same_holder_ref(coordination.owner_ref(), holder)
     ):
         return holder
@@ -283,7 +283,7 @@ def _release_claim(name: str, owner: str, expected: lease.Lease | None) -> bool:
         progress = pending_returns().get(name)
     if expected is not None and held != expected:
         raise RuntimeError(f"Local ownership of '{name}' changed before return; current claim is retained")
-    if held is None or lease._claim_owner(held) != owner:
+    if held is None or not lease._same_owner(lease._claim_owner(held), owner):
         return False
     if held.lease_token:
         shared = None if progress else coordination.inspect(name)
