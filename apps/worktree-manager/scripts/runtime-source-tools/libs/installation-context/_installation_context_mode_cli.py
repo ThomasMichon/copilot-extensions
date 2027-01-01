@@ -671,6 +671,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     management_parser = subparsers.add_parser("probe-management-publication")
     _add_mode_arguments(management_parser)
+    management_parser.add_argument("--source-payload-root")
 
     probe_parser = subparsers.add_parser("probe-legacy")
     _add_mode_arguments(probe_parser)
@@ -953,47 +954,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         else:
             mode_arguments = {
-                "legacy_root": arguments.legacy_root,
-                "legacy_probe": legacy_probe,
-                "policy_path": arguments.policy_path,
-                "payload_root": arguments.payload_root,
-                "plugin_id": arguments.plugin_id,
-                "copilot_home": arguments.copilot_home,
-                "project_root": arguments.project_root,
-                "durable_home": arguments.durable_home,
-                "context": arguments.context,
-                "expected_marketplace_id": arguments.expected_marketplace_id,
-                "expected_plugin_id": arguments.expected_plugin_id,
-                "expected_payload_root": arguments.expected_payload_root,
-                "expected_cell_root": arguments.expected_cell_root,
-                "source_descriptor": descriptor,
+                "legacy_root": arguments.legacy_root, "legacy_probe": legacy_probe,
+                "policy_path": arguments.policy_path, "payload_root": arguments.payload_root,
+                "plugin_id": arguments.plugin_id, "copilot_home": arguments.copilot_home,
+                "project_root": arguments.project_root, "durable_home": arguments.durable_home,
+                "context": arguments.context, "expected_marketplace_id": arguments.expected_marketplace_id,
+                "expected_plugin_id": arguments.expected_plugin_id, "expected_payload_root": arguments.expected_payload_root,
+                "expected_cell_root": arguments.expected_cell_root, "source_descriptor": descriptor,
                 "marketplace_key": arguments.marketplace_key,
             }
-            if arguments.action == "status":
-                result = _resolve_cli_status(arguments, mode_arguments)
+            if arguments.action == "status": result = _resolve_cli_status(arguments, mode_arguments)
             elif arguments.action == "probe-management-publication":
+                if arguments.source_payload_root: mode_arguments["source_payload_root"] = arguments.source_payload_root
                 borrow_runtime_publication(**mode_arguments)
                 result = resolve_runtime_deployment(**mode_arguments)
                 result["managementPublication"] = True
-            elif arguments.action in {"deployment-status", "probe-plugin-publication"}:
-                result = resolve_runtime_deployment(**mode_arguments)
-            elif arguments.action == "runtime-profile-policy":
-                result = resolve_runtime_profile_policy(
-                    backend=arguments.backend, retained_backend=arguments.retained_backend,
-                    existing_installation=arguments.existing_installation, **mode_arguments,
-                )
-            else:
-                result = probe_legacy_entrypoint(**mode_arguments)
+            elif arguments.action in {"deployment-status", "probe-plugin-publication"}: result = resolve_runtime_deployment(**mode_arguments)
+            elif arguments.action == "runtime-profile-policy": result = resolve_runtime_profile_policy(backend=arguments.backend, retained_backend=arguments.retained_backend, existing_installation=arguments.existing_installation, **mode_arguments)
+            else: result = probe_legacy_entrypoint(**mode_arguments)
         json.dump(result, sys.stdout, ensure_ascii=False, separators=(",", ":"))
         sys.stdout.write("\n")
-        if arguments.action == "probe-legacy" and not result["allowMutation"]:
-            return 3
-        if arguments.action == "probe-plugin-publication" and not result["deployment"]["allowPluginPublication"]:
-            return 3
-        if arguments.action == "guest-status" and result["status"] != "ready":
-            return 1
-        if arguments.action == "runtime-profile-policy" and result["runtimeProfiles"]["status"] != "ready":
-            return 1
+        if arguments.action == "probe-legacy" and not result["allowMutation"]: return 3
+        if arguments.action == "probe-plugin-publication" and not result["deployment"]["allowPluginPublication"]: return 3
+        if arguments.action == "guest-status" and result["status"] != "ready": return 1
+        if arguments.action == "runtime-profile-policy" and result["runtimeProfiles"]["status"] != "ready": return 1
         return 0
     except InstallationContextError as error:
         print(f"installation-context: {error}", file=sys.stderr)

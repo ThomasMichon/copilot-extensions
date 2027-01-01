@@ -29,6 +29,7 @@ from .local_marketplace_redirects import append_git_exclude_rule as append_git_e
 _TERMINAL_STATUSES = frozenset({"finalizing", "complete", "completed", "finalized", "archived"})
 _MANAGED_REPO_CLASSES = frozenset({"worktree", "knowledge"})
 _DEFAULT_UPSTREAM_GITHUB_REPO = "thomasmichon/copilot-extensions"
+_DEFAULT_UPSTREAM_HTTPS_URL = "https://github.com/thomasmichon/copilot-extensions"
 _GITIGNORE_PROBE_RELPATHS = (
     Path(".gitignore"),
     Path(".github") / ".gitignore",
@@ -280,14 +281,8 @@ def load_config_cached(repo_name: str, cache: dict[str, cfg.Config | None]) -> c
     return result
 
 
-def is_healable_footprint_marketplace_entry(
-    current: Any,
-    override: PromotedMarketplaceOverride,
-    *,
-    had_prior_ledger: bool = False,
-    suite_root: Path | None = None,
-) -> bool:
-    """True when ``current`` is a default/footprint entry safe to reconcile to ``override``."""
+def is_default_upstream_marketplace_entry(current: Any) -> bool:
+    """True when ``current`` is the default unpinned upstream GitHub or legacy HTTPS entry."""
     if not isinstance(current, dict) or set(current) != {"source"}:
         return False
     source = current.get("source")
@@ -297,11 +292,40 @@ def is_healable_footprint_marketplace_entry(
     if kind == "github":
         repo = source.get("repo")
         return (
-            set(source) == {"source", "repo"}
+            set(source) <= {"source", "repo", "ref"}
+            and source.get("ref") in (None, "")
             and isinstance(repo, str)
-            and repo.strip().casefold() == _DEFAULT_UPSTREAM_GITHUB_REPO
+            and repo.strip().strip("/").casefold().removesuffix(".git") == _DEFAULT_UPSTREAM_GITHUB_REPO
         )
-    if kind != "directory":
+    if kind in ("git", "url"):
+        url = source.get("url")
+        if (
+            set(source) <= {"source", "url", "ref"}
+            and source.get("ref") in (None, "")
+            and isinstance(url, str)
+            and "@" not in url
+        ):
+            normalized = url.strip().rstrip("/")
+            if normalized.lower().endswith(".git"):
+                normalized = normalized[:-4]
+            return normalized.casefold() == _DEFAULT_UPSTREAM_HTTPS_URL
+    return False
+
+
+def is_healable_footprint_marketplace_entry(
+    current: Any,
+    override: PromotedMarketplaceOverride,
+    *,
+    had_prior_ledger: bool = False,
+    suite_root: Path | None = None,
+) -> bool:
+    """True when ``current`` is a default/footprint entry safe to reconcile to ``override``."""
+    if is_default_upstream_marketplace_entry(current):
+        return True
+    if not isinstance(current, dict) or set(current) != {"source"}:
+        return False
+    source = current.get("source")
+    if not isinstance(source, dict) or source.get("source") != "directory":
         return False
     raw_path = source.get("path")
     if not isinstance(raw_path, str) or not raw_path.strip():

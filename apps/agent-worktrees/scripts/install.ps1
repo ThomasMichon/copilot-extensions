@@ -429,48 +429,22 @@ print(json.dumps(sys.executable, ensure_ascii=True))
             throw 'The supplied bootstrap Python must be an existing absolute executable.'
         }
         $admissionPython = & $probeAdmissionPython -Candidate $BootstrapPython
-        if (-not $admissionPython) {
-            throw "The supplied bootstrap Python must be a working $admissionRequirement executable outside removable uninstall content."
-        }
+        if (-not $admissionPython) { throw "The supplied bootstrap Python must be a working $admissionRequirement executable outside removable uninstall content." }
     } elseif (Test-Path -LiteralPath (Join-Path $admissionPayload 'scripts\bootstrap-python-launcher.txt')) {
         $selector = Join-Path $admissionPayload 'scripts\_bootstrap_python\select.ps1'
-        if (-not (Test-Path -LiteralPath $selector -PathType Leaf)) {
-            throw 'The declared command bootstrap selector is unavailable; update the owning payload.'
-        }
-        # An installer is an installation-authority context: unlike ordinary
-        # commands it may prepare the declared managed Python, so a host whose
-        # payload first declares it does not fail with managed-python-not-prepared.
-        $selectedBootstrap = @(if ($Action -in @('uninstall', 'status', 'start', 'stop')) {
-            & $selector
-        } else {
-            & $selector -Operation Prepare -TimeoutMilliseconds 600000
-        }) | Where-Object { $_ } | Select-Object -Last 1
+        if (-not (Test-Path -LiteralPath $selector -PathType Leaf)) { throw 'The declared command bootstrap selector is unavailable; update the owning payload.' }
+        # Installer is an installation-authority context and may prepare declared managed Python.
+        $selectedBootstrap = @(if ($Action -in @('uninstall', 'status', 'start', 'stop')) { & $selector } else { & $selector -Operation Prepare -TimeoutMilliseconds 600000 }) | Where-Object { $_ } | Select-Object -Last 1
         $admissionPython = & $probeAdmissionPython -Candidate $selectedBootstrap
-        if (-not $admissionPython) {
-            throw "The declared uv-managed bootstrap Python must be a working $admissionRequirement executable outside removable uninstall content."
-        }
+        if (-not $admissionPython) { throw "The declared uv-managed bootstrap Python must be a working $admissionRequirement executable outside removable uninstall content." }
     }
-    $admissionLauncher = if (-not $admissionPython -and $Action -ne 'uninstall') {
-        Get-Command py -CommandType Application -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-    } else { $null }
+    $admissionLauncher = if (-not $admissionPython -and $Action -ne 'uninstall') { Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 } else { $null }
     if ($admissionLauncher) {
         $admissionPython = & $probeAdmissionPython -Candidate $admissionLauncher.Source -Prefix @('-3')
         if (-not $admissionPython) {
             $inventoryPreviousErrorAction = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
-            try {
-                $inventoryError = ''
-                $inventoryOutput = & $invokeAdmissionPython -Candidate $admissionLauncher.Source `
-                    -Arguments @('-0') -ErrorOutput ([ref]$inventoryError)
-                $inventory = @($inventoryOutput, $inventoryError)
-                $inventoryCode = $LASTEXITCODE
-            } catch {
-                $inventory = @()
-                $inventoryCode = 1
-            } finally {
-                $ErrorActionPreference = $inventoryPreviousErrorAction
-            }
+            try { $inventoryError = ''; $inventoryOutput = & $invokeAdmissionPython -Candidate $admissionLauncher.Source -Arguments @('-0') -ErrorOutput ([ref]$inventoryError); $inventory = @($inventoryOutput, $inventoryError); $inventoryCode = $LASTEXITCODE } catch { $inventory = @(); $inventoryCode = 1 } finally { $ErrorActionPreference = $inventoryPreviousErrorAction }
             if ($inventoryCode -eq 0) {
                 foreach ($entry in (($inventory -join "`n") -split '\r?\n')) {
                     if ([string]$entry -match '^\s*(-(?:V:)?[^\s*]+)(?:\s|\*|$)') {
@@ -493,22 +467,12 @@ print(json.dumps(sys.executable, ensure_ascii=True))
         }
     }
     if (-not $admissionPython -and $Action -eq 'uninstall') {
-        foreach ($launcher in @(Get-Command py -All -CommandType Application -ErrorAction SilentlyContinue |
-                Where-Object { $_.Source -notmatch '[\\/]WindowsApps[\\/]' })) {
+        foreach ($launcher in @(Get-Command py -All -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -notmatch '[\\/]WindowsApps[\\/]' })) {
             $listingPreference = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
-            try {
-                $listingError = ''
-                $listed = @(& $invokeAdmissionPython -Candidate $launcher.Source `
-                    -Arguments @('-0p') -ErrorOutput ([ref]$listingError))
-                $listingCode = $LASTEXITCODE
-            } catch {
-                $listed = @()
-                $listingCode = 1
-            } finally { $ErrorActionPreference = $listingPreference }
+            try { $listingError = ''; $listed = @(& $invokeAdmissionPython -Candidate $launcher.Source -Arguments @('-0p') -ErrorOutput ([ref]$listingError)); $listingCode = $LASTEXITCODE } catch { $listed = @(); $listingCode = 1 } finally { $ErrorActionPreference = $listingPreference }
             if ($listingCode -ne 0) { continue }
-            foreach ($entry in [regex]::Matches(($listed -join "`n"),
-                    '(?m)([A-Za-z]:[\\/].*python(?:[0-9.]*)?\.exe)"?\s*$')) {
+            foreach ($entry in [regex]::Matches(($listed -join "`n"), '(?m)([A-Za-z]:[\\/].*python(?:[0-9.]*)?\.exe)"?\s*$')) {
                 $candidate = $entry.Groups[1].Value
                 if (-not [IO.File]::Exists($candidate)) { continue }
                 $admissionPython = & $probeAdmissionPython -Candidate $candidate
@@ -519,22 +483,13 @@ print(json.dumps(sys.executable, ensure_ascii=True))
     }
     if (-not $admissionPython) { throw "Attributable runtime admission requires an existing $admissionRequirement executable outside removable uninstall content." }
     if ($nativeDriverRequired) {
-        $driverArguments = @(
-            '-I', '-S', '-B', '-X', 'utf8', (Join-Path $admissionPayload 'scripts\runtime_install_driver.py'),
-            '--payload', $admissionPayload, '--root', $InstallDir,
-            '--shell', (Get-Process -Id $PID).Path, '--action', $Action.ToLowerInvariant()
-        )
+        $driverArguments = @('-I', '-S', '-B', '-X', 'utf8', (Join-Path $admissionPayload 'scripts\runtime_install_driver.py'), '--payload', $admissionPayload, '--root', $InstallDir, '--shell', (Get-Process -Id $PID).Path, '--action', $Action.ToLowerInvariant())
         if ($ProjectName) { $driverArguments += @('--project-name', $ProjectName) }
         if ($RuntimeOnly) { $driverArguments += '--runtime-only' }
         if ($BootstrapPython) { $driverArguments += @('--bootstrap-python', $BootstrapPython) }
         if ($InstallSource) { $driverArguments += @('--install-source', $InstallSource) }
-        if ($WheelProfile) {
-            $driverArguments += @('--wheel-profile', $WheelProfile, '--wheel-directory', $WheelDirectory,
-                '--wheel-python', $WheelPython, '--wheel-uv', $WheelUv)
-        }
-        if ($PSBoundParameters.ContainsKey('InputTimeout')) {
-            $driverArguments += @('--input-timeout', $InputTimeout.ToString([Globalization.CultureInfo]::InvariantCulture))
-        }
+        if ($WheelProfile) { $driverArguments += @('--wheel-profile', $WheelProfile, '--wheel-directory', $WheelDirectory, '--wheel-python', $WheelPython, '--wheel-uv', $WheelUv) }
+        if ($PSBoundParameters.ContainsKey('InputTimeout')) { $driverArguments += @('--input-timeout', $InputTimeout.ToString([Globalization.CultureInfo]::InvariantCulture)) }
         if ($RuntimeSourceDescriptor) { $driverArguments += @('--source-descriptor', $RuntimeSourceDescriptor) }
         if ($Owner) { $driverArguments += @('--owner', $Owner) }
         if ($Force) { $driverArguments += '--force' }
@@ -542,120 +497,56 @@ print(json.dumps(sys.executable, ensure_ascii=True))
         if ($ProvisionMissingRuntime) { $driverArguments += '--provision-missing-runtime' }
         if ($RemoveConfig) { $driverArguments += '--remove-config' }
         $driverParticipant = $env:AGENT_WORKTREES_NATIVE_INSTALLATION -eq '1'
-        if ($env:AGENT_WORKTREES_FIRST_USE_NO_WAIT -eq '1' -and -not $driverParticipant) {
-            $driverArguments += '--fail-if-busy'
-        }
+        if ($env:AGENT_WORKTREES_FIRST_USE_NO_WAIT -eq '1' -and -not $driverParticipant) { $driverArguments += '--fail-if-busy' }
         if ($env:AGENT_WORKTREES_FIRST_USE_NO_WAIT -eq '1' -and $env:AGENT_WORKTREES_FIRST_USE_EXPECTED_SNAPSHOT) {
-            if ($env:AGENT_WORKTREES_FIRST_USE_EXPECTED_SNAPSHOT -ceq '::absent::') {
-                $driverArguments += '--expect-no-snapshot'
-            } else {
-                $driverArguments += @('--selected-snapshot', $env:AGENT_WORKTREES_FIRST_USE_EXPECTED_SNAPSHOT)
-            }
+            if ($env:AGENT_WORKTREES_FIRST_USE_EXPECTED_SNAPSHOT -ceq '::absent::') { $driverArguments += '--expect-no-snapshot' } else { $driverArguments += @('--selected-snapshot', $env:AGENT_WORKTREES_FIRST_USE_EXPECTED_SNAPSHOT) }
         }
         if ($driverParticipant) { $driverArguments += '--check-native' }
         $driverPreviousErrorAction = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        try {
-            & $invokeAdmissionPython -Candidate $admissionPython -Arguments $driverArguments -StreamOutput
-            $driverExitCode = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $driverPreviousErrorAction
-        }
-        if (-not $driverParticipant -or $driverExitCode -ne 0) {
-            Complete-InstallerDiagnostics $driverExitCode
-            exit $driverExitCode
-        }
+        try { & $invokeAdmissionPython -Candidate $admissionPython -Arguments $driverArguments -StreamOutput; $driverExitCode = $LASTEXITCODE } finally { $ErrorActionPreference = $driverPreviousErrorAction }
+        if (-not $driverParticipant -or $driverExitCode -ne 0) { Complete-InstallerDiagnostics $driverExitCode; exit $driverExitCode }
     }
     if (-not $ContextualInstall) {
-        $admissionArgs = @(
-            '-I', '-S', '-B', '-X', 'utf8', (Join-Path $admissionPayload 'scripts\command_binding.py'),
-            '--payload-root', $admissionPayload, '--plugin-id', 'agent-worktrees',
-            '--legacy-root', $InstallDir, '--source-payload-root', $admissionSource,
-            '--project-root', $admissionProject
-        )
+        $admissionArgs = @('-I', '-S', '-B', '-X', 'utf8', (Join-Path $admissionPayload 'scripts\command_binding.py'), '--payload-root', $admissionPayload, '--plugin-id', 'agent-worktrees', '--legacy-root', $InstallDir, '--source-payload-root', $admissionSource, '--project-root', $admissionProject)
         if ($RuntimeSourceDescriptor) { $admissionArgs += @('--source-descriptor', $RuntimeSourceDescriptor) }
         $admissionOperation = if ($Action -eq 'uninstall') { 'teardown' } else { 'publish' }
         if ($env:COPILOT_EXTENSIONS_COMMAND_LIFECYCLE) {
-            & $invokeAdmissionPython -Candidate $admissionPython -StreamOutput -Arguments (
-                $admissionArgs + @('--check-lifecycle', '--lifecycle-operation', $admissionOperation))
-            if ($LASTEXITCODE -ne 0) {
-                $admissionExit = $LASTEXITCODE
-                Complete-InstallerDiagnostics $admissionExit
-                exit $admissionExit
-            }
+            & $invokeAdmissionPython -Candidate $admissionPython -StreamOutput -Arguments ($admissionArgs + @('--check-lifecycle', '--lifecycle-operation', $admissionOperation))
+            if ($LASTEXITCODE -ne 0) { $admissionExit = $LASTEXITCODE; Complete-InstallerDiagnostics $admissionExit; exit $admissionExit }
         } else {
             $admissionForward = @()
             foreach ($key in $PSBoundParameters.Keys) {
                 $value = $PSBoundParameters[$key]
-                if ($value -is [System.Management.Automation.SwitchParameter]) {
-                    if ($value.IsPresent) { $admissionForward += "-$key" }
-                } else {
-                    $admissionForward += "-$key"
-                    $admissionForward += [string]$value
-                }
+                if ($value -is [System.Management.Automation.SwitchParameter]) { if ($value.IsPresent) { $admissionForward += "-$key" } } else { $admissionForward += @("-$key", [string]$value) }
             }
-            if ($Action -eq 'stamp') { $admissionArgs += '--deferred-runtime' }
-            elseif ($Action -eq 'uninstall') { $admissionArgs += '--teardown' }
-            if ($Action -in @('install', 'update')) {
-                $admissionArgs += @('--human-operation', $Action.ToLowerInvariant())
-            }
+            if ($Action -eq 'stamp') { $admissionArgs += '--deferred-runtime' } elseif ($Action -eq 'uninstall') { $admissionArgs += '--teardown' }
+            if ($Action -in @('install', 'update')) { $admissionArgs += @('--human-operation', $Action.ToLowerInvariant()) }
             $admissionPreviousErrorAction = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
             try {
-                & $invokeAdmissionPython -Candidate $admissionPython -StreamOutput -Arguments (
-                    $admissionArgs + @('--run-lifecycle', '--',
-                        (Get-Process -Id $PID).Path, '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass',
-                        '-File', $PSCommandPath) + $admissionForward)
+                & $invokeAdmissionPython -Candidate $admissionPython -StreamOutput -Arguments ($admissionArgs + @('--run-lifecycle', '--', (Get-Process -Id $PID).Path, '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath) + $admissionForward)
                 $admissionExitCode = $LASTEXITCODE
-            } finally {
-                $ErrorActionPreference = $admissionPreviousErrorAction
-            }
+            } finally { $ErrorActionPreference = $admissionPreviousErrorAction }
             Complete-InstallerDiagnostics $admissionExitCode
             exit $admissionExitCode
         }
     }
 }
 # === end command-lifecycle: admission before staging ===
-$RuntimeInputPlugin = if (
-    $env:COPILOT_PLUGIN_INSTALL_STAGED -eq 'context-install' -and
-    $env:AGENT_WORKTREES_RUNTIME_INPUTS
-) {
-    [IO.Path]::GetFullPath($env:AGENT_WORKTREES_RUNTIME_INPUTS)
-} else {
-    (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-}
+$RuntimeInputPlugin = if ($env:COPILOT_PLUGIN_INSTALL_STAGED -eq 'context-install' -and $env:AGENT_WORKTREES_RUNTIME_INPUTS) { [IO.Path]::GetFullPath($env:AGENT_WORKTREES_RUNTIME_INPUTS) } else { (Resolve-Path (Join-Path $PSScriptRoot '..')).Path }
 if ($ContextualInstall) {
     Set-Location -LiteralPath $env:USERPROFILE
     [IO.Directory]::SetCurrentDirectory($env:USERPROFILE)
-    if ($Action -notin @('install', 'update', 'status', 'repair', 'dev', 'dev-release', 'publish-runtime-helpers')) {
-        Write-Error "Structured installation context does not support action '$Action'."
-        exit 1
-    }
-    if (-not $InstallDirSpecified) {
-        Write-Error 'Structured installation context requires -InstallDir.'
-        exit 1
-    }
+    if ($Action -notin @('install', 'update', 'status', 'repair', 'dev', 'dev-release', 'publish-runtime-helpers')) { Write-Error "Structured installation context does not support action '$Action'."; exit 1 }
+    if (-not $InstallDirSpecified) { Write-Error 'Structured installation context requires -InstallDir.'; exit 1 }
     $contextPath = [IO.Path]::GetFullPath($env:COPILOT_EXTENSIONS_CONTEXT)
-    if (-not (Test-Path -LiteralPath $contextPath -PathType Leaf)) {
-        Write-Error 'Structured installation context is unavailable.'
-        exit 1
-    }
-    $contextPayload = if ($env:COPILOT_PLUGIN_STAGED_FROM -and
-        (($PSScriptRoot -replace '\\', '/') -notmatch '/\.copilot/installed-plugins/')) {
-        [IO.Path]::GetFullPath($env:COPILOT_PLUGIN_STAGED_FROM)
-    } else {
-        (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-    }
+    if (-not (Test-Path -LiteralPath $contextPath -PathType Leaf)) { Write-Error 'Structured installation context is unavailable.'; exit 1 }
+    $contextPayload = if ($env:COPILOT_PLUGIN_STAGED_FROM -and (($PSScriptRoot -replace '\\', '/') -notmatch '/\.copilot/installed-plugins/')) { [IO.Path]::GetFullPath($env:COPILOT_PLUGIN_STAGED_FROM) } else { (Resolve-Path (Join-Path $PSScriptRoot '..')).Path }
     $contextHelper = Join-Path $PSScriptRoot 'installation-context\installation-context.ps1'
-    if (-not (Test-Path -LiteralPath $contextHelper -PathType Leaf)) {
-        Write-Error 'Installation-context validator is unavailable.'
-        exit 1
-    }
+    if (-not (Test-Path -LiteralPath $contextHelper -PathType Leaf)) { Write-Error 'Installation-context validator is unavailable.'; exit 1 }
     $contextPortableHelper = Join-Path $NativeScriptRoot 'installation-context\installation_context.py'
-    if ($BootstrapPython -and -not (Test-Path -LiteralPath $contextPortableHelper -PathType Leaf)) {
-        Write-Error 'Portable installation-context validator is unavailable.'
-        exit 1
-    }
+    if ($BootstrapPython -and -not (Test-Path -LiteralPath $contextPortableHelper -PathType Leaf)) { Write-Error 'Portable installation-context validator is unavailable.'; exit 1 }
     function Invoke-InstallerContextQuery {
         param([hashtable]$Query, [switch]$ValidateStatus)
         if (-not $BootstrapPython) {
@@ -663,18 +554,8 @@ if ($ContextualInstall) {
             & $contextHelper @Query
             return
         }
-        $flags = @{
-            Context = '--context'
-            DurableHome = '--durable-home'
-            ExpectedPluginId = '--expected-plugin-id'
-            ExpectedPayloadRoot = '--expected-payload-root'
-            PayloadRoot = '--payload-root'
-            PluginId = '--plugin-id'
-            LegacyRoot = '--legacy-root'
-        }
-        $reader = if ($ValidateStatus) {
-            Join-Path $NativeScriptRoot 'read_installation_context.py'
-        } else { $contextPortableHelper }
+        $flags = @{ Context='--context'; DurableHome='--durable-home'; ExpectedPluginId='--expected-plugin-id'; ExpectedPayloadRoot='--expected-payload-root'; PayloadRoot='--payload-root'; PluginId='--plugin-id'; LegacyRoot='--legacy-root' }
+        $reader = if ($ValidateStatus) { Join-Path $NativeScriptRoot 'read_installation_context.py' } else { $contextPortableHelper }
         if (-not [IO.File]::Exists($reader)) { throw 'Portable installation-context reader is unavailable.' }
         $nativeArguments = @('-I', '-S', '-B', '-X', 'utf8', $reader)
         if (-not $ValidateStatus) { $nativeArguments += $Query.Action }
@@ -689,177 +570,94 @@ if ($ContextualInstall) {
         if (-not [string]::IsNullOrEmpty($document)) { return $document }
     }
     $contextDurableHome = $contextPath
-    1..5 | ForEach-Object {
-        $contextDurableHome = Split-Path -Parent $contextDurableHome
-    }
+    1..5 | ForEach-Object { $contextDurableHome = Split-Path -Parent $contextDurableHome }
     $hostExe = (Get-Process -Id $PID).Path
-    $contextValidationArgs = @{
-        Action = 'validate'
-        Context = $contextPath
-        DurableHome = $contextDurableHome
-        ExpectedPluginId = 'agent-worktrees'
-        ExpectedPayloadRoot = $contextPayload
-    }
-    $contextStatusArgs = @{
-        Action = 'status'
-        PayloadRoot = $contextPayload
-        PluginId = 'agent-worktrees'
-        LegacyRoot = (Join-Path $env:USERPROFILE '.agent-worktrees')
-        Context = $contextPath
-        DurableHome = $contextDurableHome
-    }
+    $contextValidationArgs = @{ Action='validate'; Context=$contextPath; DurableHome=$contextDurableHome; ExpectedPluginId='agent-worktrees'; ExpectedPayloadRoot=$contextPayload }
+    $contextStatusArgs = @{ Action='status'; PayloadRoot=$contextPayload; PluginId='agent-worktrees'; LegacyRoot=(Join-Path $env:USERPROFILE '.agent-worktrees'); Context=$contextPath; DurableHome=$contextDurableHome }
     if ($BootstrapPython) {
         $pairJson = Invoke-InstallerContextQuery $contextStatusArgs -ValidateStatus
         $pairExitCode = $LASTEXITCODE
         if ($pairExitCode -ne 0) {
             try {
                 $failedPair = $pairJson | ConvertFrom-Json -ErrorAction Stop
-                if ($failedPair.failedAction -notin @('validate', 'status')) {
-                    throw 'The failed context query is unknown.'
-                }
-            } catch {
-                Write-Error 'Installation-context reader returned invalid failure output.'
-                exit 1
-            }
-            if ($failedPair.failedAction -eq 'status') {
-                Write-Error 'Installation governance could not be resolved.'
-                exit 1
-            }
+                if ($failedPair.failedAction -notin @('validate', 'status')) { throw 'The failed context query is unknown.' }
+            } catch { Write-Error 'Installation-context reader returned invalid failure output.'; exit 1 }
+            if ($failedPair.failedAction -eq 'status') { Write-Error 'Installation governance could not be resolved.'; exit 1 }
             exit $pairExitCode
         }
         try {
             $pair = $pairJson | ConvertFrom-Json -ErrorAction Stop
-            if ($pair.validate -isnot [string] -or $pair.status -isnot [string]) {
-                throw 'Paired context responses must be JSON strings.'
-            }
+            if ($pair.validate -isnot [string] -or $pair.status -isnot [string]) { throw 'Paired context responses must be JSON strings.' }
             $validatedJson = $pair.validate
             $initialStatusJson = $pair.status
-        } catch {
-            Write-Error 'Installation-context reader returned invalid output.'
-            exit 1
-        }
+        } catch { Write-Error 'Installation-context reader returned invalid output.'; exit 1 }
     } else {
         $validatedJson = Invoke-InstallerContextQuery $contextValidationArgs
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     try {
         $validatedContext = $validatedJson | ConvertFrom-Json
-        $validatedRoot = (Resolve-Path -LiteralPath (
-            [IO.Path]::GetFullPath([string]$validatedContext.pluginRoot)
-        )).Path
+        $validatedRoot = (Resolve-Path -LiteralPath ([IO.Path]::GetFullPath([string]$validatedContext.pluginRoot))).Path
         $InstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
-    } catch {
-        Write-Error 'Installation-context validator returned invalid output.'
-        exit 1
-    }
-    if ($validatedRoot -ne $InstallDir) {
-        Write-Error '-InstallDir does not match validated installation context.'
-        exit 1
-    }
-    $contextStatusJson = if ($BootstrapPython) {
-        @($initialStatusJson)
-    } else {
-        @(Invoke-InstallerContextQuery $contextStatusArgs)
-    }
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error 'Installation governance could not be resolved.'
-        exit 1
-    }
-    try {
-        $contextStatus = ($contextStatusJson -join "`n") | ConvertFrom-Json
-    } catch {
-        Write-Error 'Installation governance returned invalid output.'
-        exit 1
-    }
-    if (
-        [string]$contextStatus.actualMode -cne 'namespaced' -or
-        (
-            (
-                [string]$contextStatus.status -cne 'ready' -or
-                [string]$contextStatus.reason -cne 'namespaced-active'
-            ) -and
-            [string]$contextStatus.status -cne 'deactivation-required'
-        ) -or
-        [string]$contextStatus.runtimeRoot -cne $InstallDir -or
-        [string]$contextStatus.context -cne $contextPath
-    ) {
-        Write-Error 'Installation governance does not authorize this context runtime.'
-        exit 1
+    } catch { Write-Error 'Installation-context validator returned invalid output.'; exit 1 }
+    if ($validatedRoot -ne $InstallDir) { Write-Error '-InstallDir does not match validated installation context.'; exit 1 }
+    $contextStatusJson = if ($BootstrapPython) { @($initialStatusJson) } else { @(Invoke-InstallerContextQuery $contextStatusArgs) }
+    if ($LASTEXITCODE -ne 0) { Write-Error 'Installation governance could not be resolved.'; exit 1 }
+    try { $contextStatus = ($contextStatusJson -join "`n") | ConvertFrom-Json } catch { Write-Error 'Installation governance returned invalid output.'; exit 1 }
+    if ([string]$contextStatus.actualMode -cne 'namespaced' -or (([string]$contextStatus.status -cne 'ready' -or [string]$contextStatus.reason -cne 'namespaced-active') -and [string]$contextStatus.status -cne 'deactivation-required') -or [string]$contextStatus.runtimeRoot -cne $InstallDir -or [string]$contextStatus.context -cne $contextPath) {
+        Write-Error 'Installation governance does not authorize this context runtime.'; exit 1
     }
     $contextActivationGeneration = [string]$contextStatus.activationGeneration
     $contextNamespaceGeneration = [string]$validatedContext.namespaceGeneration
     $contextInstallGeneration = [string]$validatedContext.generation
-    if ([string]$contextStatus.installGeneration -cne $contextInstallGeneration) {
-        Write-Error 'Installation receipt generation does not match governance.'
-        exit 1
-    }
+    if ([string]$contextStatus.installGeneration -cne $contextInstallGeneration) { Write-Error 'Installation receipt generation does not match governance.'; exit 1 }
 
+    $script:cPub = $null
     function Assert-ContextPublication {
         if ($env:COPILOT_EXTENSIONS_RUNTIME_PUBLICATION) {
-            if (-not $BootstrapPython) {
-                throw 'Runtime publication management requires explicit -BootstrapPython.'
-            }
-            $managementHelper = Join-Path $NativeScriptRoot 'installation-context\installation_context.py'
-            $managementJson = @(& $BootstrapPython -I -S -B -X utf8 $managementHelper probe-management-publication `
-                --context $contextPath --durable-home $contextDurableHome `
-                --payload-root $contextPayload --plugin-id agent-worktrees `
-                --legacy-root (Join-Path $env:USERPROFILE '.agent-worktrees'))
-            if ($LASTEXITCODE -ne 0) {
-                throw 'Runtime publication management custody was refused.'
-            }
-            $management = ($managementJson -join "`n") | ConvertFrom-Json -ErrorAction Stop
-            if ($management.managementPublication -isnot [bool] -or
-                -not $management.managementPublication -or
-                [string]$management.runtimeRoot -cne $InstallDir) {
+            if (-not $BootstrapPython) { throw 'Runtime publication management requires explicit -BootstrapPython.' }
+            $mh = Join-Path $NativeScriptRoot 'installation-context\installation_context.py'
+            $ma = @('-I','-S','-B','-X','utf8',$mh,'probe-management-publication','--context',$contextPath,'--durable-home',$contextDurableHome,'--payload-root',$contextPayload,'--plugin-id','agent-worktrees','--legacy-root',(Join-Path $env:USERPROFILE '.agent-worktrees'))
+            $ps = $env:COPILOT_EXTENSIONS_RUNTIME_PUBLICATION_SOURCE
+            if (-not $ps -and -not (Test-Path -LiteralPath $contextPayload -PathType Container)) { $ps = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path }
+            if ($ps) { $ma += @('--source-payload-root', $ps) }
+            $mJson = @(& $BootstrapPython @ma)
+            if ($LASTEXITCODE -ne 0) { throw 'Runtime publication management custody was refused.' }
+            $m = ($mJson -join "`n") | ConvertFrom-Json -ErrorAction Stop
+            if ($m.managementPublication -isnot [bool] -or -not $m.managementPublication -or [string]$m.runtimeRoot -cne $InstallDir) {
                 throw 'Runtime publication management returned an invalid decision.'
             }
+            $script:cPub = $ps
             return
         }
-        $publicationArgs = $contextStatusArgs.Clone()
-        $publicationArgs.Action = 'probe-plugin-publication'
-        $publicationJson = @(Invoke-InstallerContextQuery $publicationArgs)
-        $publicationExit = $LASTEXITCODE
-        try {
-            $publication = ($publicationJson -join "`n") | ConvertFrom-Json -ErrorAction Stop
-        } catch {
-            throw 'Runtime publication probe returned an invalid decision.'
-        }
-        if ($publicationExit -ne 0 -or
-            $publication.deployment.allowPluginPublication -isnot [bool] -or
-            -not $publication.deployment.allowPluginPublication -or
-            [string]$publication.runtimeRoot -cne $InstallDir) {
-            throw ("Runtime publication refused: " + ($publicationJson -join ' ') +
-                ' Use explicit installation management to install or repair this runtime.')
+        $pa = $contextStatusArgs.Clone()
+        $pa.Action = 'probe-plugin-publication'
+        $pj = @(Invoke-InstallerContextQuery $pa)
+        $pe = $LASTEXITCODE
+        try { $p = ($pj -join "`n") | ConvertFrom-Json -ErrorAction Stop } catch { throw 'Runtime publication probe returned an invalid decision.' }
+        if ($pe -ne 0 -or $p.deployment.allowPluginPublication -isnot [bool] -or -not $p.deployment.allowPluginPublication -or [string]$p.runtimeRoot -cne $InstallDir) {
+            throw ("Runtime publication refused: " + ($pj -join ' ') + ' Use explicit installation management to install or repair this runtime.')
         }
     }
     if ($Action -ne 'status') { Assert-ContextPublication }
 
     function Test-ContextGovernanceUnchanged {
-        $currentJson = @(Invoke-InstallerContextQuery $contextStatusArgs)
+        $cj = @(Invoke-InstallerContextQuery $contextStatusArgs)
         if ($LASTEXITCODE -ne 0) { return $false }
-        try {
-            $current = ($currentJson -join "`n") | ConvertFrom-Json
-        } catch {
-            return $false
-        }
-        $currentValidationJson = Invoke-InstallerContextQuery $contextValidationArgs
+        try { $c = ($cj -join "`n") | ConvertFrom-Json } catch { return $false }
+        $vj = Invoke-InstallerContextQuery $contextValidationArgs
         if ($LASTEXITCODE -ne 0) { return $false }
-        try {
-            $currentValidated = $currentValidationJson | ConvertFrom-Json
-        } catch {
-            return $false
-        }
+        try { $cv = $vj | ConvertFrom-Json } catch { return $false }
         return (
-            [string]$current.status -ceq [string]$contextStatus.status -and
-            [string]$current.reason -ceq [string]$contextStatus.reason -and
-            [string]$current.actualMode -ceq 'namespaced' -and
-            [string]$current.runtimeRoot -ceq $InstallDir -and
-            [string]$current.context -ceq $contextPath -and
-            [string]$current.activationGeneration -ceq $contextActivationGeneration -and
-            [string]$current.installGeneration -ceq $contextInstallGeneration -and
-            [string]$currentValidated.namespaceGeneration -ceq
-                $contextNamespaceGeneration -and
-            [string]$currentValidated.generation -ceq $contextInstallGeneration
+            [string]$c.status -ceq [string]$contextStatus.status -and
+            [string]$c.reason -ceq [string]$contextStatus.reason -and
+            [string]$c.actualMode -ceq 'namespaced' -and
+            [string]$c.runtimeRoot -ceq $InstallDir -and
+            [string]$c.context -ceq $contextPath -and
+            [string]$c.activationGeneration -ceq $contextActivationGeneration -and
+            [string]$c.installGeneration -ceq $contextInstallGeneration -and
+            [string]$cv.namespaceGeneration -ceq $contextNamespaceGeneration -and
+            [string]$cv.generation -ceq $contextInstallGeneration
         )
     }
 
@@ -881,9 +679,7 @@ if ($ContextualInstall) {
         # Preserve ../../libs references in a self-contained context stage.
         $contextPluginsStage = Join-Path $contextStage 'plugins'
         New-Item -ItemType Directory -Force -Path $contextPluginsStage | Out-Null
-        $contextInputPayload = if ($Action -in @('repair', 'dev', 'dev-release')) {
-            $RuntimeInputPlugin
-        } else { $contextPayload }
+        $contextInputPayload = if ($Action -in @('repair', 'dev', 'dev-release')) { $RuntimeInputPlugin } elseif ($script:cPub) { $script:cPub } else { $contextPayload }
         $contextStagedPayload = Join-Path $contextPluginsStage (Split-Path -Leaf $contextInputPayload)
         Copy-InstallerStageDirectory $contextInputPayload $contextStagedPayload
         $contextCanonicalLibs = Join-Path $contextInputPayload '..\..\libs'
@@ -901,25 +697,13 @@ if ($ContextualInstall) {
         $contextStagedEntry = Join-Path (
             Join-Path $contextStagedPayload 'scripts'
         ) (Split-Path -Leaf $PSCommandPath)
-        Get-ChildItem $contextStageRoot -Directory -Force -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -ne $contextStage } |
-            ForEach-Object {
-                $ownerPid = 0
-                if ($_.Name -match '-(\d+)$') {
-                    [void][int]::TryParse($Matches[1], [ref]$ownerPid)
-                }
-                $ownerAlive = $false
-                if ($ownerPid -gt 0) {
-                    $ownerAlive = [bool](
-                        Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-                    )
-                }
-                if (-not $ownerAlive) {
-                    try {
-                        Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop
-                    } catch {}
-                }
+        Get-ChildItem $contextStageRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.FullName -ne $contextStage } | ForEach-Object {
+            $ownerPid = 0
+            if ($_.Name -match '-(\d+)$') { [void][int]::TryParse($Matches[1], [ref]$ownerPid) }
+            if ($ownerPid -le 0 -or -not (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue)) {
+                try { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop } catch {}
             }
+        }
         $contextForward = @()
         foreach ($key in $PSBoundParameters.Keys) {
             $value = $PSBoundParameters[$key]
@@ -933,28 +717,12 @@ if ($ContextualInstall) {
         $env:COPILOT_PLUGIN_INSTALL_STAGED = 'context-install'
         $env:COPILOT_PLUGIN_STAGED_FROM = $contextPayload
         $env:AGENT_WORKTREES_RUNTIME_INPUTS = $RuntimeInputPlugin
+        if ($script:cPub -and -not $env:COPILOT_EXTENSIONS_RUNTIME_PUBLICATION_SOURCE) { $env:COPILOT_EXTENSIONS_RUNTIME_PUBLICATION_SOURCE = $script:cPub }
         $contextDeadline = 480
-        $contextDeadlineRaw = $env:AGENT_WORKTREES_INSTALL_DEADLINE_SEC
-        if (-not $contextDeadlineRaw) {
-            $contextDeadlineRaw = $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC
-        }
-        if ($contextDeadlineRaw) {
-            $parsedContextDeadline = 0
-            $parsedContextDeadlineOk = [int]::TryParse(
-                [string]$contextDeadlineRaw,
-                [ref]$parsedContextDeadline
-            )
-            if ($parsedContextDeadlineOk) {
-                $contextDeadline = $parsedContextDeadline
-            }
-        }
-        $contextArguments = @(
-            '-NoProfile',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-File',
-            $contextStagedEntry
-        ) + $contextForward
+        $dr = if ($env:AGENT_WORKTREES_INSTALL_DEADLINE_SEC) { $env:AGENT_WORKTREES_INSTALL_DEADLINE_SEC } else { $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC }
+        $pd = 0
+        if ($dr -and [int]::TryParse([string]$dr, [ref]$pd)) { $contextDeadline = $pd }
+        $contextArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $contextStagedEntry) + $contextForward
         $contextCapture = New-InstallerDiagnosticCapture -Piped
         $contextStart = [Diagnostics.ProcessStartInfo]::new()
         $contextStart.FileName = $hostExe
@@ -988,49 +756,20 @@ if ($ContextualInstall) {
         }
         $contextWaitSeconds = if ($contextDeadline -gt 0) { $contextDeadline } else { 10 }
         $contextExited = Wait-InstallerDiagnosticChild $contextChild $contextCapture $contextWaitSeconds
-        if (
-            $contextDeadline -gt 0 -and
-            -not $contextExited
-        ) {
-            try {
-                & taskkill.exe /PID $contextChild.Id /T /F 2>&1 | Out-Null
-            } catch {}
-            try {
-                Stop-Process -Id $contextChild.Id -Force -ErrorAction SilentlyContinue
-            } catch {}
-            try {
-                Add-Content -LiteralPath (
-                    Join-Path $InstallDir 'reconcile.err.log'
-                ) -Value (
-                    (
-                        "[{0}] WATCHDOG-KILL agent-worktrees context install " +
-                        "exceeded {1}s deadline (child pid {2}); killed tree. " +
-                        "Stage: {3}"
-                    ) -f
-                    ((Get-Date).ToUniversalTime().ToString('s') + 'Z'),
-                    $contextDeadline,
-                    $contextChild.Id,
-                    $contextStage
-                )
-            } catch {}
+        if ($contextDeadline -gt 0 -and -not $contextExited) {
+            try { & taskkill.exe /PID $contextChild.Id /T /F 2>&1 | Out-Null } catch {}
+            try { Stop-Process -Id $contextChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+            try { Add-Content -LiteralPath (Join-Path $InstallDir 'reconcile.err.log') -Value ("[{0}] WATCHDOG-KILL agent-worktrees context install exceeded {1}s deadline (child pid {2}); killed tree. Stage: {3}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $contextDeadline, $contextChild.Id, $contextStage) } catch {}
             $contextExitCode = 124
         } else {
-            if ($contextDeadline -le 0) {
-                if (-not $contextExited) {
-                    throw "Context installer child teardown is unsettled; retaining stage: $contextStage"
-                }
-            }
+            if ($contextDeadline -le 0 -and -not $contextExited) { throw "Context installer child teardown is unsettled; retaining stage: $contextStage" }
             $contextExitCode = $contextChild.ExitCode
         }
         $contextChild.WaitForExit()
         $null = Receive-InstallerDiagnosticCapture $contextChild $contextCapture -Final
         Save-InstallerDiagnosticCapture $contextCapture
-        if ($contextFallbackStdout -and $contextFallbackStdout.IsCompleted) {
-            try { Write-InstallerDiagnosticPresentation ($contextFallbackStdout.GetAwaiter().GetResult()) } catch {}
-        }
-        if ($contextFallbackStderr -and $contextFallbackStderr.IsCompleted) {
-            try { Write-InstallerDiagnosticPresentation ($contextFallbackStderr.GetAwaiter().GetResult()) -ErrorChannel } catch {}
-        }
+        if ($contextFallbackStdout -and $contextFallbackStdout.IsCompleted) { try { Write-InstallerDiagnosticPresentation ($contextFallbackStdout.GetAwaiter().GetResult()) } catch {} }
+        if ($contextFallbackStderr -and $contextFallbackStderr.IsCompleted) { try { Write-InstallerDiagnosticPresentation ($contextFallbackStderr.GetAwaiter().GetResult()) -ErrorChannel } catch {} }
         Complete-InstallerDiagnostics $contextExitCode
         Remove-Item -LiteralPath $contextStage -Recurse -Force -ErrorAction SilentlyContinue
         exit $contextExitCode
@@ -1039,43 +778,27 @@ if ($ContextualInstall) {
 
 function Invoke-NativeRuntimeRemoval {
     param([switch]$Check)
-    $arguments = @($driverArguments | Where-Object { $_ -ne '--check-native' })
-    $arguments += if ($Check) { '--check-removal' } else { '--remove-runtime' }
+    $arguments = @($driverArguments | Where-Object { $_ -ne '--check-native' }) + $(if ($Check) { '--check-removal' } else { '--remove-runtime' })
     $removalError = ''
-    $output = & $invokeAdmissionPython -Candidate $admissionPython -Arguments $arguments `
-        -ErrorOutput ([ref]$removalError)
+    $output = & $invokeAdmissionPython -Candidate $admissionPython -Arguments $arguments -ErrorOutput ([ref]$removalError)
     if ($removalError) { [Console]::Error.Write($removalError) }
     if ($LASTEXITCODE -ne 0) { throw 'Native Worktrees removal refused; see the owning request diagnostic.' }
     return $output
 }
 
 if ($Action -eq 'uninstall') {
-    $uninstallArgs = @('-I', '-S', '-B', '-X', 'utf8',
-        (Join-Path $PSScriptRoot 'uninstall-state.py'),
-        '--payload-root', $admissionPayload, '--plugin-id', 'agent-worktrees',
-        '--root', $InstallDir, '--shell', (Get-Process -Id $PID).Path,
-        '--profile', (Join-Path $PSScriptRoot 'uninstall-profile.json'))
+    $uninstallArgs = @('-I', '-S', '-B', '-X', 'utf8', (Join-Path $PSScriptRoot 'uninstall-state.py'), '--payload-root', $admissionPayload, '--plugin-id', 'agent-worktrees', '--root', $InstallDir, '--shell', (Get-Process -Id $PID).Path, '--profile', (Join-Path $PSScriptRoot 'uninstall-profile.json'))
     if ($RemoveConfig) { $uninstallArgs += '--purge' }
-    if ($ProjectName -and $ProjectName -ne 'agent-worktrees') {
-        $uninstallArgs += @('--project-name', $ProjectName)
-    }
-    if ($nativeDriverRequired) {
-        $uninstallPreflight = @(Invoke-NativeRuntimeRemoval -Check)
-    } else {
+    if ($ProjectName -and $ProjectName -ne 'agent-worktrees') { $uninstallArgs += @('--project-name', $ProjectName) }
+    if ($nativeDriverRequired) { $uninstallPreflight = @(Invoke-NativeRuntimeRemoval -Check) } else {
         $uninstallError = ''
-        $uninstallPreflight = @(& $invokeAdmissionPython -Candidate $admissionPython -Arguments (
-            $uninstallArgs + @('--check', '--check-consumers')) -ErrorOutput ([ref]$uninstallError))
+        $uninstallPreflight = @(& $invokeAdmissionPython -Candidate $admissionPython -Arguments ($uninstallArgs + @('--check', '--check-consumers')) -ErrorOutput ([ref]$uninstallError))
         if ($uninstallError) { [Console]::Error.Write($uninstallError) }
     }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $uninstallStatus = ($uninstallPreflight -join "`n") | ConvertFrom-Json -ErrorAction Stop
-    if ($uninstallStatus.status -notin @('absent', 'ready')) {
-        throw 'Finite uninstall returned an invalid admission decision.'
-    }
-    if ($uninstallStatus.status -eq 'absent' -and -not $RemoveConfig) {
-        Write-Output ($uninstallPreflight -join "`n")
-        exit 0
-    }
+    if ($uninstallStatus.status -notin @('absent', 'ready')) { throw 'Finite uninstall returned an invalid admission decision.' }
+    if ($uninstallStatus.status -eq 'absent' -and -not $RemoveConfig) { Write-Output ($uninstallPreflight -join "`n"); exit 0 }
 }
 
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===

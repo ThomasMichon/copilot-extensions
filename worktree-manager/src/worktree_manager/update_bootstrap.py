@@ -38,6 +38,7 @@ class _Installation:
     artifact: Path | None = None
     source_pin: str | None = None
     source_snapshot: Path | None = None
+    prepare_artifact_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class _RefreshedSource:
     identity: dict[str, Any]
     payload: Path
     context: str | None = None
+    artifact: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -206,9 +208,14 @@ def _legacy_binding(
 
 def _refresh_source(
     source: Path, environment: dict[str, str], *, independent: bool = False,
+    lease_stack: ExitStack | None = None,
 ) -> _RefreshedSource:
     """Validate captured ownership before rehydrating missing or damaged source bytes."""
-    from .engine_origin import refresh_registered_origin, select_registered_origin
+    from .engine_origin import (
+        refresh_registered_origin,
+        select_registered_origin,
+        verified_standing_mirror_payload_for_origin,
+    )
 
     _script, _sdk, helper, api, primitive = _policy_sdk(source)
     current_environment, profile = primitive._current_environment(
@@ -265,6 +272,7 @@ def _refresh_source(
     origin = select_registered_origin(
         primitive, copilot_home=copilot_home, plugin_id="agent-worktrees",
         source_fingerprint=fingerprint, marketplace_id=marketplace, payload_hint=payload_hint,
+        environment=environment,
     )
     if not context:
         durable = home / ".copilot-extensions"
@@ -282,10 +290,11 @@ def _refresh_source(
             receipt = primitive.validate_context_receipt(
                 context, durable, expected_plugin_id="agent-worktrees",
                 expected_marketplace_id=origin.provenance["marketplaceId"],
-                expected_payload_root=origin.payload, environment=environment,
+                environment=environment,
             )
             if receipt["sourceFingerprint"] != origin.provenance["sourceFingerprint"]:
                 raise RuntimeError("Automatic engine context belongs to another source")
+            hint = Path(receipt["payloadRoot"])
             expected = _scope_identity(receipt, activation, current_environment)
             root = Path(receipt["pluginRoot"])
         else:
@@ -306,13 +315,54 @@ def _refresh_source(
         raise RuntimeError("Engine runtime bin is not an ordinary directory")
     if independent and context:
         raise RuntimeError("Prepared-source engine repair requires an authorized legacy installation")
-    refresh_registered_origin(primitive, origin, environment=environment)
-    return _RefreshedSource(expected, origin.payload, context or None)
+    if context:
+        pre_allowed = [origin.payload]
+        mirror_candidate = verified_standing_mirror_payload_for_origin(
+            primitive, origin, environment=environment,
+        )
+        if mirror_candidate is not None:
+            pre_allowed.append(mirror_candidate)
+        if not any(primitive.paths_equal(hint, cand) for cand in pre_allowed):
+            raise RuntimeError(
+                "Engine repair scoped receipt payload does not match the registered cache "
+                "or verified mirror payload"
+            )
+    import inspect
+
+    refresh_kwargs: dict[str, Any] = {"environment": environment}
+    if lease_stack is not None:
+        params = inspect.signature(refresh_registered_origin).parameters
+        if "lease_stack" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        ):
+            refresh_kwargs["lease_stack"] = lease_stack
+    refreshed = refresh_registered_origin(primitive, origin, **refresh_kwargs)
+    cache_payload = Path(refreshed.get("payloadRoot") or origin.payload)
+    raw_artifact = refreshed.get("artifactRoot")
+    refreshed_artifact = Path(raw_artifact) if isinstance(raw_artifact, str) and raw_artifact else None
+    if context:
+        allowed_payloads = [cache_payload]
+        if refreshed_artifact is not None:
+            allowed_payloads.append(refreshed_artifact)
+        matched_payload = next(
+            (cand for cand in allowed_payloads if primitive.paths_equal(hint, cand)),
+            None,
+        )
+        if matched_payload is None:
+            raise RuntimeError(
+                "Engine repair scoped receipt payload does not match the registered cache "
+                "or verified mirror payload"
+            )
+        refreshed_payload = matched_payload
+    else:
+        refreshed_payload = cache_payload
+    return _RefreshedSource(expected, refreshed_payload, context or None, refreshed_artifact)
 
 
 def _scoped_incumbent(
     sdk: Path, helper: dict[str, Any], primitive: ModuleType,
     environment: dict[str, str], context: str, home: Path, refreshed_payload: Path,
+    *, artifact: Path | None = None,
 ) -> _Installation:
     path = Path(context)
     if not path.is_absolute() or len(path.parents) < 5:
@@ -326,11 +376,14 @@ def _scoped_incumbent(
     helper["_ordinary"](payload)
     query = dict(environment)
     query.pop("COPILOT_PLUGIN_ROOT", None)
-    arguments = {
+    arguments: dict[str, Any] = {
         "payload_root": payload, "plugin_id": "agent-worktrees",
         "legacy_root": home / ".agent-worktrees", "context": path,
         "durable_home": durable, "environment": query,
     }
+    if artifact is not None and not primitive.paths_equal(payload, artifact):
+        helper["_ordinary"](artifact)
+        arguments["source_payload_root"] = artifact
     identity, validated = primitive._runtime_publication_identity(arguments)
     root = Path(validated["pluginRoot"])
     helper["_ordinary"](root / "bin")
@@ -341,6 +394,7 @@ def _scoped_incumbent(
 
 def _incumbent(
     source: Path, environment: dict[str, str], refreshed_payload: Path,
+    *, artifact: Path | None = None,
 ) -> _Installation:
     """Read existing source/installation ownership with the fresh policy SDK."""
     fresh_script, sdk, helper, api, primitive = _policy_sdk(source)
@@ -352,20 +406,23 @@ def _incumbent(
     if context:
         return _scoped_incumbent(
             sdk, helper, primitive, environment, context, home, refreshed_payload,
+            artifact=artifact,
         )
     root = home / ".agent-worktrees"
     helper["_ordinary"](root / "bin")
     if (root / "bin").exists() and not (root / "bin").is_dir():
         raise RuntimeError("Engine runtime bin is not an ordinary directory")
-    payload = refreshed_payload
+    payload = refreshed_payload if refreshed_payload.is_dir() else (artifact or refreshed_payload)
     helper["_ordinary"](payload)
+    install_source = artifact if artifact is not None else payload
+    helper["_ordinary"](install_source)
     from . import dual_layout
 
     script = dual_layout.resolve_install_entrypoint(
-        payload, "agent-worktrees", platform_name="win32" if os.name == "nt" else "linux",
+        install_source, "agent-worktrees", platform_name="win32" if os.name == "nt" else "linux",
     )
     if script is None:
-        script = payload / "scripts" / fresh_script.name
+        script = install_source / "scripts" / fresh_script.name
     helper["_ordinary"](script)
     if not script.is_file():
         raise RuntimeError("Refreshed engine payload has no supported native installer")
@@ -496,17 +553,27 @@ def _invoke(installation: _Installation, action: str, environment: dict[str, str
         child["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(Path.cwd())
         child["AGENT_WORKTREES_TARGETED_UPDATE"] = "1"
     child["PATH"] = str(Path(base).parent) + os.pathsep + child.get("PATH", "")
-    for payload in dict.fromkeys((installation.payload, artifact)):
+    prepare_targets = (
+        (artifact,) if installation.prepare_artifact_only
+        else dict.fromkeys((installation.payload, artifact))
+    )
+    for payload in prepare_targets:
         prepared = prepare(payload, child, _wait)
         if prepared:
             return prepared
     if installation.context_arguments is not None:
         if installation.primitive is None:
             raise RuntimeError("Scoped repair has no canonical publication SDK")
+        pub_source = installation.context_arguments.get("source_payload_root")
+        pub_env = (
+            {**child, "COPILOT_EXTENSIONS_RUNTIME_PUBLICATION_SOURCE": str(pub_source)}
+            if pub_source is not None
+            else child
+        )
         with installation.primitive.runtime_publication_lease(
             **installation.context_arguments,
         ) as patch:
-            return _wait(native, {**child, **patch}, installation.payload)
+            return _wait(native, {**pub_env, **patch}, artifact if installation.artifact is not None else installation.payload)
     return _wait(command, child, artifact)
 
 
@@ -793,17 +860,31 @@ def _repair_installation(
                 and application_footprints.install_footprint() == "new"
             ):
                 return _repair_application_engine(runtime_source, environment)
-            refreshed = _refresh_source(
-                source, environment,
-                **({"independent": True} if runtime_source is not None or prepared_source is not None else {}),
+            import inspect
+
+            refresh_source_kwargs: dict[str, Any] = (
+                {"independent": True}
+                if runtime_source is not None or prepared_source is not None
+                else {}
             )
+            refresh_source_params = inspect.signature(_refresh_source).parameters
+            if "lease_stack" in refresh_source_params or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in refresh_source_params.values()
+            ):
+                refresh_source_kwargs["lease_stack"] = lease_stack
+            refreshed = _refresh_source(source, environment, **refresh_source_kwargs)
             expected = refreshed.identity
             if refreshed.context is not None:
                 environment["COPILOT_EXTENSIONS_CONTEXT"] = refreshed.context
-            selected = _incumbent(source, environment, refreshed.payload)
+            incumbent_kwargs: dict[str, Any] = (
+                {"artifact": refreshed.artifact} if refreshed.artifact is not None else {}
+            )
+            selected = _incumbent(source, environment, refreshed.payload, **incumbent_kwargs)
             if _identity(selected) != expected:
                 raise RuntimeError("Engine installation/source identity changed during acquisition")
-            artifact = pin = None
+            artifact = refreshed.artifact
+            pin = None
             verify_source_pin = False
             if runtime_source is not None:
                 from .runtime_source_repair import prepare_engine
@@ -845,11 +926,14 @@ def _repair_installation(
                     )
                     environment = {**environment, promoted_footprint.OVERRIDE_ENV: str(folder)}
                     verify_source_pin = True
-            current = _incumbent(source, environment, refreshed.payload)
+            current = _incumbent(source, environment, refreshed.payload, **incumbent_kwargs)
             if _identity(current) != expected:
                 raise RuntimeError("Engine installation/source identity changed during repair")
             if artifact is not None:
-                current = replace(current, artifact=artifact, source_pin=pin)
+                current = replace(
+                    current, artifact=artifact, source_pin=pin,
+                    prepare_artifact_only=refreshed.artifact is not None and artifact == refreshed.artifact,
+                )
             if prepared_source is not None:
                 prepared_source.validate("agent-worktrees", current.sdk, environment)
                 current = replace(

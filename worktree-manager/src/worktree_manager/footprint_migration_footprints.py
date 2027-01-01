@@ -174,9 +174,12 @@ class RealFootprints:
                 ):
                     from . import main_marketplace
 
-                    main_marketplace.sync_main_marketplace(
-                        resolved, suite_root=home / ".copilot-extensions", deadline=deadline,
-                    )
+                    try:
+                        main_marketplace.sync_main_marketplace(
+                            resolved, suite_root=home / ".copilot-extensions", deadline=deadline,
+                        )
+                    except main_marketplace.MirrorSyncDeferredError as exc:
+                        print(f"[footprint-migration] warning: main-marketplace mirror sync deferred: {exc}", file=sys.stderr)
                 return prepare_footprint(
                     tool, resolved, output, deadline=deadline, environment=environment,
                     applications=apps, extras=extras,
@@ -228,6 +231,60 @@ def _output_to(log: Path | None) -> Iterator[None]:
         yield
 
 
+def _parse_overlay_refresh_json(log: Path, offset: int) -> dict[str, Any] | None:
+    """Extract the JSON report emitted by ``refresh-promoted-overlays --json`` from ``log``."""
+    try:
+        with log.open("rb") as stream:
+            stream.seek(max(0, offset))
+            chunk = stream.read(1 << 20).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in reversed(chunk.splitlines()):
+        text = line.strip()
+        if not text.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and ("user_global_marketplace" in parsed or "override_active" in parsed):
+            return parsed
+    return None
+
+
+def format_user_marketplace_deferral_note(user_mp: Any) -> str | None:
+    """Format an actionable migration note when user-global marketplace refresh was deferred."""
+    if not isinstance(user_mp, dict):
+        return None
+    action = user_mp.get("action")
+    if action == "skipped_incompatible_installed_plugins":
+        names = ", ".join(str(p) for p in user_mp.get("incompatible_plugins") or ())
+        is_mirror = user_mp.get("incompatible_source") == "mirror"
+        src_label = "incompatible mirror plugins" if is_mirror else "incompatible cached plugins"
+        default_rem = (
+            "refresh main-marketplace from a compatible promoted release (e.g. 'worktree-manager update') "
+            "and run 'agent-worktrees refresh-promoted-overlays --include-user-settings'"
+            if is_mirror
+            else "update incompatible cached plugins and run 'agent-worktrees refresh-promoted-overlays --include-user-settings --json'"
+        )
+        remediation = str(user_mp.get("remediation") or default_rem)
+        detail = f" ({src_label}: {names})" if names else ""
+        return f"user-global marketplace refresh deferred{detail}; {remediation}"
+    if action == "skipped_mismatched_mirror_repo":
+        remediation = str(
+            user_mp.get("remediation")
+            or "sync main-marketplace from this profile's upstream and run 'agent-worktrees refresh-promoted-overlays --include-user-settings'"
+        )
+        return f"user-global marketplace refresh deferred (mirror repository mismatch); {remediation}"
+    if action == "deferred_timeout_budget_exhausted":
+        remediation = str(
+            user_mp.get("remediation")
+            or "run 'agent-worktrees refresh-promoted-overlays --no-anchors --no-worktrees --no-trust --include-user-settings --json'"
+        )
+        return f"user-global marketplace refresh deferred (post-migration refresh timeout budget exhausted); {remediation}"
+    return None
+
+
 def refresh_promoted_overlays(
     home: Path,
     side: str,
@@ -236,23 +293,118 @@ def refresh_promoted_overlays(
     timeout: float = SERVICE_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Run ``agent-worktrees refresh-promoted-overlays --json`` on ``side`` after migration."""
+    from ._promoted_user_settings_rollback import (
+        UserSettingsRollbackError,
+        resolve_pinned_launcher_with_capability,
+        rollback_user_global_marketplace_serialized,
+        user_ledger_path,
+    )
+
     launcher, pin_root = services.side_launcher(home, "agent-worktrees", side)
+    report: dict[str, Any]
     if launcher is None or not launcher.is_file():
-        return {"status": "skipped", "reason": "launcher-missing", "side": side}
-    env = services.side_environment(
-        services.scrubbed_environment(), home, "agent-worktrees", side, pin_root=pin_root,
-    )
-    code = run_logged(
-        services.launcher_argv(launcher, ("refresh-promoted-overlays", "--json")),
-        env,
-        timeout,
-        log,
-    )
-    return {
-        "status": "ok" if code == 0 else "partial",
-        "exit_code": code,
-        "side": side,
-    }
+        report = {"status": "skipped", "reason": "launcher-missing", "side": side}
+    else:
+        env = services.side_environment(
+            services.scrubbed_environment(), home, "agent-worktrees", side, pin_root=pin_root,
+        )
+        args = ["refresh-promoted-overlays", "--json"]
+        exec_launcher = launcher
+        user_settings_opted_in = False
+        if side == "new":
+            exec_launcher, supports_user = resolve_pinned_launcher_with_capability(
+                launcher, home=home, side=side, env=env,
+            )
+            user_settings_opted_in = supports_user
+        deadline = time.monotonic() + max(0.0, timeout)
+        try:
+            code = run_logged(
+                services.launcher_argv(exec_launcher, args),
+                env,
+                max(0.0, deadline - time.monotonic()),
+                log,
+            )
+            report = {
+                "status": "ok" if code == 0 else "partial",
+                "exit_code": code,
+                "side": side,
+            }
+            if side == "new" and user_settings_opted_in:
+                # Run user-global reconciliation in its own profile-only call so large
+                # checkout sweeps cannot push the user outcome past the 1 MiB log cap,
+                # sharing one monotonic deadline across both calls.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    report["user_global_marketplace"] = {
+                        "action": "deferred_timeout_budget_exhausted",
+                        "changed": False,
+                        "remediation": (
+                            "run 'agent-worktrees refresh-promoted-overlays --no-anchors "
+                            "--no-worktrees --no-trust --include-user-settings --json'"
+                        ),
+                    }
+                    if report["status"] == "ok":
+                        report["status"] = "deferred"
+                    report.setdefault("reason", "user-settings-refresh-budget-exhausted")
+                else:
+                    user_args = [
+                        "refresh-promoted-overlays", "--no-anchors", "--no-worktrees",
+                        "--no-trust", "--include-user-settings", "--json",
+                    ]
+                    user_log_offset = log.stat().st_size if log.is_file() else 0
+                    user_code = run_logged(
+                        services.launcher_argv(exec_launcher, user_args),
+                        env,
+                        remaining,
+                        log,
+                    )
+                    if user_code != 0:
+                        report["status"] = "partial"
+                        report["user_exit_code"] = user_code
+                    parsed_out = _parse_overlay_refresh_json(log, user_log_offset)
+                    user_mp = (
+                        parsed_out.get("user_global_marketplace")
+                        if isinstance(parsed_out, dict)
+                        else None
+                    )
+                    if isinstance(user_mp, dict):
+                        report["user_global_marketplace"] = user_mp
+                        if code == 0 and user_code == 0 and user_mp.get("action") in {
+                            "skipped_incompatible_installed_plugins",
+                            "skipped_mismatched_mirror_repo",
+                        }:
+                            report["status"] = "deferred"
+                    elif user_code == 0:
+                        if isinstance(parsed_out, dict) and env.get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") == "1":
+                            report["user_global_marketplace"] = {
+                                "action": "skipped_disabled",
+                                "changed": False,
+                            }
+                        else:
+                            report["status"] = "partial"
+                            report["reason"] = "unreadable-user-settings-report"
+        except OSError as exc:
+            report = {"status": "partial", "error": str(exc), "side": side}
+
+    # A retained pre-change legacy slot predates promoted-user-marketplace.json,
+    # so restore any remaining user-global marketplace records directly on rollback.
+    if side == "legacy" and os.path.lexists(user_ledger_path(home / ".copilot-extensions")):
+        try:
+            user_rollback = rollback_user_global_marketplace_serialized(home)
+        except (UserSettingsRollbackError, OSError) as exc:
+            user_rollback = {"status": "error", "results": [], "errors": [{"error": str(exc)}]}
+        report["user_global_rollback"] = user_rollback
+        if user_rollback.get("status") not in {"ok", "unchanged"}:
+            report["status"] = "partial"
+        with contextlib.suppress(OSError):
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open("ab") as stream:
+                stream.write(
+                    f"-> user-global rollback: {json.dumps(user_rollback, sort_keys=True)}\n".encode(
+                        "utf-8", errors="replace",
+                    )
+                )
+    return report
 
 
 def run_logged(

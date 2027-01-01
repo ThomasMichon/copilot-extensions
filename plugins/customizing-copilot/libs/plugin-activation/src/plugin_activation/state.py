@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
-import json
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 import io
+import json
 import logging
 import os
+from pathlib import Path
+import re
 import stat
 import subprocess
+import sys
 import tempfile
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
-from pathlib import Path
+import threading
+import time
 from time import sleep
 from typing import Any, BinaryIO, TextIO
 
@@ -42,6 +47,7 @@ class _StateDocuments:
     config_header: str
     config: dict[str, Any]
     settings_path: Path
+    settings_header: str
     settings: dict[str, Any]
     record: dict[str, Any] | None
     user_activation: bool | None
@@ -72,16 +78,16 @@ def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+_BANNER_PREFIX_RE = re.compile(
+    r"\A(?:[ \t]*(?://[^\r\n]*)?(?:\r\n|\r|\n))+|\A[ \t]*//[^\r\n]*\Z"
+)
+
+
 def _split_jsonc_header(raw: str) -> tuple[str, str]:
-    lines = raw.splitlines(keepends=True)
-    body_start = 0
-    for index, line in enumerate(lines):
-        stripped = line.lstrip()
-        if stripped.startswith("//") or not stripped.strip():
-            body_start = index + 1
-            continue
-        break
-    return "".join(lines[:body_start]), "".join(lines[body_start:])
+    match = _BANNER_PREFIX_RE.match(raw)
+    if match is None:
+        return "", raw
+    return raw[: match.end()], raw[match.end() :]
 
 
 def open_binary_shared(path: Path, *, nonblocking: bool = False) -> BinaryIO:
@@ -251,18 +257,33 @@ def _object_unchanged(
     return existing_header == header and existing == value
 
 
+def replace_file_shared(source: str | Path, destination: Path) -> None:
+    """Replace ``destination`` with ``source``, allowing retained shared readers on Windows and fsyncing parent on POSIX."""
+    _replace_state(str(source), destination)
+    if os.name != "nt":
+        descriptor = os.open(destination.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
 def write_json_object_atomic(
     path: Path,
     value: dict[str, Any],
     header: str = "",
 ) -> None:
     """Atomically write one JSON object while preserving a leading JSONC header."""
+    try:
+        serialized = json.dumps(value, indent=2, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise PluginStateError(f"cannot serialize {path}: {exc}") from exc
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(header)
-            json.dump(value, stream, indent=2)
+            stream.write(serialized)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
@@ -410,7 +431,9 @@ def _load_state(
         record for record in records if inventory_identity(record) == identity
     ]
     settings_path = home / "settings.json"
-    _, settings = read_json_object(settings_path, allow_utf8_bom=True)
+    settings_header, settings = read_json_object(
+        settings_path, jsonc_header=True, allow_utf8_bom=True,
+    )
     user_activation = activation_value(settings, settings_path, identity)
     return _StateDocuments(
         home=home,
@@ -418,6 +441,7 @@ def _load_state(
         config_header=config_header,
         config=config,
         settings_path=settings_path,
+        settings_header=settings_header,
         settings=settings,
         record=matching[0] if matching else None,
         user_activation=user_activation,
@@ -482,6 +506,92 @@ def inspect_plugin_state(
     }
 
 
+_SETTINGS_THREAD_LOCK = threading.Lock()
+
+
+if sys.platform == "win32":
+    import msvcrt as _msvcrt
+
+    def _lock_settings_byte(stream: BinaryIO) -> None:
+        if stream.seek(0, os.SEEK_END) == 0:
+            stream.write(b"\0")
+            stream.flush()
+        stream.seek(0)
+        _msvcrt.locking(stream.fileno(), _msvcrt.LK_NBLCK, 1)
+
+    def _unlock_settings_byte(stream: BinaryIO) -> None:
+        stream.seek(0)
+        _msvcrt.locking(stream.fileno(), _msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl as _fcntl
+
+    def _lock_settings_byte(stream: BinaryIO) -> None:
+        _fcntl.lockf(stream.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB, 1, 0)
+
+    def _unlock_settings_byte(stream: BinaryIO) -> None:
+        _fcntl.lockf(stream.fileno(), _fcntl.LOCK_UN, 1, 0)
+
+
+def _require_plain_lock_ancestors_and_leaf(path: Path, *, allow_missing: bool = False) -> None:
+    if ".." in path.parts:
+        raise PluginStateError(f"Path must not contain parent traversal: {path}")
+    for candidate in reversed((path, *path.parents)):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise PluginStateError(f"Refusing linked/reparse path: {candidate}")
+    if not allow_missing:
+        try:
+            info = path.lstat()
+        except FileNotFoundError as exc:
+            raise PluginStateError(f"Missing path: {path}") from exc
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise PluginStateError(f"Refusing linked/reparse path: {path}")
+
+
+@contextmanager
+def settings_mutation_lock(settings_path: Path, *, timeout: float = 5.0) -> Iterator[None]:
+    """Serialize full read-modify-write updates to ``settings.json`` via ``settings.json.lock``."""
+    lock_path = settings_path.with_name(f"{settings_path.name}.lock")
+    _require_plain_lock_ancestors_and_leaf(settings_path.parent, allow_missing=False)
+    _require_plain_lock_ancestors_and_leaf(lock_path, allow_missing=True)
+    deadline = time.monotonic() + timeout
+    if not _SETTINGS_THREAD_LOCK.acquire(timeout=timeout):
+        raise PluginStateError(f"Timed out waiting for lock: {lock_path}")
+    stream: BinaryIO | None = None
+    locked = False
+    try:
+        if os.path.lexists(lock_path):
+            info = lock_path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise PluginStateError(f"Lock target is not a regular file: {lock_path}")
+        stream = lock_path.open("a+b")
+        while True:
+            try:
+                _lock_settings_byte(stream)
+                locked = True
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise PluginStateError(f"Timed out waiting for lock: {lock_path}") from exc
+                time.sleep(0.02)
+        yield
+    finally:
+        if locked and stream is not None:
+            try:
+                _unlock_settings_byte(stream)
+            except OSError:
+                pass
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+        _SETTINGS_THREAD_LOCK.release()
+
+
 def remove_user_activation(
     identity: str,
     home: Path | None = None,
@@ -489,6 +599,24 @@ def remove_user_activation(
     apply: bool = False,
 ) -> dict[str, Any]:
     """Preview or remove user activation without uninstalling inventory."""
+    raw_home = home or copilot_home()
+    resolved_home = raw_home.resolve(strict=False)
+    settings_path = resolved_home / "settings.json"
+    if apply and resolved_home.is_dir():
+        preview = _remove_user_activation_body(identity, resolved_home, apply=False)
+        if preview["changed"]:
+            with settings_mutation_lock(settings_path):
+                return _remove_user_activation_body(identity, resolved_home, apply=True)
+        return {**preview, "mode": "apply"}
+    return _remove_user_activation_body(identity, resolved_home, apply=apply)
+
+
+def _remove_user_activation_body(
+    identity: str,
+    home: Path,
+    *,
+    apply: bool,
+) -> dict[str, Any]:
     documents = _load_state(identity, home)
     if documents.record is None:
         raise PluginStateError(
@@ -511,7 +639,9 @@ def remove_user_activation(
             documents.record["enabled"] = False
     if apply and changes:
         if removed:
-            write_json_object_atomic(documents.settings_path, settings)
+            write_json_object_atomic(
+                documents.settings_path, settings, documents.settings_header,
+            )
         if inventory_changed:
             write_json_object_atomic(
                 documents.config_path,
@@ -566,30 +696,47 @@ def restore(snapshot: ActivationSnapshot, home: Path | None = None) -> None:
             sleep(RESTORE_RETRY_DELAY_S)
 
 
-def _restore_once(snapshot: ActivationSnapshot, home: Path | None) -> None:
-    home = home or copilot_home()
-    settings_path = home / "settings.json"
-    _, settings = read_json_object(settings_path, allow_utf8_bom=True)
-    activation_value(settings, settings_path, snapshot.identity)
-    enabled = settings.get("enabledPlugins")
-    if enabled is None and "enabledPlugins" not in settings:
-        enabled = {}
-    if not isinstance(enabled, dict):  # validated above; narrows the type
-        raise PluginStateError(f"{settings_path}: enabledPlugins must be an object")
-    if snapshot.user_value_existed:
-        enabled[snapshot.identity] = snapshot.user_value
-    else:
-        enabled.pop(snapshot.identity, None)
-    if enabled or snapshot.enabled_plugins_existed:
-        settings["enabledPlugins"] = enabled
-    else:
-        settings.pop("enabledPlugins", None)
-    if settings or snapshot.settings_existed:
-        if not _object_unchanged(settings_path, settings, allow_utf8_bom=True):
-            write_json_object_atomic(settings_path, settings)
-    elif settings_path.exists():
-        settings_path.unlink()
+def _config_needs_restore(snapshot: ActivationSnapshot, home: Path) -> bool:
+    config_path = home / "config.json"
+    _header, config = read_json_object(config_path, jsonc_header=True)
+    for record in inventory_records(config, config_path):
+        if inventory_identity(record) != snapshot.identity:
+            continue
+        new_enabled = (
+            snapshot.inventory_enabled
+            if snapshot.inventory_enabled is not None
+            else bool(snapshot.user_value)
+            if snapshot.user_value_existed
+            else False
+        )
+        return bool(record.get("enabled") != new_enabled)
+    return False
 
+
+def _restore_once(snapshot: ActivationSnapshot, home: Path | None) -> None:
+    resolved_home = (home or copilot_home()).resolve(strict=False)
+    settings_path = resolved_home / "settings.json"
+    _header, _settings, needs_write, needs_unlink = _plan_settings_restore(snapshot, settings_path)
+    needs_settings = needs_write or needs_unlink
+    needs_config = False if needs_settings else _config_needs_restore(snapshot, resolved_home)
+    if not needs_settings and not needs_config:
+        return
+    if needs_settings and not resolved_home.is_dir() and (snapshot.settings_existed or snapshot.user_value_existed):
+        resolved_home.mkdir(parents=True, exist_ok=True)
+        resolved_home = resolved_home.resolve(strict=False)
+        settings_path = resolved_home / "settings.json"
+    if resolved_home.is_dir():
+        with settings_mutation_lock(settings_path):
+            _apply_settings_restore(snapshot, settings_path)
+            _restore_config(snapshot, resolved_home)
+        return
+    if needs_settings:
+        _apply_settings_restore(snapshot, settings_path)
+    if needs_config:
+        _restore_config(snapshot, resolved_home)
+
+
+def _restore_config(snapshot: ActivationSnapshot, home: Path) -> None:
     config_path = home / "config.json"
     header, config = read_json_object(config_path, jsonc_header=True)
     for record in inventory_records(config, config_path):
@@ -607,6 +754,44 @@ def _restore_once(snapshot: ActivationSnapshot, home: Path | None) -> None:
         record["enabled"] = new_enabled
         write_json_object_atomic(config_path, config, header)
         return
+
+
+def _plan_settings_restore(
+    snapshot: ActivationSnapshot, settings_path: Path,
+) -> tuple[str, dict[str, Any], bool, bool]:
+    settings_header, settings = read_json_object(
+        settings_path, jsonc_header=True, allow_utf8_bom=True,
+    )
+    activation_value(settings, settings_path, snapshot.identity)
+    enabled = settings.get("enabledPlugins")
+    if enabled is None and "enabledPlugins" not in settings:
+        enabled = {}
+    if not isinstance(enabled, dict):  # validated above; narrows the type
+        raise PluginStateError(f"{settings_path}: enabledPlugins must be an object")
+    if snapshot.user_value_existed:
+        enabled[snapshot.identity] = snapshot.user_value
+    else:
+        enabled.pop(snapshot.identity, None)
+    if enabled or snapshot.enabled_plugins_existed:
+        settings["enabledPlugins"] = enabled
+    else:
+        settings.pop("enabledPlugins", None)
+    if settings or settings_header or snapshot.settings_existed:
+        needs_write = not _object_unchanged(
+            settings_path, settings, settings_header, jsonc_header=True, allow_utf8_bom=True,
+        )
+        return settings_header, settings, needs_write, False
+    return settings_header, settings, False, settings_path.exists()
+
+
+def _apply_settings_restore(snapshot: ActivationSnapshot, settings_path: Path) -> None:
+    settings_header, settings, needs_write, needs_unlink = _plan_settings_restore(
+        snapshot, settings_path,
+    )
+    if needs_write:
+        write_json_object_atomic(settings_path, settings, settings_header)
+    elif needs_unlink and settings_path.exists():
+        settings_path.unlink()
 
 
 def run_install_preserving_activation(
