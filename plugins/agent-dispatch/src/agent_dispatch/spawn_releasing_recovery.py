@@ -8,7 +8,7 @@ from typing import Any
 
 from .client import DispatchError
 from .ordinary_native_bindings import RESERVATION_NATIVE_IDENTITY_PROTOCOL
-from .queue import SpawnState, Status
+from .queue_records import SpawnState, Status
 
 log = logging.getLogger("agent-dispatch.supervisor")
 
@@ -68,13 +68,17 @@ def _pool_releasing_worktree_confirmed_absent(
         return False
 
 
-def qualified_handleless_identity(supervisor: Any, reservation: dict) -> dict | None:
+def qualified_handleless_identity(
+    supervisor: Any, reservation: dict[str, Any],
+) -> dict[str, Any] | None:
     """Refresh exact identity; legacy missing fields are not proof of absence."""
     key = reservation["key"]
     try:
         current = supervisor.client.get_reservation(key)
     except DispatchError as exc:
         log.warning("release %s identity remains unavailable: %s", key, exc)
+        return None
+    if not isinstance(current, dict):
         return None
     if (
         current.get("reservation_native_identity_protocol") != RESERVATION_NATIVE_IDENTITY_PROTOCOL
@@ -92,7 +96,8 @@ def qualified_handleless_identity(supervisor: Any, reservation: dict) -> dict | 
 
 
 def retire_historical_native(
-    supervisor: Any, reservation: dict, task: dict, *, native_session_id: str | None = None,
+    supervisor: Any, reservation: dict[str, Any], task: dict[str, Any], *,
+    native_session_id: str | None = None,
 ) -> int:
     """Observe the original native, never conclude its successor's workspace."""
     if (

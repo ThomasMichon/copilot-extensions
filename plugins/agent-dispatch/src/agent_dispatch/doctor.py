@@ -272,7 +272,7 @@ def _reservation_session_liveness(
 
 def resolve_worktree(
     worktree_id: str, *, project: str | None = None, timeout: float = 15.0,
-) -> dict | None:
+) -> dict[str, Any] | None:
     """Best-effort resolve one worktree's agent-worktrees tracking record.
 
     Returns ``None`` when the CLI is unavailable or the call fails outright
@@ -304,9 +304,10 @@ def resolve_worktree(
     if result.returncode != 0 or not isinstance(payload, dict):
         return None
     worktrees = payload.get("worktrees")
-    if not worktrees:
+    if not isinstance(worktrees, list) or not worktrees:
         return {"status": "absent"}
-    return worktrees[0]
+    first = worktrees[0]
+    return first if isinstance(first, dict) else None
 
 
 def diagnose(
@@ -314,7 +315,7 @@ def diagnose(
     *,
     now: float | None = None,
     stale_lease_grace_seconds: float = DEFAULT_STALE_LEASE_GRACE_SECONDS,
-    resolve: Callable[[str], dict | None] = resolve_worktree,
+    resolve: Callable[[str], dict[str, Any] | None] = resolve_worktree,
     reservations: list[dict[str, Any]] | None = None,
     local_session_verdict: Callable[[str], str] = _default_local_session_verdict,
     fleet_session_verdict: Callable[[str, str], str] = _default_fleet_session_verdict,
