@@ -642,13 +642,19 @@ class ReceiverSteps:
                 raise RuntimeError(f"launcher snapshot is missing: {source}")
             services.snapshot(home, record["commands"], folder)
             self.activated = True
+            from ._promoted_user_settings_rollback import restore_user_marketplace_for_migration_rollback
+
+            restored_launchers = services.restore(home, record, source)
+            user_rb = restore_user_marketplace_for_migration_rollback(home, migration_id=context.migration_id)
             result = {
-                "launchers": services.restore(home, record, source),
+                "launchers": restored_launchers,
                 "manager": self._hand_off(
                     context, home / ".worktree-manager",
                     side=self._side(context, outgoing=False),
                 ),
             }
+            if user_rb is not None:
+                result["userGlobalRollback"] = user_rb
         if self.owed:
             result["restart"] = list(self.owed)
         _outgoing, incoming = self._sides(context)
@@ -746,11 +752,19 @@ class ReceiverSteps:
         return result
 
     def restored(self, context: Context) -> dict[str, Any]:
-        """Hand the Manager daemon back once the selector names the outgoing side again.
+        """Hand the Manager daemon back once the selector names the outgoing side again."""
+        restamped: dict[str, Any] | None = None
+        if context.direction != FORWARD:
+            import os
+            from ._promoted_user_settings_rollback import (
+                reapply_user_marketplace_after_failed_rollback,
+                rollback_undo_path,
+            )
 
-        The outgoing daemon's retirement guard checks the selection, so handing off
-        while the incoming side was still selected could retire the wrong daemon.
-        """
+            if os.path.lexists(rollback_undo_path(states.suite_root(context.home))):
+                restamped = reapply_user_marketplace_after_failed_rollback(
+                    context.home, migration_id=context.migration_id,
+                )
         try:
             manager = self._hand_off(
                 context, self._manager_root(context, outgoing=True),
@@ -758,7 +772,10 @@ class ReceiverSteps:
             )
         except Exception as error:  # noqa: BLE001 - reported as this step's error
             raise StepFailed([f"manager hand-off failed: {_failure(error)}"], {}) from error
-        return {"manager": manager}
+        out: dict[str, Any] = {"manager": manager}
+        if restamped is not None:
+            out["userGlobalRestamped"] = restamped
+        return out
 
     def _unqualified(self, context: Context) -> list[dict[str, Any]]:
         """Why the incoming footprint cannot run yet: incomplete or mixed with the outgoing."""
@@ -894,6 +911,15 @@ class ReceiverSteps:
         started, failures, advice = self._attempt_start(context, apps, side=side, admit_maintenance=False)
         notes = list(advice)
         result: dict[str, Any] = {"started": started, "failures": failures, "notes": notes}
+        from ._promoted_user_settings_rollback_undo import settle_rollback_undo
+
+        retry_rs, undo_note = settle_rollback_undo(
+            context.home, side=side, outgoing=outgoing, migration_id=context.migration_id,
+        )
+        if retry_rs is not None:
+            result["userGlobalRestamped"] = retry_rs
+        if undo_note is not None:
+            notes.append(undo_note)
         if not outgoing and (self.overlay_refresher is not None or self.runner is run_logged):
             log = states.migration_dir(context.home, context.migration_id) / "services.log"
             try:
@@ -905,10 +931,35 @@ class ReceiverSteps:
                     )
                 result["promotedOverlays"] = overlay_report
                 if overlay_report.get("status") not in ("ok", "skipped"):
-                    notes.append(
-                        f"promoted-footprint overlay refresh finished with status "
-                        f"{overlay_report.get('status')!r}; run 'agent-worktrees refresh-promoted-overlays' to inspect"
-                    )
+                    user_rb = overlay_report.get("user_global_rollback")
+                    if side == "legacy" and isinstance(user_rb, dict) and user_rb.get("status") not in ("ok", "unchanged"):
+                        from ._promoted_user_settings_rollback import format_launcher_command, manager_launcher_supports_user_rollback
+
+                        retained_mgr, side_specific = services.side_launcher(context.home, "worktree-manager", "new")
+                        if side_specific and retained_mgr is not None and manager_launcher_supports_user_rollback(retained_mgr):
+                            cmd = format_launcher_command(retained_mgr, "footprint migrate --restore-user-marketplace")
+                            retry_hint = f"run {cmd} to retry pending user-settings restoration"
+                        else:
+                            retry_hint = (
+                                "upgrade worktree-manager to a version supporting --restore-user-marketplace "
+                                "and run 'worktree-manager footprint migrate --restore-user-marketplace' to restore pending user-global settings"
+                            )
+                    elif side == "new":
+                        from .footprint_migration_footprints import format_user_marketplace_deferral_note
+
+                        defer_note = format_user_marketplace_deferral_note(overlay_report.get("user_global_marketplace"))
+                        if defer_note is not None:
+                            notes.append(defer_note)
+                            retry_hint = None
+                        else:
+                            retry_hint = "run 'agent-worktrees refresh-promoted-overlays --include-user-settings' to inspect"
+                    else:
+                        retry_hint = "run 'agent-worktrees refresh-promoted-overlays' to inspect"
+                    if retry_hint is not None:
+                        notes.append(
+                            f"promoted-footprint overlay refresh finished with status "
+                            f"{overlay_report.get('status')!r}; {retry_hint}"
+                        )
             except OwnedCleanupError as error:
                 setattr(error, "partial", result)
                 self._lifecycle_cleanup = error
@@ -941,7 +992,4 @@ class ReceiverSteps:
         )
         if record is None:
             return [{"reason": "launcher-snapshot-missing"}]
-        return [
-            {"reason": "launcher-not-restored", "name": name}
-            for name in services.differences(home, record)
-        ]
+        return [{"reason": "launcher-not-restored", "name": name} for name in services.differences(home, record)]

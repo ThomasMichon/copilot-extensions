@@ -37,6 +37,7 @@ SCRIPT_DIR="$(cd -P -- "$SCRIPT_DIR" && pwd -P && printf 'x')"
 SCRIPT_DIR="${SCRIPT_DIR%x}"
 SCRIPT_DIR="${SCRIPT_DIR%$'\n'}"
 JSON_QUERY="$SCRIPT_DIR/json-query.awk"
+JSON_ALLOW_BANNER=0
 SEP=$'\034'
 TEMP_FILES=()
 TEMP_DIRS=()
@@ -157,13 +158,13 @@ path_join() {
 }
 
 json_query() {
-    local mode="$1" file="$2" path="$3" variable
+    local mode="$1" file="$2" path="${3//\\/\\\\}" variable
     if [[ "$file" == @* ]]; then
         variable="${file#@}"
-        LC_ALL=C awk -f "$JSON_QUERY" -v "mode=$mode" -v "query_path=$path" - <<<"${!variable-}"
+        LC_ALL=C awk -f "$JSON_QUERY" -v "mode=$mode" -v "query_path=$path" -v "allow_banner=${JSON_ALLOW_BANNER:-0}" - <<<"${!variable-}"
         return
     fi
-    LC_ALL=C awk -f "$JSON_QUERY" -v "mode=$mode" -v "query_path=$path" "$file"
+    LC_ALL=C awk -f "$JSON_QUERY" -v "mode=$mode" -v "query_path=$path" -v "allow_banner=${JSON_ALLOW_BANNER:-0}" "$file"
 }
 
 json_source_label() {
@@ -622,10 +623,32 @@ canonical_path_into() {
     path_output_into "$__installation_canonical_target" canonical_path "$@"
 }
 
+_is_win_shell() { [[ "${OSTYPE:-}" == msys* || "${OSTYPE:-}" == cygwin* || "${OSTYPE:-}" == win32* ]]; }
+_win_path_into() {
+    local t="$1" v="$2" c=""
+    if _is_win_shell; then
+        [[ "$v" =~ ^\\\\\?\\[Uu][Nn][Cc]\\(.*)$ ]] && v="\\\\${BASH_REMATCH[1]}"
+        [[ "$v" =~ ^\\\\\?\\([A-Za-z]:[\\/].*)$ ]] && v="${BASH_REMATCH[1]}"
+        if [[ "$v" =~ ^([A-Za-z]):([/\\].*)$ ]]; then
+            command -v cygpath >/dev/null 2>&1 && c="$(cygpath -u -- "$v" 2>/dev/null)" && [[ -n "$c" ]] && { printf -v "$t" '%s' "$c"; return 0; }
+            printf -v "$t" '/%s%s' "$(lowercase "${BASH_REMATCH[1]}")" "${BASH_REMATCH[2]//\\//}"; return 0
+        elif [[ "$v" =~ ^\\\\([^\\/]+\\.+)$ ]]; then printf -v "$t" '//%s' "${BASH_REMATCH[1]//\\//}"; return 0; fi
+    fi; printf -v "$t" '%s' "$v"
+}
+_win_native_into() {
+    local t="$1" v="$2" c=""
+    if _is_win_shell; then
+        command -v cygpath >/dev/null 2>&1 && c="$(cygpath -w -- "$v" 2>/dev/null)" && [[ -n "$c" ]] && { printf -v "$t" '%s' "$c"; return 0; }
+        [[ "$v" =~ ^//(.+)$ ]] && { printf -v "$t" '\\\\%s' "${BASH_REMATCH[1]//\//\\}"; return 0; }
+        [[ "$v" =~ ^/([A-Za-z])(/.*)?$ ]] && { local r="${BASH_REMATCH[2]:-/}"; printf -v "$t" '%s:%s' "${BASH_REMATCH[1]^}" "${r//\//\\}"; return 0; }
+    fi; printf -v "$t" '%s' "$v"
+}
+
 canonical_path() {
     local value="$1" must_exist="${2:-false}" result have_tool=false
     [[ -n "${value//[[:space:]]/}" ]] || fail "A required path is empty."
     value="${value/#\~/$HOME}"
+    _win_path_into value "$value"
     if [[ "$must_exist" == true && ! -e "$value" ]]; then
         fail "Path does not exist: $value"
     fi
@@ -652,7 +675,7 @@ paths_equal() {
     local left right
     canonical_path_into left "$1" || return
     canonical_path_into right "$2" || return
-    [[ "$left" == "$right" ]]
+    if _is_win_shell; then [[ "$(lowercase "$left")" == "$(lowercase "$right")" ]]; else [[ "$left" == "$right" ]]; fi
 }
 
 parent_paths_equal() {
@@ -665,6 +688,7 @@ path_is_within() {
     local child parent
     canonical_path_into child "$1" || return
     canonical_path_into parent "$2" || return
+    if _is_win_shell; then child="$(lowercase "$child")"; parent="$(lowercase "$parent")"; fi
     [[ "$child" == "$parent" || "$child" == "$parent/"* ]]
 }
 
@@ -1419,7 +1443,7 @@ normalize_source() {
             else
                 json_optional_string_into git_url "$file" "$(path_join "$prefix" url)"
             fi
-            SOURCE_CANONICAL="git:$(normalize_git_url "$git_url")"
+            SOURCE_CANONICAL="git:$(normalize_git_url "$git_url")" || return 1
             ;;
         opaque)
             if [[ -n "$canonical_input" ]]; then
@@ -1461,6 +1485,7 @@ normalize_source() {
                 json_optional_string_into directory_path "$file" "$(path_join "$prefix" path)"
                 [[ -n "${directory_path//[[:space:]]/}" ]] ||
                     fail "A directory source requires a non-empty path or stableId."
+                _win_path_into directory_path "$directory_path"
                 if ! is_absolute "$directory_path"; then
                     [[ -n "$base_directory" ]] ||
                         fail "A relative directory source requires a declaration base directory."
@@ -1554,388 +1579,127 @@ LOCATOR_MARKETPLACE_KEY=""
 LOCATOR_MARKETPLACE_ROOT=""
 LOCATOR_DECLARED_IN=()
 
-_path_chain_unlinked() {
-    local target="$1" cursor parent
-    [[ -n "$target" && "$target" == /* ]] || return 1
-    [[ "$target" != */../* && "$target" != */.. ]] || return 1
-    cursor="${target%/}"
-    [[ -n "$cursor" ]] || cursor="/"
-    while true; do
-        [[ ! -L "$cursor" ]] || return 1
-        dirname_into parent "$cursor" || return 1
-        if [[ "$parent" == "$cursor" ]]; then
-            return 0
-        fi
-        cursor="$parent"
-    done
+_path_chain_unlinked() { local t="$1" c p; [[ -n "$t" && "$t" == /* && "$t" != */../* && "$t" != */.. ]] || return 1; c="${t%/}"; : "${c:=/}"; while true; do [[ ! -L "$c" ]] || return 1; [[ "$c" == / ]] && return 0; p="${c%/*}"; c="${p:-/}"; done; }
+_has_ordinary_plugin_json() { local d="$1" pj; for rel in plugin.json .github/plugin/plugin.json .claude-plugin/plugin.json; do pj="$d/$rel"; case "$rel" in .github/*) [[ ! -L "$d/.github" && ! -L "$d/.github/plugin" && ! -L "$pj" ]] || return 1;; .claude-plugin/*) [[ ! -L "$d/.claude-plugin" && ! -L "$pj" ]] || return 1;; *) [[ ! -L "$pj" ]] || return 1;; esac; [[ -e "$pj" ]] && { [[ -f "$pj" ]]; return $?; }; done; return 1; }
+_js() { json_optional_string_into "$@"; }; _jt() { json_optional_type_path "$@"; }; _jp() { json_optional_path "$@"; }; _cp() { canonical_path_into "$@"; }; _pe() { paths_equal "$@"; }; _pw() { path_is_within "$@"; }; _pu() { _path_chain_unlinked "$@"; }; _lc() { lowercase "$@"; }; _wp() { _win_path_into "$@"; }
+_nrel() { [[ -n "$1" && "$1" != [[:space:]]* && "$1" != *[[:space:]] && "$1" != *$'\n'* && "$1" != *$'\r'* && "$1" != /* && "$1" != *\\* && "$1" != *:* ]]; }
+_ne() { [[ ! -e "$1" && ! -L "$1" ]]; }; _rf() { [[ -f "$1" && ! -L "$1" ]]; }
+_vmp() {
+    local d="$1" pid="${2:-}" m recs rk en es pn ps seg hp pd seen="|" cnt=0 hit=false; local -a sp=()
+    [[ -d "$d" ]] && _ne "$d/.changefiles" || return 1
+    for rel in .github/plugin/marketplace.json .claude-plugin/marketplace.json; do
+        m="$d/$rel"
+        if [[ "$rel" == .github/* ]]; then [[ ! -L "$d/.github" && ! -L "$d/.github/plugin" && ! -L "$m" ]] || return 1; else [[ ! -L "$d/.claude-plugin" && ! -L "$m" ]] || return 1; fi
+        [[ -e "$m" ]] || continue; [[ -f "$m" && "$(_jt "$m" plugins)" == array ]] || return 1
+        recs="$(INSTALLATION_CONTEXT_QUERY_PLUGIN="" LC_ALL=C awk -f "$JSON_QUERY" -v mode=directory "$m")" || return 1; cnt=0; seen="|"
+        while IFS=: read -r rk en es; do
+            [[ "$rk" == plugin ]] || continue; decode_hex_into pn "$en"; decode_hex_into ps "$es"
+            [[ -n "${pn//[[:space:]]/}" && "$seen" != *"|$pn|"* ]] && _nrel "$ps" || return 1; seen+="$pn|"
+            [[ -n "$pid" && "$pn" != "$pid" ]] && continue
+            sp=(); IFS='/' read -r -a sp <<<"$ps"; hp=false; pd="$d"
+            for seg in "${sp[@]}"; do [[ "$seg" != ".." ]] || return 1; [[ -n "$seg" && "$seg" != "." ]] && { hp=true; pd="$pd/$seg"; [[ ! -L "$pd" ]] || return 1; }; done
+            [[ "$hp" == true && -d "$pd" ]] && _pw "$pd" "$d" && _has_ordinary_plugin_json "$pd" || return 1; cnt=$((cnt + 1)); hit=true
+        done <<<"$recs"; [[ -n "$pid" ]] && { [[ "$hit" == true ]]; return $?; }; ((cnt > 0)) && return 0 || return 1
+    done; return 1
 }
-
-_has_ordinary_plugin_json() {
-    local pdir="$1" pj
-    for rel in "plugin.json" ".github/plugin/plugin.json" ".claude-plugin/plugin.json"; do
-        pj="$pdir/$rel"
-        if [[ "$rel" == ".github/plugin/plugin.json" ]]; then
-            if [[ -L "$pdir/.github" || -L "$pdir/.github/plugin" || -L "$pj" ]]; then
-                return 1
-            fi
-        elif [[ "$rel" == ".claude-plugin/plugin.json" ]]; then
-            if [[ -L "$pdir/.claude-plugin" || -L "$pj" ]]; then
-                return 1
-            fi
-        elif [[ -L "$pj" ]]; then
-            return 1
-        fi
-        if [[ -e "$pj" ]]; then
-            [[ -f "$pj" ]]
-            return $?
-        fi
-    done
-    return 1
-}
-
-_has_valid_marketplace_manifest() {
-    local mp_dir="$1" manifest plugins_type records rec_kind enc_name enc_src
-    local p_name p_src seg has_part pdir seen_names="|" plugin_count=0
-    local -a src_parts=()
-    [[ -d "$mp_dir" && ! -e "$mp_dir/.changefiles" && ! -L "$mp_dir/.changefiles" ]] || return 1
-    for rel in ".github/plugin/marketplace.json" ".claude-plugin/marketplace.json"; do
-        manifest="$mp_dir/$rel"
-        if [[ "$rel" == ".github/plugin/marketplace.json" ]]; then
-            if [[ -L "$mp_dir/.github" || -L "$mp_dir/.github/plugin" || -L "$manifest" ]]; then
-                return 1
-            fi
-        elif [[ -L "$mp_dir/.claude-plugin" || -L "$manifest" ]]; then
-            return 1
-        fi
-        if [[ ! -e "$manifest" ]]; then
-            continue
-        fi
-        [[ -f "$manifest" ]] || return 1
-        plugins_type="$(json_optional_type_path "$manifest" plugins)"
-        [[ "$plugins_type" == array ]] || return 1
-        records="$(
-            INSTALLATION_CONTEXT_QUERY_PLUGIN="" LC_ALL=C \
-                awk -f "$JSON_QUERY" -v mode=directory "$manifest"
-        )" || return 1
-        plugin_count=0
-        seen_names="|"
-        while IFS=: read -r rec_kind enc_name enc_src; do
-            [[ "$rec_kind" == plugin ]] || continue
-            decode_hex_into p_name "$enc_name"
-            decode_hex_into p_src "$enc_src"
-            [[ -n "${p_name//[[:space:]]/}" ]] || return 1
-            [[ "$seen_names" != *"|$p_name|"* ]] || return 1
-            seen_names+="$p_name|"
-            [[ -n "$p_src" && "$p_src" != [[:space:]]* && "$p_src" != *[[:space:]] ]] || return 1
-            [[ "$p_src" != *$'\n'* && "$p_src" != *$'\r'* && "$p_src" != /* && "$p_src" != *\\* && "$p_src" != *:* ]] || return 1
-            src_parts=()
-            IFS='/' read -r -a src_parts <<<"$p_src"
-            has_part=false
-            pdir="$mp_dir"
-            for seg in "${src_parts[@]}"; do
-                [[ "$seg" != ".." ]] || return 1
-                if [[ -n "$seg" && "$seg" != "." ]]; then
-                    has_part=true
-                    pdir="$pdir/$seg"
-                    [[ ! -L "$pdir" ]] || return 1
-                fi
-            done
-            [[ "$has_part" == true && -d "$pdir" ]] || return 1
-            path_is_within "$pdir" "$mp_dir" || return 1
-            _has_ordinary_plugin_json "$pdir" || return 1
-            plugin_count=$((plugin_count + 1))
-        done <<<"$records"
-        ((plugin_count > 0)) || return 1
-        return 0
-    done
-    return 1
-}
-
-_resolve_safe_promoted_rel_dir() {
-    local target_var="$1" root="$2" rel="$3" require_mp="${4:-true}" cursor segment
-    cursor="$root"
-    [[ -n "$rel" && "$rel" != [[:space:]]* && "$rel" != *[[:space:]] ]] || return 1
-    [[ "$rel" != *$'\n'* && "$rel" != *$'\r'* && "$rel" != /* && "$rel" != *\\* && "$rel" != *:* ]] || return 1
-    local IFS='/'
-    local -a parts=()
-    read -r -a parts <<<"$rel"
-    ((${#parts[@]} > 0)) || return 1
-    for segment in "${parts[@]}"; do
-        [[ -n "$segment" && "$segment" != . && "$segment" != .. ]] || return 1
-        cursor="$cursor/$segment"
-        [[ ! -L "$cursor" && ! -e "$cursor/.changefiles" && ! -L "$cursor/.changefiles" ]] || return 1
-    done
-    [[ -d "$cursor" ]] || return 1
-    if [[ "$require_mp" == true ]]; then
-        _has_valid_marketplace_manifest "$cursor" || return 1
-    fi
-    path_is_within "$cursor" "$root" || return 1
-    printf -v "$target_var" '%s' "$cursor"
-}
-
-_raw_path_unlinked_to_root() {
-    local raw_path="$1" raw_root="$2" footprint_root="$3" cursor parent norm_raw norm_canon
-    [[ -n "$raw_path" && "$raw_path" == /* ]] || return 1
-    [[ "$raw_path" != */../* && "$raw_path" != */.. ]] || return 1
-    cursor="${raw_path%/}"
-    [[ -n "$cursor" ]] || cursor="/"
-    norm_raw="${raw_root%/}"
-    [[ -n "$norm_raw" ]] || norm_raw="/"
-    norm_canon="${footprint_root%/}"
-    [[ -n "$norm_canon" ]] || norm_canon="/"
-    while true; do
-        [[ ! -L "$cursor" && ! -e "$cursor/.changefiles" && ! -L "$cursor/.changefiles" ]] || return 1
-        if [[ "$cursor" == "$norm_raw" || "$cursor" == "$norm_canon" ]]; then
-            return 0
-        fi
-        dirname_into parent "$cursor" || return 1
-        [[ "$parent" != "$cursor" ]] || return 1
-        cursor="$parent"
-    done
-}
-
-is_verified_promoted_overlay_dir() {
-    local declared="$1" settings_path="$2" raw_declared="$3"
+_srel() { local tv="$1" root="$2" rel="$3" req="${4:-true}" c="$2" seg; local IFS='/'; local -a parts=(); _nrel "$rel" || return 1; read -r -a parts <<<"$rel"; ((${#parts[@]} > 0)) || return 1; for seg in "${parts[@]}"; do [[ -n "$seg" && "$seg" != . && "$seg" != .. ]] || return 1; c="$c/$seg"; [[ ! -L "$c" ]] && _ne "$c/.changefiles" || return 1; done; [[ -d "$c" ]] && { [[ "$req" != true ]] || _vmp "$c"; } && _pw "$c" "$root" && printf -v "$tv" '%s' "$c"; }
+_unlinked_to() { local c="${1%/}" nr="${2%/}" nc="${3%/}" p cl; [[ "$1" == /* && "$1" != */../* && "$1" != */.. ]] || return 1; : "${c:=/}" "${nr:=/}" "${nc:=/}"; _is_win_shell && { _lc_into nr "$nr"; _lc_into nc "$nc"; }; while true; do [[ ! -L "$c" ]] && _ne "$c/.changefiles" || return 1; cl="$c"; _is_win_shell && _lc_into cl "$c"; [[ "$cl" == "$nr" || "$cl" == "$nc" ]] && return 0; p="${c%/*}"; p="${p:-/}"; [[ "$p" != "$c" ]] || return 1; c="$p"; done; }
+_mroot() { local h="" c u="${HOME:-}"; _is_win_shell && [[ -n "${USERPROFILE:-}" ]] && u="$USERPROFILE"; _wp h "$u"; c="$h/.copilot-extensions"; [[ -n "$h" && -e "$c/install-footprint" ]] && _cp "$1" "$c" && return 0; printf -v "$1" '%s' "$DURABLE_HOME"; }
+_sel_new() { local LC_ALL=C s="${1:-$DURABLE_HOME}/install-footprint" v="" sz; _pu "$s" && _rf "$s" && sz="$(wc -c < "$s")" && ((sz <= 32)) || return 1; IFS= read -r -d '' v < "$s" || true; ((${#v} == sz)) || return 1; v="${v#$'\xef\xbb\xbf'}"; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"; _lc_into v "$v"; [[ "$v" == new ]]; }
+_sch1() { local sc=""; _js sc "$1" schema; [[ "$sc" == "$2" && "$(_jt "$1" version)" == number && "$(_jp "$1" version)" == 1 ]]; }
+_ord_pr() { _pu "$1" && [[ -d "$1" ]] && _ne "$1/.changefiles" && { [[ "${2:-}" == true ]] || _ne "$1/.local-promotion-in-progress.json"; }; }
+_vpipe() { local r="$1" pp="$1/.github/release-pipeline-state.json" dh=""; [[ ! -L "$r/.github" ]] && _rf "$pp" && _sch1 "$pp" copilot-extensions.release-pipeline-state || return 1; _js dh "$pp" "last_promotion${SEP}dev_head"; [[ "$dh" =~ ^[0-9a-f]{40}$ ]] && _vmp "$r" "${2:-}"; }
+_vpo() {
+    local d="$1" sp="$2" rd="$3"
     (
-        local raw_root="${COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT:-}" override_file schema version
-        local footprint_root manifest_path pipeline_path kind commit tree field rel
-        local receipt_path r_commit r_tree dev_head ledger_path entry_src entry_path
-        if [[ -z "$raw_root" ]]; then
-            [[ "${COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE:-}" != "1" ]] || exit 1
-            override_file="$DURABLE_HOME/promoted-footprint-override.json"
-            if [[ -e "$override_file" || -L "$override_file" ]]; then
-                _path_chain_unlinked "$override_file" || exit 1
-                [[ -f "$override_file" ]] || exit 1
-                json_optional_string_into schema "$override_file" schema
-                version="$(json_optional_path "$override_file" version)"
-                [[ "$schema" == "copilot-extensions.promoted-footprint-override" && "$version" == 1 ]] || exit 1
-                json_optional_string_into raw_root "$override_file" path
-            else
-                local selector="$DURABLE_HOME/install-footprint" selector_val=""
-                _path_chain_unlinked "$selector" || exit 1
-                [[ -f "$selector" && ! -L "$selector" ]] || exit 1
-                IFS= read -r -n 10 selector_val < "$selector" || true
-                selector_val="${selector_val%$'\r'}"
-                [[ "$selector_val" == "new" ]] || exit 1
-                raw_root="$DURABLE_HOME/main-marketplace"
-                [[ -e "$raw_root" || -L "$raw_root" ]] || exit 1
-            fi
-        fi
-        _path_chain_unlinked "$raw_root" || exit 1
-        [[ -d "$raw_root" ]] || exit 1
-        [[ ! -e "$raw_root/.changefiles" && ! -L "$raw_root/.changefiles" ]] || exit 1
-        [[ ! -e "$raw_root/.local-promotion-in-progress.json" && ! -L "$raw_root/.local-promotion-in-progress.json" ]] || exit 1
-        canonical_path_into footprint_root "$raw_root" || exit 1
-        _raw_path_unlinked_to_root "$raw_declared" "$raw_root" "$footprint_root" || exit 1
-        manifest_path="$footprint_root/promoted-footprint.json"
-        pipeline_path="$footprint_root/.github/release-pipeline-state.json"
-        if [[ -e "$manifest_path" || -L "$manifest_path" ]]; then
-            [[ -f "$manifest_path" && ! -L "$manifest_path" ]] || exit 1
-            json_optional_string_into schema "$manifest_path" schema
-            version="$(json_optional_path "$manifest_path" version)"
-            json_optional_string_into kind "$manifest_path" kind
-            json_optional_string_into commit "$manifest_path" source_commit
-            json_optional_string_into tree "$manifest_path" source_tree
-            [[ "$schema" == "copilot-extensions.promoted-footprint" && "$version" == 1 && "$kind" == "local-promotion" ]] || exit 1
-            [[ "$commit" =~ ^[0-9a-f]{40}$ && "$tree" =~ ^[0-9a-f]{40}$ ]] || exit 1
-            local gen_type gen_rel gen_mp mp_type mp_rel mp_dir_resolved
-            local pers_type pers_rel pers_resolved resolved_mp=""
-            gen_type="$(json_optional_type_path "$manifest_path" generation_dir)"
-            if [[ -n "$gen_type" && "$gen_type" != null ]]; then
-                [[ "$gen_type" == string ]] || exit 1
-                json_optional_string_into gen_rel "$manifest_path" generation_dir
-                _resolve_safe_promoted_rel_dir gen_mp "$footprint_root" "$gen_rel" false || exit 1
-                ! paths_equal "$gen_mp" "$footprint_root" || exit 1
-            fi
-            mp_type="$(json_optional_type_path "$manifest_path" marketplace_dir)"
-            [[ "$mp_type" == string ]] || exit 1
-            json_optional_string_into mp_rel "$manifest_path" marketplace_dir
-            _resolve_safe_promoted_rel_dir mp_dir_resolved "$footprint_root" "$mp_rel" true || exit 1
-            if [[ -n "$gen_type" && "$gen_type" != null ]] && paths_equal "$mp_dir_resolved" "$footprint_root"; then
-                exit 1
-            fi
-            pers_type="$(json_optional_type_path "$manifest_path" persistent_marketplace_dir)"
-            if [[ -n "$pers_type" && "$pers_type" != null ]]; then
-                [[ "$pers_type" == string ]] || exit 1
-                json_optional_string_into pers_rel "$manifest_path" persistent_marketplace_dir
-                _resolve_safe_promoted_rel_dir pers_resolved "$footprint_root" "$pers_rel" true || exit 1
-                ! paths_equal "$pers_resolved" "$footprint_root" || exit 1
-            fi
-            if paths_equal "$declared" "$mp_dir_resolved"; then
-                exit 0
-            fi
-            if [[ -n "${pers_resolved:-}" ]] && paths_equal "$declared" "$pers_resolved"; then
-                exit 0
-            fi
-            receipt_path="$footprint_root/marketplace-manifest.json"
-            if [[ -f "$receipt_path" && ! -L "$receipt_path" ]]; then
-                if (
-                    json_optional_string_into r_commit "$receipt_path" source_commit
-                    json_optional_string_into r_tree "$receipt_path" source_tree
-                    [[ "$r_commit" == "$commit" && "$r_tree" == "$tree" ]] &&
-                        _resolve_safe_promoted_rel_dir resolved_mp "$footprint_root" "marketplace" true &&
-                        paths_equal "$declared" "$resolved_mp"
-                ) 2>/dev/null; then
-                    exit 0
-                fi
-            fi
-            if [[ -d "$footprint_root/generations" && ! -L "$footprint_root/generations" && -d "$declared" && ! -L "$declared" ]] &&
-                path_is_within "$declared" "$footprint_root/generations" &&
-                _has_valid_marketplace_manifest "$declared"; then
-                ledger_path="$DURABLE_HOME/agent-worktrees/promoted-footprint-overlays.json"
-                if _path_chain_unlinked "$ledger_path" && [[ -f "$ledger_path" ]]; then
-                    json_optional_string_into schema "$ledger_path" schema
-                    version="$(json_optional_path "$ledger_path" version)"
-                    if [[ "$schema" == "copilot-extensions.promoted-footprint-overlays" && "$version" == 1 ]]; then
-                        local canonical_settings entry_prefix value_prefix source_prefix mkt
-                        canonical_path_into canonical_settings "$settings_path" || exit 1
-                        entry_prefix="$(path_join entries "$canonical_settings")"
-                        value_prefix="$(path_join "$entry_prefix" value)"
-                        source_prefix="$(path_join "$value_prefix" source)"
-                        json_optional_string_into mkt "$ledger_path" "$(path_join "$entry_prefix" marketplace)"
-                        json_optional_string_into entry_src "$ledger_path" "$(path_join "$source_prefix" source)"
-                        json_optional_string_into entry_path "$ledger_path" "$(path_join "$source_prefix" path)"
-                        if [[ "$mkt" == "copilot-extensions" && ( "$entry_src" == "directory" || "$entry_src" == "local" ) && "$entry_path" == /* ]] &&
-                            paths_equal "$entry_path" "$declared"; then
-                            exit 0
-                        fi
-                    fi
-                fi
-            fi
-            exit 1
-        elif [[ -e "$pipeline_path" || -L "$pipeline_path" ]]; then
-            [[ ! -L "$footprint_root/.github" && -f "$pipeline_path" && ! -L "$pipeline_path" ]] || exit 1
-            json_optional_string_into schema "$pipeline_path" schema
-            version="$(json_optional_path "$pipeline_path" version)"
-            json_optional_string_into dev_head "$pipeline_path" "$(path_join last_promotion dev_head)"
-            [[ "$schema" == "copilot-extensions.release-pipeline-state" && "$version" == 1 && "$dev_head" =~ ^[0-9a-f]{40}$ ]] || exit 1
-            _has_valid_marketplace_manifest "$footprint_root" || exit 1
-            paths_equal "$declared" "$footprint_root" && exit 0
-        fi
-        exit 1
+        local rr="${COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT:-}" ov fp mf pp k c t rc rt rmp="" lp es ep gt gr gm mpr mpd pt pr pd="" PF="promoted-footprint" CE="copilot-extensions"
+        if [[ -z "$rr" ]]; then [[ "${COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE:-}" != 1 ]] || exit 1; ov="$DURABLE_HOME/$PF-override.json"; if ! _ne "$ov"; then _pu "$ov" && [[ -f "$ov" ]] && _sch1 "$ov" "$CE.$PF-override" || exit 1; _js rr "$ov" path; else _sel_new && rr="$DURABLE_HOME/main-marketplace" && ! _ne "$rr" || exit 1; fi; fi
+        _wp rr "$rr"; _ord_pr "$rr" && _cp fp "$rr" && _unlinked_to "$rd" "$rr" "$fp" || exit 1; mf="$fp/$PF.json"; pp="$fp/.github/release-pipeline-state.json"
+        if ! _ne "$mf"; then
+            _rf "$mf" && _sch1 "$mf" "$CE.$PF" || exit 1; _js k "$mf" kind; _js c "$mf" source_commit; _js t "$mf" source_tree; [[ "$k" == local-promotion && "$c" =~ ^[0-9a-f]{40}$ && "$t" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            gt="$(_jt "$mf" generation_dir)"; [[ -z "$gt" || "$gt" == null ]] || { [[ "$gt" == string ]] && _js gr "$mf" generation_dir && _srel gm "$fp" "$gr" false && ! _pe "$gm" "$fp" || exit 1; }
+            [[ "$(_jt "$mf" marketplace_dir)" == string ]] && _js mpr "$mf" marketplace_dir && _srel mpd "$fp" "$mpr" true || exit 1; [[ -n "$gt" && "$gt" != null ]] && _pe "$mpd" "$fp" && exit 1
+            pt="$(_jt "$mf" persistent_marketplace_dir)"; [[ -z "$pt" || "$pt" == null ]] || { [[ "$pt" == string ]] && _js pr "$mf" persistent_marketplace_dir && _srel pd "$fp" "$pr" true && ! _pe "$pd" "$fp" || exit 1; }
+            _pe "$d" "$mpd" && exit 0; [[ -n "$pd" ]] && _pe "$d" "$pd" && exit 0
+            _rf "$fp/marketplace-manifest.json" && (_js rc "$fp/marketplace-manifest.json" source_commit; _js rt "$fp/marketplace-manifest.json" source_tree; [[ "$rc" == "$c" && "$rt" == "$t" ]] && _srel rmp "$fp" marketplace true && _pe "$d" "$rmp") 2>/dev/null && exit 0
+            if [[ -d "$fp/generations" && ! -L "$fp/generations" && -d "$d" && ! -L "$d" ]] && _pw "$d" "$fp/generations" && _vmp "$d"; then lp="$DURABLE_HOME/agent-worktrees/$PF-overlays.json"; if _pu "$lp" && [[ -f "$lp" ]] && _sch1 "$lp" "$CE.$PF-overlays"; then local cs pfx mkt; _cp cs "$sp" || exit 1; pfx="entries${SEP}${cs}${SEP}"; _js mkt "$lp" "${pfx}marketplace"; _js es "$lp" "${pfx}value${SEP}source${SEP}source"; _js ep "$lp" "${pfx}value${SEP}source${SEP}path"; _wp ep "$ep"; [[ "$mkt" == "$CE" && ( "$es" == directory || "$es" == local ) && "$ep" == /* ]] && _pe "$ep" "$d" && exit 0; fi; fi; exit 1
+        elif ! _ne "$pp"; then _vpipe "$fp" && _pe "$d" "$fp" && exit 0; fi; exit 1
     ) 2>/dev/null
 }
-
-resolve_installed_evidence() {
-    local payload="$1" copilot_home="$2" project_root="$3"
-    local installed relative key plugin first_identity="" source_identity settings_path declaration_prefix prefix type
-    local has_conflict=false is_local_overlay declared_dir raw_declared_path
-    local -a settings_paths=() labels=() bases=() is_copilot_locals=()
-    local -a decl_kinds=() decl_canonicals=() decl_refs=() decl_labels=() decl_paths=() decl_locals=() decl_raw_paths=()
-    EVIDENCE_FOUND=false
-    canonical_path_into installed "$copilot_home/installed-plugins" || return
-    [[ "$payload" == "$installed/"* ]] || return 0
-    relative="${payload#"$installed/"}"
-    [[ "$relative" != */*/* && "$relative" == */* ]] ||
-        fail "Installed payload must be exactly <copilot-home>/installed-plugins/<key>/<plugin>: $payload"
-    key="${relative%%/*}"
-    plugin="${relative#*/}"
-    [[ -n "$key" && -n "$plugin" ]] ||
-        fail "Installed payload must be exactly <copilot-home>/installed-plugins/<key>/<plugin>: $payload"
-
-    settings_paths+=("$copilot_home/settings.json" "$copilot_home/settings.local.json")
-    labels+=("user" "user-local")
-    bases+=("$copilot_home" "$copilot_home")
-    is_copilot_locals+=("false" "false")
-    if [[ -n "$project_root" ]]; then
-        settings_paths+=(
-            "$project_root/.claude/settings.json"
-            "$project_root/.claude/settings.local.json"
-            "$project_root/.github/copilot/settings.json"
-            "$project_root/.github/copilot/settings.local.json"
-        )
-        labels+=(
-            "project:$project_root"
-            "project:$project_root"
-            "project:$project_root"
-            "project:$project_root"
-        )
-        bases+=("$project_root" "$project_root" "$project_root" "$project_root")
-        is_copilot_locals+=("false" "false" "false" "true")
+_vsmr() { local sr="" rm mr rdy="${3:-true}" pid="${4:-}"; _mroot sr 2>/dev/null || sr="$DURABLE_HOME"; for sr in "$sr" "$DURABLE_HOME"; do (_sel_new "$sr" && rm="$sr/main-marketplace" && _ord_pr "$rm" "$([[ "$rdy" == true ]] && echo false || echo true)" && _cp mr "$rm" && _unlinked_to "$2" "$rm" "$mr" && _pe "$1" "$mr" && { [[ "$rdy" != true ]] || _vpipe "$mr" "$pid"; }) 2>/dev/null && { printf '%s' "$sr"; return 0; }; done; return 1; }
+_jstr() { (local v=""; _js v "$1" "$2" && printf '%s' "$v") 2>/dev/null || true; }
+_gh_repo() { local k="$1" c t; _lc_into c "$2"; [[ -z "$3" ]] || return 1; [[ "$k" == github && "$c" == github:*/* ]] && { printf '%s' "${c#github:}"; return 0; }; [[ "$k" == git && "$c" == git:https://github.com/*/* ]] && { t="${c#git:https://github.com/}"; [[ "$t" != */*/* ]] && printf '%s' "$t" && return 0; }; return 1; }
+_lc_into() { if ((BASH_VERSINFO[0] >= 4)); then printf -v "$1" '%s' "${2,,}"; else printf -v "$1" '%s' "$(printf '%s' "$2" | tr 'A-Z' 'a-z')"; fi; }
+_ul_np_into() { local _t="$1" _s="$2" _w="$3" _ls=""; if [[ "$_w" == 1 ]]; then _s="${_s//\\//}"; _lc_into _ls "$_s"; if [[ "$_ls" == //\?/unc/* ]]; then _s="//${_s:8}"; elif [[ "$_s" == //\?/* || "$_s" == //./* ]]; then _s="${_s:4}"; fi; [[ "$_s" =~ ^([A-Za-z]):(/.*)?$ ]] && _s="/${BASH_REMATCH[1]}${BASH_REMATCH[2]:-/}"; _lc_into _s "$_s"; fi; [[ "$_s" == /* && "$_s" != */../* && "$_s" != */.. ]] || { printf -v "$_t" ''; return 1; }; while [[ "${#_s}" -gt 1 && "$_s" == */ ]]; do _s="${_s%/}"; done; printf -v "$_t" '%s' "$_s"; }
+resolve_standing_main_logical_source() {
+    local d="$1" sp="$2" ch="$3" sr="${4:-$DURABLE_HOME}" pid="${5:-}" lp cs cw dw w=0 cn dn dm tag ht hv v
+    local ss="" sp0="" pb="" ps="" pp="" hpt="" hpv="" ust="" pvt="" ok=0 sn="" fus=0 pk="" ur="" uu="" up="" uf="" ucp="" wn="" _UJ=""
+    local us="" ur0="" uu0="" up0="" uf0="" ps0="" pr0="" pu0="" pp0="" pf0=""
+    _SM_HP=false; lp="$sr/agent-worktrees/promoted-user-marketplace.json"; _pu "$lp" && [[ -f "$lp" ]] && _cp cs "$sp" 2>/dev/null || return 1
+    cw="$cs"; dw="$d"; if _is_win_shell; then w=1; _win_native_into cw "$cs"; _win_native_into dw "$d"; fi
+    _ul_np_into cn "$cw" "$w" && _ul_np_into dn "$dw" "$w" || return 1
+    dm="$({ head -c 65537 -- "$lp" 2>/dev/null && printf 'X'; } | INSTALLATION_CONTEXT_LEDGER_TARGET="$cn" LC_ALL=C awk -f "$JSON_QUERY" -v mode=ledger -v is_win="$w" 2>/dev/null)" || return 1
+    while IFS=$'\t' read -r tag ht hv; do
+        case "$tag" in ust) ust="$ht"; continue ;; pvt) pvt="$ht"; continue ;; hp) hpt="$ht"; [[ "$ht" == boolean ]] && decode_hex_into hpv "$hv"; continue ;; pb) [[ "$ht" == boolean ]] && decode_hex_into pb "$hv"; continue ;; esac
+        [[ "$ht" == string ]] || continue; decode_hex_into v "$hv"
+        case "$tag" in ss|ps|us|ps0) _lc_into "$tag" "$v" ;; sp0|pp|ur0|uu0|up0|uf0|pr0|pu0|pp0|pf0) printf -v "$tag" '%s' "$v" ;; esac
+    done <<<"$dm"
+    [[ "$ss" == directory || "$ss" == local ]] && _ul_np_into sn "$sp0" "$w" 2>/dev/null && [[ "$sn" == "$dn" ]] && ok=1
+    [[ "$ok" == 0 && "$pb" == true && ( "$ps" == directory || "$ps" == local ) ]] && _ul_np_into sn "$pp" "$w" 2>/dev/null && [[ "$sn" == "$dn" ]] && ok=1
+    [[ "$ok" == 1 ]] || return 1; [[ "$hpt" == boolean && "$hpv" == true ]] && _SM_HP=true
+    if [[ -n "$ust" && "$ust" != null ]]; then [[ "$ust" == object ]] || return 1; fus=1; pk="$us"; ur="$ur0"; uu="$uu0"; up="$up0"; uf="$uf0"
+    else [[ "$hpt" == boolean ]] || return 1; [[ "$hpv" == false ]] && { SOURCE_KIND=github; SOURCE_CANONICAL=github:thomasmichon/copilot-extensions; SOURCE_REF=""; return 0; }; [[ "$pvt" == object ]] || return 1; pk="$ps0"; ur="$pr0"; uu="$pu0"; up="$pp0"; uf="$pf0"; fi
+    if [[ "$fus" == 1 && ( "$pk" == directory || "$pk" == local ) ]]; then
+        _wp up "$up"; [[ "$up" == /* ]] && _pu "$up" && _cp ucp "$up" false 2>/dev/null && _pw "$ucp" "$sr" && { _win_native_into wn "$ucp"; if [[ "$wn" != "$ucp" ]] && _has_dir_spec "$ucp" "$sr" "$pid" "$uf" && ! _has_dir_spec "$wn" "$sr" "$pid" "$uf"; then SOURCE_CANONICAL="directory:$ucp"; else SOURCE_CANONICAL="directory:$wn"; fi; SOURCE_KIND=directory; SOURCE_REF="$uf"; return 0; }; return 1
     fi
-
-    for ((index_value = 0; index_value < ${#settings_paths[@]}; index_value++)); do
-        settings_path="${settings_paths[index_value]}"
-        [[ -f "$settings_path" ]] || continue
-        declaration_prefix="$(path_join extraKnownMarketplaces "$key")"
-        type="$(json_optional_type_path "$settings_path" "$declaration_prefix")"
-        if [[ -z "$type" ]]; then
-            continue
-        fi
-        prefix="$(path_join "$declaration_prefix" source)"
-        [[ "$(json_optional_type_path "$settings_path" "$prefix")" == object ]] ||
-            fail "Marketplace '$key' has no source in '$settings_path'."
-        raw_declared_path=""
-        if [[ "${is_copilot_locals[index_value]}" == true ]]; then
-            json_optional_string_into raw_declared_path "$settings_path" "$(path_join "$prefix" path)"
-            if [[ -n "$raw_declared_path" && "$raw_declared_path" != /* ]]; then
-                raw_declared_path="${bases[index_value]}/$raw_declared_path"
-            fi
-        fi
-        normalize_source "$settings_path" "$prefix" "${bases[index_value]}"
-        source_identity="$SOURCE_KIND"$'\n'"$SOURCE_CANONICAL"$'\n'"$SOURCE_REF"
-        decl_kinds+=("$SOURCE_KIND")
-        decl_canonicals+=("$SOURCE_CANONICAL")
-        decl_refs+=("$SOURCE_REF")
-        decl_labels+=("${labels[index_value]}")
-        decl_paths+=("$settings_path")
-        decl_locals+=("${is_copilot_locals[index_value]}")
-        decl_raw_paths+=("$raw_declared_path")
-        if [[ -z "$first_identity" ]]; then
-            first_identity="$source_identity"
-            RESOLVED_SOURCE_KIND="$SOURCE_KIND"
-            RESOLVED_SOURCE_CANONICAL="$SOURCE_CANONICAL"
-            RESOLVED_SOURCE_REF="$SOURCE_REF"
-        elif [[ "$source_identity" != "$first_identity" ]]; then
-            has_conflict=true
-        fi
+    [[ -n "$pk" && "$pk" != directory && "$pk" != local ]] || return 1
+    if [[ "$pk" == github && "$ur" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then local _lr; _lc_into _lr "$ur"; _lr="${_lr%.git}"; [[ "$_lr" != */ ]] && { SOURCE_KIND=github; SOURCE_CANONICAL="github:$_lr"; SOURCE_REF="$uf"; return 0; }; fi
+    _UJ="{\"source\":$(json_quote "$pk")"; [[ -n "$ur" ]] && _UJ+=",\"repo\":$(json_quote "$ur")"; [[ -n "$uu" ]] && _UJ+=",\"url\":$(json_quote "$uu")"; [[ -n "$uf" ]] && _UJ+=",\"ref\":$(json_quote "$uf")"; _UJ+="}"
+    local _ns _nk _nc _nr; _ns="$(normalize_source "@_UJ" "" "$ch" 2>/dev/null && printf '%s\n%s\n%s.\n' "$SOURCE_KIND" "$SOURCE_CANONICAL" "$SOURCE_REF")" || return 1
+    { IFS= read -r _nk; IFS= read -r _nc; IFS= read -r _nr || true; } <<<"$_ns"; SOURCE_KIND="$_nk"; SOURCE_CANONICAL="$_nc"; SOURCE_REF="${_nr%.}"; return 0
+}
+_chk_usp() { [[ ! -L "$1" && -f "$1" && -r "$1" ]] || fail "User settings '$1' is unreadable or not a regular file."; local m s; m="$(stat_file_metadata "$1")" && s="$(metadata_size "$m")" && [[ "$s" =~ ^[0-9]+$ ]] || fail "Cannot stat user settings '$1'."; ((s <= 2097152)) || fail "User settings '$1' exceeds 2097152 bytes."; }
+resolve_installed_evidence() {
+    local pl="$1" ch="$2" pr="$3" inst rel k pn fi="" sid sp dp pfx dt hc=false is_st is_hp ddir rdp ap=true rk rc rr vsr u
+    local -a sps=("$ch/settings.json" "$ch/settings.local.json") lb=(user user-local) bs=("$ch" "$ch") lo=(false false) dk=() dc=() dr=() dl=() dpth=() dloc=() drp=() dst=() dhp=()
+    EVIDENCE_FOUND=false; _cp inst "$ch/installed-plugins" || return; [[ "$pl" == "$inst/"* ]] || return 0
+    rel="${pl#"$inst/"}"; k="${rel%%/*}"; pn="${rel#*/}"
+    [[ "$rel" != */*/* && "$rel" == */* && -n "$k" && -n "$pn" ]] || fail "Installed payload must be exactly <copilot-home>/installed-plugins/<key>/<plugin>: $pl"
+    if [[ -n "$pr" ]]; then local q="project:$pr"; sps+=("$pr/.claude/settings.json" "$pr/.claude/settings.local.json" "$pr/.github/copilot/settings.json" "$pr/.github/copilot/settings.local.json"); lb+=("$q" "$q" "$q" "$q"); bs+=("$pr" "$pr" "$pr" "$pr"); lo+=(false false false true); fi
+    for ((i=0;i<${#sps[@]};i++)); do
+        sp="${sps[i]}"; u=0; [[ "${lb[i]}" == user* ]] && u=1
+        if ((u)); then [[ -e "$sp" || -L "$sp" ]] || continue; _chk_usp "$sp"; else [[ -f "$sp" ]] || continue; fi
+        dp="extraKnownMarketplaces${SEP}${k}"; JSON_ALLOW_BANNER=$u
+        dt="$(_jt "$sp" "$dp")" || { JSON_ALLOW_BANNER=0; return 1; }; if [[ -z "$dt" ]]; then JSON_ALLOW_BANNER=0; continue; fi; pfx="${dp}${SEP}source"
+        [[ "$(_jt "$sp" "$pfx")" == object ]] || { JSON_ALLOW_BANNER=0; fail "Marketplace '$k' has no source in '$sp'."; }
+        rdp=""; ((u)) || [[ "${lo[i]}" == true ]] && { _js rdp "$sp" "${pfx}${SEP}path"; _wp rdp "$rdp"; [[ -n "$rdp" && "$rdp" != /* ]] && rdp="${bs[i]}/$rdp"; }
+        normalize_source "$sp" "$pfx" "${bs[i]}" || { JSON_ALLOW_BANNER=0; return 1; }; JSON_ALLOW_BANNER=0; is_st=false; is_hp=false
+        ((u)) && [[ "$k" == copilot-extensions && "$SOURCE_KIND" == directory && -z "$SOURCE_REF" && "$SOURCE_CANONICAL" == directory:* ]] && { ddir="${SOURCE_CANONICAL#directory:}"; if [[ -n "${_SM_C_SP:-}" && "$sp" == "$_SM_C_SP" ]] && _pe "$ddir" "$_SM_C_DIR" 2>/dev/null; then SOURCE_KIND="$_SM_C_K"; SOURCE_CANONICAL="$_SM_C_C"; SOURCE_REF="$_SM_C_R"; is_st=true; is_hp="$_SM_C_HP"; else vsr="$(_vsmr "$ddir" "$rdp" false)" && resolve_standing_main_logical_source "$ddir" "$sp" "$ch" "$vsr" "$pn" && { is_st=true; is_hp="$_SM_HP"; } || true; fi; }
+        sid="$SOURCE_KIND"$'\n'"$SOURCE_CANONICAL"$'\n'"$SOURCE_REF"; dk+=("$SOURCE_KIND"); dc+=("$SOURCE_CANONICAL"); dr+=("$SOURCE_REF"); dl+=("${lb[i]}"); dpth+=("$sp"); dloc+=("${lo[i]}"); drp+=("$rdp"); dst+=("$is_st"); dhp+=("$is_hp")
+        if [[ -z "$fi" ]]; then fi="$sid"; rk="$SOURCE_KIND"; rc="$SOURCE_CANONICAL"; rr="$SOURCE_REF"; elif [[ "$sid" != "$fi" ]]; then hc=true; fi
     done
-    ((${#decl_labels[@]} > 0)) ||
-        fail "No user or explicit project extraKnownMarketplaces declaration found for installed key '$key'."
+    ((${#dl[@]} > 0)) || fail "No user or explicit project extraKnownMarketplaces declaration found for installed key '$k'."
     LOCATOR_DECLARED_IN=()
-    if [[ "$has_conflict" == true ]]; then
-        if [[ "$key" == "copilot-extensions" ]]; then
-            first_identity=""
-            has_conflict=false
-            for ((index_value = 0; index_value < ${#decl_labels[@]}; index_value++)); do
-                is_local_overlay=false
-                if [[ "${decl_locals[index_value]}" == true && "${decl_kinds[index_value]}" == directory && -z "${decl_refs[index_value]}" && "${decl_canonicals[index_value]}" == directory:* ]]; then
-                    declared_dir="${decl_canonicals[index_value]#directory:}"
-                    if is_verified_promoted_overlay_dir "$declared_dir" "${decl_paths[index_value]}" "${decl_raw_paths[index_value]}"; then
-                        is_local_overlay=true
-                    fi
+    if [[ "$hc" == true ]]; then
+        if [[ "$k" == copilot-extensions ]]; then
+            local -a rem=(); local ds=false doff="${COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE:-}"
+            for ((i=0;i<${#dl[@]};i++)); do [[ "${dloc[i]}" == true && "${dk[i]}" == directory && -z "${dr[i]}" && "${dc[i]}" == directory:* ]] && (_vpo "${dc[i]#directory:}" "${dpth[i]}" "${drp[i]}" || ([[ "$doff" != 1 ]] && _vsmr "${dc[i]#directory:}" "${drp[i]}" true "$pn" >/dev/null)) && continue; rem+=("$i"); done
+            for ds in false true; do
+                fi=""; hc=false; ap=true; LOCATOR_DECLARED_IN=()
+                for i in ${rem[@]+"${rem[@]}"}; do [[ "$ds" == true && "${dst[i]}" == true ]] && continue; [[ "${dl[i]}" == project:* ]] || ap=false; sid="${dk[i]}"$'\n'"${dc[i]}"$'\n'"${dr[i]}"; if [[ -z "$fi" ]]; then fi="$sid"; rk="${dk[i]}"; rc="${dc[i]}"; rr="${dr[i]}"; elif [[ "$sid" != "$fi" ]]; then hc=true; fi; LOCATOR_DECLARED_IN+=("${dl[i]}"); done
+                [[ "$ds" == true && "$ap" != true ]] && hc=true
+                if [[ "$hc" == false && ${#LOCATOR_DECLARED_IN[@]} -gt 0 ]]; then
+                    if [[ "$ds" == true ]]; then
+                        local si="" stc=false shp=true snp=true sk="" sc="" sr="" g1="" g2=""; local -a sl=()
+                        for i in ${rem[@]+"${rem[@]}"}; do [[ "${dst[i]}" == true ]] || continue; [[ "${dhp[i]}" == true ]] && snp=false || shp=false; sid="${dk[i]}"$'\n'"${dc[i]}"$'\n'"${dr[i]}"; sl+=("${dl[i]}"); if [[ -z "$si" ]]; then si="$sid"; sk="${dk[i]}"; sc="${dc[i]}"; sr="${dr[i]}"; elif [[ "$sid" != "$si" ]]; then stc=true; fi; done
+                        if [[ -z "$si" ]]; then hc=true; elif [[ "$snp" == true ]]; then :; elif [[ "$stc" == false && "$shp" == true ]] && g1="$(_gh_repo "$sk" "$sc" "$sr")" && g2="$(_gh_repo "$rk" "$rc" "$rr")" && [[ "$g1" == "$g2" ]]; then rk="$sk"; rc="$sc"; rr="$sr"; LOCATOR_DECLARED_IN=("${sl[@]}"); else hc=true; fi
+                    fi; break
                 fi
-                if [[ "$is_local_overlay" == true ]]; then
-                    continue
-                fi
-                source_identity="${decl_kinds[index_value]}"$'\n'"${decl_canonicals[index_value]}"$'\n'"${decl_refs[index_value]}"
-                if [[ -z "$first_identity" ]]; then
-                    first_identity="$source_identity"
-                    RESOLVED_SOURCE_KIND="${decl_kinds[index_value]}"
-                    RESOLVED_SOURCE_CANONICAL="${decl_canonicals[index_value]}"
-                    RESOLVED_SOURCE_REF="${decl_refs[index_value]}"
-                elif [[ "$source_identity" != "$first_identity" ]]; then
-                    has_conflict=true
-                fi
-                LOCATOR_DECLARED_IN+=("${decl_labels[index_value]}")
             done
         fi
-        if [[ "$has_conflict" == true || ${#LOCATOR_DECLARED_IN[@]} -eq 0 ]]; then
-            fail "Conflicting declarations for marketplace key '$key'. Supply explicit management provenance."
-        fi
-    else
-        LOCATOR_DECLARED_IN=("${decl_labels[@]}")
-    fi
-    SOURCE_KIND="$RESOLVED_SOURCE_KIND"
-    SOURCE_CANONICAL="$RESOLVED_SOURCE_CANONICAL"
-    SOURCE_REF="$RESOLVED_SOURCE_REF"
-    EVIDENCE_PLUGIN_ID="$plugin"
-    EVIDENCE_READABLE_NAME="$key"
-    LOCATOR_KIND=installed
-    LOCATOR_COPILOT_HOME="$copilot_home"
-    LOCATOR_MARKETPLACE_KEY="$key"
-    EVIDENCE_FOUND=true
-    return 0
+        [[ "$hc" == true || ${#LOCATOR_DECLARED_IN[@]} -eq 0 ]] && fail "Conflicting declarations for marketplace key '$k'. Supply explicit management provenance."
+    else LOCATOR_DECLARED_IN=("${dl[@]}"); fi
+    SOURCE_KIND="$rk"; SOURCE_CANONICAL="$rc"; SOURCE_REF="$rr"; EVIDENCE_PLUGIN_ID="$pn"; EVIDENCE_READABLE_NAME="$k"; LOCATOR_KIND=installed; LOCATOR_COPILOT_HOME="$ch"; LOCATOR_MARKETPLACE_KEY="$k"; EVIDENCE_FOUND=true; return 0
 }
 
 resolve_legacy_snapshot_evidence() {
@@ -1997,8 +1761,17 @@ resolve_legacy_snapshot_evidence() {
     EVIDENCE_FOUND=true
 }
 
+_has_dir_spec() {
+    local nm="$1" sr="$2" pid="$3" ref="${4:-}" dr fp mid ns dm prf
+    (SOURCE_KIND=directory; SOURCE_CANONICAL="directory:$nm"; SOURCE_REF="$ref"; derive_identity copilot-extensions || exit 1; fp="$SOURCE_FINGERPRINT"; mid="$MARKETPLACE_ID"; for dr in "$sr" "$DURABLE_HOME"; do ns="$dr/marketplaces/$mid/namespace.json"; [[ -f "$ns" ]] && validate_namespace_receipt "$ns" "$dr" 2>/dev/null && [[ "$NS_FINGERPRINT" == "$fp" ]] && exit 0; [[ -n "$pid" ]] && dirname_into prf "$dr" 2>/dev/null && dm="$prf/.$pid/deploy-manifest.json" && _pu "$dm" && _rf "$dm" && [[ "$(_jstr "$dm" "commandBinding${SEP}sourceFingerprint")" == "$fp" && "$(_jstr "$dm" "commandBinding${SEP}pluginId")" == "$pid" ]] && exit 0; done; exit 1) 2>/dev/null
+}
+_has_dir_owner() {
+    local mr="$1" sr="$2" pid="$3" wn=""
+    _has_dir_spec "$mr" "$sr" "$pid" && return 0
+    _win_native_into wn "$mr"; [[ "$wn" != "$mr" ]] && _has_dir_spec "$wn" "$sr" "$pid"
+}
 resolve_directory_evidence() {
-    local payload="$1" requested_plugin_id="$2" cursor manifest relative plugin_root source_base
+    local payload="$1" requested_plugin_id="$2" copilot_home="${3:-}" project_root="${4:-}" cursor manifest relative plugin_root source_base
     local name source_path candidate matches matched_name manifest_name records kind encoded_name encoded_source
     local -a manifests=(
         ".github/plugin/marketplace.json"
@@ -2059,9 +1832,37 @@ resolve_directory_evidence() {
             canonical_path_into LOCATOR_MARKETPLACE_ROOT "$cursor" true || return
             SOURCE_CANONICAL="directory:$LOCATOR_MARKETPLACE_ROOT"
             SOURCE_REF=""
-            EVIDENCE_PLUGIN_ID="$matched_name"
-            EVIDENCE_READABLE_NAME="$manifest_name"
-            LOCATOR_KIND=directory
+            local _is_sm=false
+            if [[ "$manifest_name" == copilot-extensions && "${LOCATOR_MARKETPLACE_ROOT##*/}" == main-marketplace && -n "$copilot_home" && ( -e "$copilot_home/settings.json" || -L "$copilot_home/settings.json" ) ]]; then
+            local _sp="$copilot_home/settings.json" _sc="" _mr2="" _okc=0
+            _mroot _sc 2>/dev/null || _sc="$DURABLE_HOME"
+            for _sc in "$_sc" "$DURABLE_HOME"; do _sel_new "$_sc" && _cp _mr2 "$_sc/main-marketplace" 2>/dev/null && _pe "$LOCATOR_MARKETPLACE_ROOT" "$_mr2" 2>/dev/null && { _okc=1; break; }; done
+            if ((_okc)); then
+            _chk_usp "$_sp"
+            local _p="extraKnownMarketplaces${SEP}copilot-extensions${SEP}source" _sf="" _rc=0 _ft _fk _fv _sk="" _r="" _nr="" _sid="" _ok=1 _v="" _nc="" _co _ck _cc _cr _g1 _g2
+            _sf="$({ head -c 2097153 -- "$_sp" 2>/dev/null && printf 'X'; } | LC_ALL=C awk -f "$JSON_QUERY" -v mode=source-fields -v allow_banner=1 -v query_path="$_p" 2>/dev/null)" || _rc=$?
+            case "$_rc" in 0) ;; 3) _sf="" ;; 6) fail "User settings '$_sp' exceeds 2097152 bytes." ;; 7) fail "Cannot read user settings '$_sp'." ;; *) fail "Invalid user settings '$_sp'." ;; esac
+            if [[ -n "$_sf" ]]; then
+            while IFS=$'\t' read -r _fk _ft _fv; do case "$_fk" in
+            source) [[ "$_ft" == string ]] && { decode_hex_into _sk "$_fv"; _lc_into _sk "$_sk"; } || _ok=0 ;;
+            path) [[ "$_ft" == string ]] && decode_hex_into _r "$_fv" || [[ "$_ft" == null ]] || _ok=0 ;;
+            ref) [[ "$_ft" == string ]] && decode_hex_into _nr "$_fv" || [[ "$_ft" == null ]] || _ok=0 ;;
+            stableId) [[ "$_ft" == string ]] && decode_hex_into _sid "$_fv" || [[ "$_ft" == null ]] || _ok=0 ;;
+            esac; done <<<"$_sf"
+            if ((_ok)) && [[ ("$_sk" == directory || "$_sk" == local) && -z "$_nr$_sid" && -n "$_r" ]]; then
+            _wp _r "$_r"; [[ "$_r" != /* ]] && _r="$copilot_home/$_r"
+            if canonical_path_into _nc "$_r" false 2>/dev/null && _pe "$_nc" "$LOCATOR_MARKETPLACE_ROOT" 2>/dev/null && _v="$(_vsmr "$LOCATOR_MARKETPLACE_ROOT" "$_r" true "$matched_name")" && ! _has_dir_owner "$LOCATOR_MARKETPLACE_ROOT" "$_v" "$matched_name" && resolve_standing_main_logical_source "$LOCATOR_MARKETPLACE_ROOT" "$_sp" "$copilot_home" "$_v" "$matched_name"; then
+            _is_sm=true
+            if [[ "$_SM_HP" != true && -n "$project_root" ]]; then
+            _SM_C_SP="$_sp" _SM_C_DIR="$LOCATOR_MARKETPLACE_ROOT" _SM_C_K="$SOURCE_KIND" _SM_C_C="$SOURCE_CANONICAL" _SM_C_R="$SOURCE_REF" _SM_C_HP="$_SM_HP"
+            _co="$(resolve_installed_evidence "$copilot_home/installed-plugins/copilot-extensions/$matched_name" "$copilot_home" "$project_root" 2>/dev/null && printf '%s\n%s\n%s.\n' "$SOURCE_KIND" "$SOURCE_CANONICAL" "$SOURCE_REF")" || _co=""
+            _SM_C_SP=""
+            [[ -n "$_co" ]] && { { IFS= read -r _ck; IFS= read -r _cc; IFS= read -r _cr || true; } <<<"$_co"; _cr="${_cr%.}"; _g1="$(_gh_repo "$SOURCE_KIND" "$SOURCE_CANONICAL" "$SOURCE_REF")" && _g2="$(_gh_repo "$_ck" "$_cc" "$_cr")" && [[ "$_g1" == "$_g2" ]] && { SOURCE_KIND="$_ck"; SOURCE_CANONICAL="$_cc"; SOURCE_REF="$_cr"; }; } || true
+            fi; fi; fi; fi; fi; fi
+            EVIDENCE_PLUGIN_ID="$matched_name"; EVIDENCE_READABLE_NAME="$manifest_name"
+            if [[ "$_is_sm" == true ]]; then
+                if [[ "$SOURCE_KIND" == directory && "$SOURCE_CANONICAL" == directory:* ]] && _has_dir_spec "${SOURCE_CANONICAL#directory:}" "$_v" "$matched_name" "$SOURCE_REF"; then LOCATOR_KIND=directory; LOCATOR_MARKETPLACE_ROOT="${SOURCE_CANONICAL#directory:}"; else LOCATOR_KIND=installed; LOCATOR_COPILOT_HOME="$copilot_home"; LOCATOR_MARKETPLACE_KEY=copilot-extensions; LOCATOR_DECLARED_IN=(user); fi
+            else LOCATOR_KIND=directory; fi
             EVIDENCE_FOUND=true
             return 0
         done
@@ -4883,7 +4684,7 @@ payload_source_snapshot() {
     else
         resolve_installed_evidence "$PAYLOAD_ROOT" "$COPILOT_HOME" "$PROJECT_ROOT"
         if [[ "$EVIDENCE_FOUND" != true ]]; then
-            resolve_directory_evidence "$PAYLOAD_ROOT" "$PLUGIN_ID"
+            resolve_directory_evidence "$PAYLOAD_ROOT" "$PLUGIN_ID" "$COPILOT_HOME" "$PROJECT_ROOT"
         fi
         if [[ "$EVIDENCE_FOUND" != true ]]; then
             fail "Cannot establish marketplace provenance for payload '$PAYLOAD_ROOT'. Supply an explicit source descriptor for management/development mode."
@@ -5974,7 +5775,7 @@ if [[ -n "$SOURCE_FILE" ]]; then
 else
     resolve_installed_evidence "$PAYLOAD_ROOT" "$COPILOT_HOME" "$PROJECT_ROOT"
     if [[ "$EVIDENCE_FOUND" != true ]]; then
-        resolve_directory_evidence "$PAYLOAD_ROOT" "$PLUGIN_ID"
+        resolve_directory_evidence "$PAYLOAD_ROOT" "$PLUGIN_ID" "$COPILOT_HOME" "$PROJECT_ROOT"
     fi
     if [[ "$EVIDENCE_FOUND" != true ]]; then
         fail "Cannot establish marketplace provenance for payload '$PAYLOAD_ROOT'. Supply an explicit source descriptor for management/development mode."

@@ -106,8 +106,16 @@ class Governance:
         prepare_only: bool = False,
     ) -> None:
         self.root = root.resolve()
-        self.payload = payload.resolve(strict=True)
         self.helper = _installation_context()
+        self.context = os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
+        ps = os.environ.get("COPILOT_EXTENSIONS_RUNTIME_PUBLICATION_SOURCE", "").strip()
+        self.publication_source: Path | None = (
+            Path(ps).resolve(strict=True)
+            if self.context and ps and os.environ.get(self.helper.RUNTIME_PUBLICATION_ENV)
+            else None
+        )
+        self._pub_opt: dict[str, Any] = {"source_payload_root": self.publication_source} if self.publication_source is not None else {}
+        self.payload = payload.resolve(strict=self.publication_source is None)
         if source_descriptor is not None:
             normalized = self.helper.normalize_source(source_descriptor)
             source_descriptor = {
@@ -135,7 +143,6 @@ class Governance:
             {"mode_arguments": {"source_descriptor": source_descriptor}}
             if source_descriptor is not None else {}
         )
-        self.context = os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
         self.project_root = (
             Path(os.environ["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"]).resolve()
             if os.environ.get("COPILOT_EXTENSIONS_COMMAND_LIFECYCLE")
@@ -184,7 +191,7 @@ class Governance:
             or state.get("installGeneration") != receipt["generation"]
         ):
             raise InstallationRefused("Installation context does not authorize this runtime root")
-        self._publication({**arguments, "context": self.context})
+        self._publication({**arguments, "context": self.context, **self._pub_opt})
         return state, receipt
 
     def _publication(self, arguments: dict[str, Any]) -> None:
@@ -429,7 +436,7 @@ class Governance:
                 locks.extend(self.helper.borrow_runtime_publication(
                     legacy_root=Path.home() / ".agent-worktrees", payload_root=self.payload,
                     plugin_id="agent-worktrees", durable_home=self.durable_home,
-                    context=self.context,
+                    context=self.context, **self._pub_opt,
                 ))
             elif receipt is not None:
                 marketplace = receipt["marketplaceId"]

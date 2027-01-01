@@ -30,13 +30,21 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from . import promoted_footprint
+from ._main_marketplace_guards import (
+    MirrorSyncDeferredError as MirrorSyncDeferredError,
+    canonical_repo as _canonical_repo,
+    check_mirror_binding as _check_mirror_binding,
+    incompatible_archive_plugins as _incompatible_archive_plugins,
+    inspect_bound_profiles as _inspect_bound_profiles,
+    ledger_stat_token as _ledger_stat_token,
+)
 
 if TYPE_CHECKING:
     from .runtime_source import ResolvedSource
@@ -67,6 +75,68 @@ def has_interrupted_mirror(suite_root: Path | None = None) -> bool:
     """Return True when the Manager-owned ``main-marketplace`` carries an in-progress marker."""
     root = default_suite_root() if suite_root is None else Path(suite_root)
     return os.path.lexists(root / MAIN_MARKETPLACE_DIR_NAME / IN_PROGRESS_MARKER_NAME)
+
+
+def _expected_copilot_repos(suite_root: Path, target: Path) -> set[str]:
+    return _inspect_bound_profiles(suite_root, target)[2]
+
+
+def needs_mirror_recovery(
+    suite_root: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """True when Manager's ``main-marketplace`` is interrupted or missing while ledger-stamped."""
+    root = default_suite_root() if suite_root is None else Path(suite_root)
+    if has_interrupted_mirror() if suite_root is None else has_interrupted_mirror(root):
+        return True
+    mp = root / MAIN_MARKETPLACE_DIR_NAME
+    if os.path.lexists(mp):
+        return False
+    environ = os.environ if env is None else env
+    raw_ch = environ.get("COPILOT_HOME", "").strip()
+    cand_ch = Path(raw_ch) if raw_ch else None
+    if cand_ch is not None and cand_ch.is_absolute() and ".." not in cand_ch.parts:
+        ch = cand_ch
+    else:
+        home_text = (
+            (environ.get("USERPROFILE") or environ.get("HOME"))
+            if sys.platform == "win32"
+            else environ.get("HOME")
+        )
+        ch = (Path(home_text) if home_text else Path.home()) / ".copilot"
+    sp = ch / "settings.json"
+    from . import _installation_context, _promoted_user_settings_rollback as user_rb
+
+    ic: Any = _installation_context
+    try:
+        if not sp.is_file() or not ic._snew(root) or not ic._ochain(mp) or not ic._ochain(sp):
+            return False
+        _pfx, doc, existed = user_rb._read_settings_bounded(sp)
+        if not existed:
+            return False
+        mps = doc.get("extraKnownMarketplaces") if isinstance(doc, Mapping) else None
+        decl = mps.get("copilot-extensions") if isinstance(mps, Mapping) else None
+        src = decl.get("source") if isinstance(decl, Mapping) else None
+        raw_p = src.get("path") if isinstance(src, Mapping) else None
+        if (
+            not isinstance(decl, Mapping)
+            or set(decl) != {"source"}
+            or not isinstance(src, Mapping)
+            or set(src) != {"source", "path"}
+            or src.get("source") not in ("directory", "local")
+            or not isinstance(raw_p, str)
+            or not raw_p.strip()
+        ):
+            return False
+        dec = Path(raw_p)
+        resolved_dec = ic.canonical_path(dec if dec.is_absolute() else ch / dec, must_exist=False)
+        resolved_mp = ic.canonical_path(mp, must_exist=False)
+        if not ic.paths_equal(resolved_dec, resolved_mp):
+            return False
+        return ic._logical_standing_main_source(resolved_mp, ic.canonical_path(sp), root, ch) is not None
+    except (OSError, ValueError, RuntimeError, user_rb.UserSettingsRollbackError):
+        return False
 
 
 def _ordinary(path: Path) -> None:
@@ -194,9 +264,22 @@ def _read_state(state_path: Path) -> dict[str, Any] | None:
     return data
 
 
-def _is_current(target: Path, state_path: Path, commit: str, tree: str) -> bool:
+def _same_mirror_source_repo(stored: Any, requested: str) -> bool:
+    if not isinstance(stored, str) or not stored.strip():
+        return False
+    if stored == requested:
+        return True
+    c_stored, c_req = _canonical_repo(stored), _canonical_repo(requested)
+    return c_stored is not None and c_req is not None and c_stored == c_req
+
+
+def _is_current(
+    target: Path, state_path: Path, commit: str, tree: str, *, source_repo: str | None = None,
+) -> bool:
     state = _read_state(state_path)
     if state is None or state.get("commit") != commit or state.get("tree") != tree:
+        return False
+    if source_repo is not None and not _same_mirror_source_repo(state.get("source_repo"), source_repo):
         return False
     if (
         not target.is_dir()
@@ -207,6 +290,20 @@ def _is_current(target: Path, state_path: Path, commit: str, tree: str) -> bool:
     if not (target / ".github" / "plugin" / "marketplace.json").is_file():
         return False
     return (target / promoted_footprint.PIPELINE_STATE_PATH).is_file()
+
+
+def is_mirror_current(
+    resolved: ResolvedSource, *, suite_root: Path | None = None,
+) -> bool:
+    """Return True when ``main-marketplace`` already matches ``resolved`` cleanly."""
+    root = default_suite_root() if suite_root is None else Path(suite_root)
+    return _is_current(
+        root / MAIN_MARKETPLACE_DIR_NAME,
+        root / MAIN_MARKETPLACE_STATE_NAME,
+        resolved.commit,
+        resolved.tree,
+        source_repo=resolved.selection.repo,
+    )
 
 
 def _run_git(
@@ -762,6 +859,7 @@ def _sync_main_marketplace_commit(
     suite_root: Path | None = None,
     deadline: float | None = None,
     lock_timeout: float = 30.0,
+    source_repo: str | None = None,
 ) -> Path:
     if not _SHA40.fullmatch(commit) or not _SHA40.fullmatch(tree):
         raise ValueError("main-marketplace sync requires 40-char commit and tree SHAs")
@@ -772,7 +870,7 @@ def _sync_main_marketplace_commit(
     _ordinary(target)
     _ordinary(state_path)
 
-    if _is_current(target, state_path, commit, tree):
+    if _is_current(target, state_path, commit, tree, source_repo=source_repo):
         return target
 
     provenance = promoted_footprint.validate_promoted_commit(
@@ -784,82 +882,128 @@ def _sync_main_marketplace_commit(
         )
     dev_head = provenance["pipeline_state"]["last_promotion"]["dev_head"]
 
+    ledger_token, has_stamped = _check_mirror_binding(root, target, source_repo, deadline=deadline)
+
     root.mkdir(parents=True, exist_ok=True)
     inc_plan = _try_incremental_diff(checkout, target, state_path, commit, deadline=deadline)
+    if (
+        has_stamped
+        and inc_plan is not None
+        and any(
+            len(p.parts) >= 4 and p.parts[0] == "plugins" and p.parts[2:4] == ("scripts", "installation-context")
+            for p in inc_plan[3]
+        )
+    ):
+        inc_plan = None
     archive: bytes | None = None
     full_entries: tuple[set[Path], dict[Path, tuple[bytes, bool]]] | None = None
+    incompat: list[str] = []
     staging: Path | None = None
+    rechecked = False
     try:
-        for _ in range(2):
+        for _ in range(3):
             if inc_plan is None and full_entries is None:
                 archive = _git_archive(checkout, commit, deadline=deadline)
-                full_entries = _parse_tar_entries(archive)
-                _validate_marketplace_entries(full_entries[0], full_entries[1])
+                src_dirs, src_files = _parse_tar_entries(archive)
+                _validate_marketplace_entries(src_dirs, src_files)
+                full_entries = (src_dirs, src_files)
+                incompat = _incompatible_archive_plugins(src_dirs, src_files)
+                if has_stamped and incompat:
+                    raise MirrorSyncDeferredError(
+                        "Refusing to replace Copilot-bound main-marketplace with older payloads lacking standing "
+                        f"main-marketplace upstream-identity support ({', '.join(incompat)}); leave the current "
+                        "mirror in place or restore user settings first"
+                    )
             retry_full = False
+            need_recheck = False
             with _exclusive_lock(root / MAIN_MARKETPLACE_LOCK_NAME, timeout=lock_timeout, deadline=deadline):
-                if _is_current(target, state_path, commit, tree):
+                if _is_current(target, state_path, commit, tree, source_repo=source_repo):
                     return target
-                marker_path = target / IN_PROGRESS_MARKER_NAME
-                in_place = os.path.lexists(target)
-                if not in_place:
-                    if archive is None:
-                        inc_plan, retry_full = None, True
-                    else:
-                        staging = root / f".main-marketplace-staging-{uuid.uuid4().hex}"
-                        staging.mkdir(parents=True, exist_ok=False)
-                        _safe_extract_tar(archive, staging)
-                        promoted_footprint._validate_marketplace_directory(staging, content_root=staging)
-                        staging.rename(target)
+                if _ledger_stat_token(root) != ledger_token:
+                    need_recheck = True
                 else:
-                    if not target.is_dir() or target.is_symlink():
-                        raise ValueError(f"main-marketplace target is not an ordinary directory: {target}")
-                    _ordinary(marker_path)
-                    if inc_plan is not None:
-                        locked_state = _read_state(state_path)
-                        if (
-                            os.path.lexists(marker_path) or locked_state is None
-                            or locked_state.get("commit") != inc_plan[0]
-                            or locked_state.get("tree") != inc_plan[1]
-                        ):
+                    marker_path = target / IN_PROGRESS_MARKER_NAME
+                    in_place = os.path.lexists(target)
+                    if not in_place:
+                        if archive is None:
                             inc_plan, retry_full = None, True
+                        else:
+                            staging = root / f".main-marketplace-staging-{uuid.uuid4().hex}"
+                            staging.mkdir(parents=True, exist_ok=False)
+                            _safe_extract_tar(archive, staging)
+                            promoted_footprint._validate_marketplace_directory(staging, content_root=staging)
+                            _retry_win_op(lambda: staging.rename(target), deadline=deadline)
+                    else:
+                        if not target.is_dir() or target.is_symlink():
+                            raise ValueError(f"main-marketplace target is not an ordinary directory: {target}")
+                        _ordinary(marker_path)
+                        if inc_plan is not None:
+                            locked_state = _read_state(state_path)
+                            if (
+                                os.path.lexists(marker_path) or locked_state is None
+                                or locked_state.get("commit") != inc_plan[0]
+                                or locked_state.get("tree") != inc_plan[1]
+                            ):
+                                inc_plan, retry_full = None, True
+                        if not retry_full:
+                            if os.path.lexists(marker_path) and marker_path.is_dir():
+                                _rmtree_with_retry(marker_path, deadline=deadline)
+                            marker_doc = {
+                                "schema": MAIN_MARKETPLACE_SCHEMA,
+                                "version": MAIN_MARKETPLACE_VERSION,
+                                "commit": commit,
+                                "tree": tree,
+                                "started_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                            _write_atomic(
+                                marker_path,
+                                (json.dumps(marker_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                                deadline=deadline,
+                            )
+                            if inc_plan is not None:
+                                _sync_tree_in_place((inc_plan[2], inc_plan[3], inc_plan[4]), target, deadline=deadline)
+                            else:
+                                assert full_entries is not None
+                                _sync_tree_in_place(full_entries, target, deadline=deadline)
                     if not retry_full:
-                        if os.path.lexists(marker_path) and marker_path.is_dir():
-                            _rmtree_with_retry(marker_path, deadline=deadline)
-                        marker_doc = {
+                        state_doc: dict[str, Any] = {
                             "schema": MAIN_MARKETPLACE_SCHEMA,
                             "version": MAIN_MARKETPLACE_VERSION,
                             "commit": commit,
                             "tree": tree,
-                            "started_at": datetime.now(timezone.utc).isoformat(),
+                            "dev_head": dev_head,
+                            "path": str(target.resolve()),
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
                         }
+                        if source_repo is not None:
+                            state_doc["source_repo"] = source_repo
                         _write_atomic(
-                            marker_path,
-                            (json.dumps(marker_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                            state_path,
+                            (json.dumps(state_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
                             deadline=deadline,
                         )
-                        if inc_plan is not None:
-                            _sync_tree_in_place((inc_plan[2], inc_plan[3], inc_plan[4]), target, deadline=deadline)
-                        else:
-                            assert full_entries is not None
-                            _sync_tree_in_place(full_entries, target, deadline=deadline)
-                if not retry_full:
-                    state_doc = {
-                        "schema": MAIN_MARKETPLACE_SCHEMA,
-                        "version": MAIN_MARKETPLACE_VERSION,
-                        "commit": commit,
-                        "tree": tree,
-                        "dev_head": dev_head,
-                        "path": str(target.resolve()),
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                    _write_atomic(
-                        state_path,
-                        (json.dumps(state_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-                        deadline=deadline,
+                        if in_place:
+                            _unlink_with_retry(marker_path, deadline=deadline)
+                        return target
+            if need_recheck:
+                if rechecked:
+                    raise MirrorSyncDeferredError(
+                        "Copilot-bound rollback ledger changed concurrently during main-marketplace sync; "
+                        "leaving shared mirror unchanged"
                     )
-                    if in_place:
-                        _unlink_with_retry(marker_path, deadline=deadline)
-                    return target
+                rechecked = True
+                ledger_token, has_stamped = _check_mirror_binding(
+                    root, target, source_repo, deadline=deadline, incompat=incompat,
+                )
+                if (
+                    has_stamped
+                    and inc_plan is not None
+                    and any(
+                        len(p.parts) >= 4 and p.parts[0] == "plugins" and p.parts[2:4] == ("scripts", "installation-context")
+                        for p in inc_plan[3]
+                    )
+                ):
+                    inc_plan = None
     finally:
         if staging is not None and staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
@@ -881,6 +1025,7 @@ def sync_main_marketplace(
         suite_root=suite_root,
         deadline=deadline,
         lock_timeout=lock_timeout,
+        source_repo=resolved.selection.repo,
     )
 
 
@@ -891,6 +1036,7 @@ def sync_main_marketplace_from_checkout(
     suite_root: Path | None = None,
     deadline: float | None = None,
     lock_timeout: float = 30.0,
+    source_repo: str | None = None,
 ) -> Path:
     """Materialize or update ``<suite_root>/main-marketplace`` directly from a promoted checkout commit."""
     if not _SHA40.fullmatch(commit):
@@ -903,4 +1049,5 @@ def sync_main_marketplace_from_checkout(
         suite_root=suite_root,
         deadline=deadline,
         lock_timeout=lock_timeout,
+        source_repo=source_repo,
     )

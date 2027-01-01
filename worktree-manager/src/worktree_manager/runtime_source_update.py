@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import sys
 import time
 import uuid
 from collections.abc import Iterator
@@ -510,214 +511,288 @@ def prepare_suite(
         except Exception:
             custody.close()
             raise
-    command = ec.engine_base_command() if environment is None else ec.installed_engine_command(environment)
-    if command is None:
-        raise ec.EngineError("the agent-worktrees engine is not installed", install_hint=True)
-    command = list(command)
     from . import main_marketplace, promoted_footprint as _pf
 
-    inventory_env = environment
-    if (
+    can_heal_mirror = (
         _on_profile_new_footprint()
         and selected_footprint is None
         and effective.channel == "main"
         and (environment or os.environ).get(_pf.OVERRIDE_DISABLE_ENV) != "1"
         and _pf.resolve_promoted_footprint_override_path(env=environment) is None
-        and main_marketplace.has_interrupted_mirror()
-    ):
-        # Allow a retry of `worktree-manager update` to read engine inventory and reach
-        # `sync_main_marketplace()` below to self-heal an interrupted Manager-owned mirror,
-        # without relaxing validation for ordinary readers or explicit overrides.
-        base_env = dict(os.environ) if environment is None else dict(environment)
-        base_env[_pf.OVERRIDE_DISABLE_ENV] = "1"
-        inventory_env = base_env
-    try:
-        if inventory_env is None:
-            inventory = ec.run_json(
-                project, ["update", "--inventory", "--json"], engine_command=command,
-            )
-        else:
-            inventory = ec.run_json(
-                project, ["update", "--inventory", "--json"],
-                engine_command=command, environment=inventory_env,
-            )
-    except ec.EngineError as error:
-        raise ec.EngineError(
-            "Cannot establish prepared runtime source support from the selected engine. "
-            "No update was run; repair or upgrade that engine through its existing "
-            f"marketplace/setup flow first. Provider diagnostic: {error}",
-            install_hint=error.install_hint,
-        ) from error
-    names = _targets(inventory, arguments)
-    tool = _preparer()
-    output = default_root().absolute() / "runtime-sources" / "applications" / uuid.uuid4().hex
-    deadline = time.monotonic() + _preparation_budget_seconds(len(names))
-    if runtime_source is None:
-        custody = ExitStack()
-        try:
-            leased_override = custody.enter_context(
-                resolve_leased_promoted_override(tool, env=environment, deadline=deadline)
-            )
-            if leased_override is not None:
-                folder, metadata, leased_target = leased_override
-                selected_footprint = folder
-                if metadata.get("kind") == "local-promotion":
-                    manifest = metadata["manifest"]
-                    expected_commit = manifest["source_commit"]
-                    expected_tree = manifest["source_tree"]
-                    prepared_names = _active_local_promotion_targets(names, leased_target, metadata)
-                    profiles, prepared_extras = _profiles_and_extras(inventory, prepared_names)
-                    try:
-                        snapshots = prepare_local_applications(
-                            tool,
-                            leased_target,
-                            tuple(prepared_names),
-                            output,
-                            commit=expected_commit,
-                            deadline=deadline,
-                            environment=environment,
-                            extras=prepared_extras,
-                        )
-                    except ValueError as error:
-                        raise SuitePreparationError(str(error)) from error
-                    main_seed = _local_main_seed(leased_target, snapshots, manifest, expected_commit)
-                    records = {
-                        name: {"snapshot": str(snapshots[name]), "profile": profiles[name]}
-                        for name in prepared_names
-                    }
-                    packet = json.dumps({
-                        "schema": SCHEMA,
-                        "version": CONTRACT,
-                        "source": {"commit": expected_commit, "tree": expected_tree, "main_seed": main_seed},
-                        "sources": records,
-                    }, sort_keys=True)
-                    return PreparedSuite(
-                        [*arguments, "--runtime-sources", packet],
-                        command,
-                        promoted_footprint=selected_footprint,
-                        _custody=custody.pop_all(),
-                    )
-                effective = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
-            custody.close()
-        except Exception:
-            custody.close()
-            raise
-    payload_marketplace: Path | None = None
-    from ._unchanged_app_reuse import (
-        _is_indirect,
-        append_skip_modules,
-        find_reusable_applications,
-        parse_reuse_exclusions,
+        and main_marketplace.needs_mirror_recovery(env=environment)
     )
 
-    reuse_allowed, forced_components = parse_reuse_exclusions(arguments)
-    reusable_apps: dict[str, str] = {}
-    skip_unchanged: list[str] = []
-    to_prepare: list[str] = []
-    all_runtimes_current = False
-    reused_bridge_slot: Path | None = None
-    with (nullcontext(runtime_source) if runtime_source is not None else _acquire_with_heartbeat(
-        effective, environment=environment, deadline=deadline,
-    )) as resolved:
-        prepared_names = _active_source_targets(
-            names, resolved, deadline=deadline, environment=environment,
-        )
-        profiles, prepared_extras = _profiles_and_extras(inventory, prepared_names)
-        wm_root = default_root().absolute()
-        apps_parent = wm_root.parent
-        effective_env = environment if environment is not None else os.environ
-        if effective_env.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
-            reuse_allowed = False
-        # Global launchers always export WORKTREE_MANAGER_ROOT pointing at the
-        # canonical profile root; only non-canonical or redirected overrides
-        # disable sibling-slot reuse.
-        env_wm_root = effective_env.get("WORKTREE_MANAGER_ROOT", "").strip()
-        if env_wm_root:
-            try:
-                env_path = Path(env_wm_root).expanduser()
-                canonical_root = (
-                    Path.home() / ".copilot-extensions" / "apps" / "worktree-manager"
-                ).resolve()
-                if (
-                    _is_indirect(env_path)
-                    or env_path.resolve() != wm_root.resolve()
-                    or env_path.resolve() != canonical_root
-                ):
-                    reuse_allowed = False
-            except OSError:
-                reuse_allowed = False
-        if forced_components and not (forced_components <= set(prepared_names)):
-            reuse_allowed = False
-        if (
-            reuse_allowed
-            and _on_profile_new_footprint()
-            and selected_footprint is None
-            and apps_parent.name == "apps"
-            and apps_parent.is_dir()
-        ):
-            reusable_apps = find_reusable_applications(
-                apps_parent,
-                prepared_names,
-                resolved=resolved,
-                extras=prepared_extras,
-                forced_components=forced_components,
-                deadline=deadline,
-                environment=environment,
-            )
-        if (
-            _on_profile_new_footprint()
-            and selected_footprint is None
-            and effective.channel == "main"
-            and (environment or os.environ).get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") != "1"
-        ):
-            with _preparation_heartbeat("sync-main-marketplace"):
-                payload_marketplace = main_marketplace.sync_main_marketplace(resolved, deadline=deadline)
-        all_runtimes_current = (
-            payload_marketplace is not None
-            and bool(prepared_names)
-            and all(name in reusable_apps for name in prepared_names)
-        )
-        if "agent-bridge" in reusable_apps:
-            reused_bridge_slot = apps_parent / "agent-bridge" / "versions" / reusable_apps["agent-bridge"]
-        if not all_runtimes_current:
-            skip_unchanged = [
-                name for name in prepared_names
-                if name != "agent-worktrees" and name in reusable_apps
-            ]
-            to_prepare = [name for name in prepared_names if name not in skip_unchanged]
-            prepare_extras = {
-                name: prepared_extras[name]
-                for name in to_prepare
-                if name in prepared_extras
-            }
-            try:
-                snapshots = prepare_applications(
-                    tool, resolved, tuple(to_prepare), output, deadline=deadline,
-                    environment=environment,
-                    extras=prepare_extras,
+    eff = effective
+    healed_mirror = False
+    recovered_source: ResolvedSource | None = None
+    recovered_marketplace: Path | None = None
+    recovery_stack = ExitStack()
+    try:
+        def _heal_interrupted_mirror() -> bool:
+            nonlocal healed_mirror, recovered_source, recovered_marketplace
+            if not can_heal_mirror or healed_mirror:
+                return False
+            heal_deadline = time.monotonic() + SUITE_PREPARATION_FLOOR_S
+            healed_source = (
+                runtime_source
+                if runtime_source is not None
+                else recovery_stack.enter_context(
+                    _acquire_with_heartbeat(eff, environment=environment, deadline=heal_deadline)
                 )
-            except ValueError as error:
-                raise SuitePreparationError(str(error)) from error
-    if all_runtimes_current:
+            )
+            with _preparation_heartbeat("sync-main-marketplace"):
+                try:
+                    recovered_marketplace = main_marketplace.sync_main_marketplace(
+                        healed_source, deadline=heal_deadline,
+                    )
+                except main_marketplace.MirrorSyncDeferredError as exc:
+                    print(
+                        f"[worktree-manager] warning: main-marketplace mirror recovery deferred: {exc}",
+                        file=sys.stderr,
+                    )
+                    return False
+            recovered_source = healed_source
+            healed_mirror = True
+            return True
+
+        def _resolve_engine_command() -> list[str] | None:
+            cmd = ec.engine_base_command() if environment is None else ec.installed_engine_command(environment)
+            return list(cmd) if cmd is not None else None
+
+        def _read_inventory(cmd: list[str], env_override: dict[str, str] | None) -> dict[str, Any]:
+            if env_override is None:
+                return ec.run_json(project, ["update", "--inventory", "--json"], engine_command=cmd)
+            return ec.run_json(
+                project, ["update", "--inventory", "--json"],
+                engine_command=cmd, environment=env_override,
+            )
+
+        command = _resolve_engine_command()
+        if command is None:
+            if _heal_interrupted_mirror():
+                command = _resolve_engine_command()
+            if command is None:
+                raise ec.EngineError("the agent-worktrees engine is not installed", install_hint=True)
+
+        inventory_env: dict[str, str] | None = environment
+        if can_heal_mirror and not healed_mirror:
+            # Allow a retry of `worktree-manager update` to read engine inventory and reach
+            # `sync_main_marketplace()` below to self-heal an interrupted or missing Manager-owned
+            # mirror, without relaxing validation for ordinary readers or explicit overrides.
+            base_env = dict(os.environ) if environment is None else dict(environment)
+            base_env[_pf.OVERRIDE_DISABLE_ENV] = "1"
+            inventory_env = base_env
+        try:
+            inventory = _read_inventory(command, inventory_env)
+        except ec.EngineError as error:
+            if _heal_interrupted_mirror():
+                retry_command = _resolve_engine_command()
+                if retry_command is None:
+                    raise ec.EngineError("the agent-worktrees engine is not installed", install_hint=True) from error
+                command = retry_command
+                try:
+                    inventory = _read_inventory(command, environment)
+                except ec.EngineError as retry_error:
+                    raise ec.EngineError(
+                        "Cannot establish prepared runtime source support from the selected engine. "
+                        "No update was run; repair or upgrade that engine through its existing "
+                        f"marketplace/setup flow first. Provider diagnostic: {retry_error}",
+                        install_hint=retry_error.install_hint,
+                    ) from retry_error
+            else:
+                raise ec.EngineError(
+                    "Cannot establish prepared runtime source support from the selected engine. "
+                    "No update was run; repair or upgrade that engine through its existing "
+                    f"marketplace/setup flow first. Provider diagnostic: {error}",
+                    install_hint=error.install_hint,
+                ) from error
+        names = _targets(inventory, arguments)
+        tool = _preparer()
+        output = default_root().absolute() / "runtime-sources" / "applications" / uuid.uuid4().hex
+        deadline = time.monotonic() + _preparation_budget_seconds(len(names))
+        if runtime_source is None and recovered_source is None:
+            custody = ExitStack()
+            try:
+                leased_override = custody.enter_context(
+                    resolve_leased_promoted_override(tool, env=environment, deadline=deadline)
+                )
+                if leased_override is not None:
+                    folder, metadata, leased_target = leased_override
+                    selected_footprint = folder
+                    if metadata.get("kind") == "local-promotion":
+                        manifest = metadata["manifest"]
+                        expected_commit = manifest["source_commit"]
+                        expected_tree = manifest["source_tree"]
+                        prepared_names = _active_local_promotion_targets(names, leased_target, metadata)
+                        profiles, prepared_extras = _profiles_and_extras(inventory, prepared_names)
+                        try:
+                            snapshots = prepare_local_applications(
+                                tool,
+                                leased_target,
+                                tuple(prepared_names),
+                                output,
+                                commit=expected_commit,
+                                deadline=deadline,
+                                environment=environment,
+                                extras=prepared_extras,
+                            )
+                        except ValueError as error:
+                            raise SuitePreparationError(str(error)) from error
+                        main_seed = _local_main_seed(leased_target, snapshots, manifest, expected_commit)
+                        records = {
+                            name: {"snapshot": str(snapshots[name]), "profile": profiles[name]}
+                            for name in prepared_names
+                        }
+                        packet = json.dumps({
+                            "schema": SCHEMA,
+                            "version": CONTRACT,
+                            "source": {"commit": expected_commit, "tree": expected_tree, "main_seed": main_seed},
+                            "sources": records,
+                        }, sort_keys=True)
+                        return PreparedSuite(
+                            [*arguments, "--runtime-sources", packet],
+                            command,
+                            promoted_footprint=selected_footprint,
+                            _custody=custody.pop_all(),
+                        )
+                    effective = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
+                custody.close()
+            except Exception:
+                custody.close()
+                raise
+        payload_marketplace: Path | None = None
+        from ._unchanged_app_reuse import (
+            _is_indirect,
+            append_skip_modules,
+            find_reusable_applications,
+            parse_reuse_exclusions,
+        )
+
+        reuse_allowed, forced_components = parse_reuse_exclusions(arguments)
+        reusable_apps: dict[str, str] = {}
+        skip_unchanged: list[str] = []
+        to_prepare: list[str] = []
+        all_runtimes_current = False
+        reused_bridge_slot: Path | None = None
+        pinned_source = runtime_source if runtime_source is not None else recovered_source
+        with (nullcontext(pinned_source) if pinned_source is not None else _acquire_with_heartbeat(
+            effective, environment=environment, deadline=deadline,
+        )) as resolved:
+            prepared_names = _active_source_targets(
+                names, resolved, deadline=deadline, environment=environment,
+            )
+            profiles, prepared_extras = _profiles_and_extras(inventory, prepared_names)
+            wm_root = default_root().absolute()
+            apps_parent = wm_root.parent
+            effective_env = environment if environment is not None else os.environ
+            if effective_env.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+                reuse_allowed = False
+            # Global launchers always export WORKTREE_MANAGER_ROOT pointing at the
+            # canonical profile root; only non-canonical or redirected overrides
+            # disable sibling-slot reuse.
+            env_wm_root = effective_env.get("WORKTREE_MANAGER_ROOT", "").strip()
+            if env_wm_root:
+                try:
+                    env_path = Path(env_wm_root).expanduser()
+                    canonical_root = (
+                        Path.home() / ".copilot-extensions" / "apps" / "worktree-manager"
+                    ).resolve()
+                    if (
+                        _is_indirect(env_path)
+                        or env_path.resolve() != wm_root.resolve()
+                        or env_path.resolve() != canonical_root
+                    ):
+                        reuse_allowed = False
+                except OSError:
+                    reuse_allowed = False
+            if forced_components and not (forced_components <= set(prepared_names)):
+                reuse_allowed = False
+            if (
+                reuse_allowed
+                and _on_profile_new_footprint()
+                and selected_footprint is None
+                and apps_parent.name == "apps"
+                and apps_parent.is_dir()
+            ):
+                reusable_apps = find_reusable_applications(
+                    apps_parent,
+                    prepared_names,
+                    resolved=resolved,
+                    extras=prepared_extras,
+                    forced_components=forced_components,
+                    deadline=deadline,
+                    environment=environment,
+                )
+            if (
+                _on_profile_new_footprint()
+                and selected_footprint is None
+                and effective.channel == "main"
+                and (environment or os.environ).get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") != "1"
+            ):
+                if (
+                    recovered_marketplace is not None
+                    and resolved is recovered_source
+                    and main_marketplace.is_mirror_current(resolved)
+                ):
+                    payload_marketplace = recovered_marketplace
+                else:
+                    with _preparation_heartbeat("sync-main-marketplace"):
+                        try:
+                            payload_marketplace = main_marketplace.sync_main_marketplace(resolved, deadline=deadline)
+                        except main_marketplace.MirrorSyncDeferredError as exc:
+                            print(
+                                f"[worktree-manager] warning: main-marketplace mirror update deferred: {exc}",
+                                file=sys.stderr,
+                            )
+                            payload_marketplace = None
+            all_runtimes_current = (
+                payload_marketplace is not None
+                and bool(prepared_names)
+                and all(name in reusable_apps for name in prepared_names)
+            )
+            if "agent-bridge" in reusable_apps:
+                reused_bridge_slot = apps_parent / "agent-bridge" / "versions" / reusable_apps["agent-bridge"]
+            if not all_runtimes_current:
+                skip_unchanged = [
+                    name for name in prepared_names
+                    if name != "agent-worktrees" and name in reusable_apps
+                ]
+                to_prepare = [name for name in prepared_names if name not in skip_unchanged]
+                prepare_extras = {
+                    name: prepared_extras[name]
+                    for name in to_prepare
+                    if name in prepared_extras
+                }
+                try:
+                    snapshots = prepare_applications(
+                        tool, resolved, tuple(to_prepare), output, deadline=deadline,
+                        environment=environment,
+                        extras=prepare_extras,
+                    )
+                except ValueError as error:
+                    raise SuitePreparationError(str(error)) from error
+        if all_runtimes_current:
+            return PreparedSuite(
+                list(arguments),
+                command,
+                promoted_footprint=selected_footprint,
+                payload_marketplace=payload_marketplace,
+                all_runtimes_current=True,
+                reused_bridge_slot=reused_bridge_slot,
+            )
+        forwarded_args = append_skip_modules(arguments, skip_unchanged)
+        records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in to_prepare}
+        packet = json.dumps({
+            "schema": SCHEMA, "version": CONTRACT,
+            "source": {"commit": resolved.commit, "tree": resolved.tree, "main_seed": resolved.main_head},
+            "sources": records,
+        }, sort_keys=True)
         return PreparedSuite(
-            list(arguments),
+            [*forwarded_args, "--runtime-sources", packet],
             command,
             promoted_footprint=selected_footprint,
             payload_marketplace=payload_marketplace,
-            all_runtimes_current=True,
             reused_bridge_slot=reused_bridge_slot,
         )
-    forwarded_args = append_skip_modules(arguments, skip_unchanged)
-    records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in to_prepare}
-    packet = json.dumps({
-        "schema": SCHEMA, "version": CONTRACT,
-        "source": {"commit": resolved.commit, "tree": resolved.tree, "main_seed": resolved.main_head},
-        "sources": records,
-    }, sort_keys=True)
-    return PreparedSuite(
-        [*forwarded_args, "--runtime-sources", packet],
-        command,
-        promoted_footprint=selected_footprint,
-        payload_marketplace=payload_marketplace,
-        reused_bridge_slot=reused_bridge_slot,
-    )
+    finally:
+        recovery_stack.close()

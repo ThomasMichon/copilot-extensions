@@ -101,16 +101,11 @@ def _runtime_profile_selection(
 def _deployment_owner(
     resolution: Mapping[str, Any], arguments: Mapping[str, Any],
 ) -> dict[str, Any]:
-    provenance = resolve_payload_source(
-        **{
-            key: arguments[key]
-            for key in (
-                "payload_root", "plugin_id", "copilot_home", "project_root",
-                "source_descriptor", "marketplace_key", "environment", "durable_home",
-            )
-            if key in arguments
-        },
-    )
+    src_args = {k: arguments[k] for k in ("payload_root", "plugin_id", "copilot_home", "project_root", "source_descriptor", "marketplace_key", "environment", "durable_home") if k in arguments}
+    if (spr := arguments.get("source_payload_root")) is not None:
+        e0 = src_args.get("environment")
+        src_args.update(payload_root=spr, environment={k: v for k, v in (os.environ if e0 is None else e0).items() if k != "COPILOT_PLUGIN_ROOT"})
+    provenance = resolve_payload_source(**src_args)
     if (
         not (
             resolution["status"] == "ready"
@@ -219,7 +214,11 @@ def _deployment_policy(
 def resolve_runtime_deployment(**arguments: Any) -> dict[str, Any]:
     """Read plugin-publication policy without selecting, installing or authorizing a runtime."""
     try:
-        resolution = resolve_installation_mode(**arguments)
+        mode_args = (
+            {k: v for k, v in arguments.items() if k != "source_payload_root"}
+            if "source_payload_root" in arguments else arguments
+        )
+        resolution = resolve_installation_mode(**mode_args)
     except OSError as error:
         _fail(f"Cannot resolve runtime deployment installation: {error}")
     runtime_root = resolution["runtimeRoot"]
@@ -273,389 +272,330 @@ def resolve_runtime_profile_policy(
     return {**resolution, "runtimeProfiles": result}
 
 
-_PROMOTED_OVERRIDE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"
-_PROMOTED_OVERRIDE_FILE = "promoted-footprint-override.json"
-_PROMOTED_OVERRIDE_SCHEMA = "copilot-extensions.promoted-footprint-override"
-_PROMOTED_MANIFEST_FILE = "promoted-footprint.json"
-_PROMOTED_MANIFEST_SCHEMA = "copilot-extensions.promoted-footprint"
-_PROMOTED_PIPELINE_STATE = ".github/release-pipeline-state.json"
-_PROMOTED_PIPELINE_SCHEMA = "copilot-extensions.release-pipeline-state"
-_PROMOTED_OVERLAY_LEDGER = Path("agent-worktrees") / "promoted-footprint-overlays.json"
-_PROMOTED_OVERLAY_LEDGER_SCHEMA = "copilot-extensions.promoted-footprint-overlays"
-_PROMOTED_SHA40 = re.compile(r"[0-9a-f]{40}", flags=re.ASCII)
-_PROMOTED_MARKETPLACE_MANIFESTS = (
-    (".github", "plugin", "marketplace.json"),
-    (".claude-plugin", "marketplace.json"),
-)
-_PROMOTED_PLUGIN_MANIFESTS = (
-    ("plugin.json",),
-    (".github", "plugin", "plugin.json"),
-    (".claude-plugin", "plugin.json"),
-)
+_P_SHA40 = re.compile(r"[0-9a-f]{40}", flags=re.ASCII)
+_P_ERR = (InstallationContextError, OSError, ValueError)
+_UPSTREAM_DEF = NormalizedSource("github", "github:thomasmichon/copilot-extensions", "")
+_DIRK, _PF, _CE, _MM = {"directory", "local"}, "promoted-footprint", "copilot-extensions", "main-marketplace"
+_lj, _pe, _pr, _sp, _fq, _wi, _cp = _is_link_or_junction, paths_equal, _property, _string_property, _path_is_fully_qualified, path_is_within, canonical_path
 
 
-def _is_ordinary_path_chain(path: Path) -> bool:
-    if ".." in path.parts:
-        return False
-    cursor = Path(os.path.abspath(str(path)))
-    while True:
-        if _is_link_or_junction(cursor):
-            return False
-        if cursor.parent == cursor:
-            return True
-        cursor = cursor.parent
+def _ex(p: Path) -> bool: return os.path.lexists(p)
+def _sv1(d: Any, s: str) -> bool: return isinstance(d, Mapping) and _pr(d, "schema") == s and type(_pr(d, "version")) is int and _pr(d, "version") == 1
+def _srel(v: Any) -> bool: return isinstance(v, str) and bool(v) and v == v.strip() and not any(ord(c) < 32 or ord(c) == 127 for c in v) and not v.startswith(("/", "\\")) and "\\" not in v and ":" not in v
+def _lkey(p: Path) -> str: return os.path.normcase(os.path.normpath(os.path.abspath(str(p))))
 
 
-def _has_ordinary_plugin_json(plugin_dir: Path) -> bool:
-    for rel_parts in _PROMOTED_PLUGIN_MANIFESTS:
-        cursor = plugin_dir
-        linked = False
-        for part in rel_parts:
-            cursor = cursor / part
-            if _is_link_or_junction(cursor):
-                linked = True
-                break
-        if linked:
-            return False
-        if os.path.lexists(cursor):
-            return cursor.is_file()
+def _wunl(b: Path, pts: Sequence[str], *, cf: bool = False) -> Path | None:
+    c = b
+    for p in pts:
+        c = c / p
+        if _lj(c) or (cf and _ex(c / ".changefiles")): return None
+    return c
+
+
+def _ochain(p: Path) -> bool:
+    if ".." in p.parts: return False
+    c = Path(os.path.abspath(str(p)))
+    while not _lj(c):
+        if c.parent == c: return True
+        c = c.parent
     return False
 
 
-def _has_valid_marketplace_manifest(mp_dir: Path) -> bool:
-    if os.path.lexists(mp_dir / ".changefiles") or not mp_dir.is_dir():
-        return False
-    for rel_parts in _PROMOTED_MARKETPLACE_MANIFESTS:
-        cursor = mp_dir
-        linked = False
-        for part in rel_parts:
-            cursor = cursor / part
-            if _is_link_or_junction(cursor):
-                linked = True
-                break
-        if linked:
-            return False
-        if not os.path.lexists(cursor):
-            continue
-        if not cursor.is_file():
-            return False
-        try:
-            doc = read_json(cursor)
-        except (InstallationContextError, OSError, ValueError):
-            return False
-        if not isinstance(doc, Mapping):
-            return False
-        plugins = _property(doc, "plugins")
-        if not isinstance(plugins, list) or not plugins:
-            return False
-        seen_names: set[str] = set()
-        for entry in plugins:
-            if not isinstance(entry, Mapping):
-                return False
-            name = _string_property(entry, "name").strip()
-            src = _string_property(entry, "source")
-            if (
-                not name
-                or name in seen_names
-                or not src
-                or src != src.strip()
-                or any(ord(ch) < 32 or ord(ch) == 127 for ch in src)
-                or src.startswith(("/", "\\"))
-                or "\\" in src
-                or ":" in src
-            ):
-                return False
-            seen_names.add(name)
-            parts = tuple(p for p in PurePosixPath(src).parts if p != ".")
-            if not parts or any(p == ".." for p in PurePosixPath(src).parts):
-                return False
-            pdir = mp_dir
-            for part in parts:
-                pdir = pdir / part
-                if _is_link_or_junction(pdir):
-                    return False
-            if (
-                not pdir.is_dir()
-                or not path_is_within(pdir, mp_dir)
-                or not _has_ordinary_plugin_json(pdir)
-            ):
-                return False
-        return True
+def _opj(d: Path) -> bool:
+    for r in (("plugin.json",), (".github", "plugin", "plugin.json"), (".claude-plugin", "plugin.json")):
+        if (c := _wunl(d, r)) is None: return False
+        if _ex(c): return c.is_file()
     return False
 
 
-def _safe_promoted_rel_dir(
-    root: Path, value: Any, *, require_marketplace: bool = True,
-) -> Path | None:
-    if (
-        not isinstance(value, str)
-        or not value
-        or value != value.strip()
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
-        or value.startswith(("/", "\\"))
-        or "\\" in value
-        or ":" in value
-    ):
-        return None
-    parts = PurePosixPath(value).parts
-    if not parts or any(part in {".", ".."} for part in parts):
-        return None
-    cursor = root
-    for part in parts:
-        cursor = cursor / part
-        if _is_link_or_junction(cursor) or os.path.lexists(cursor / ".changefiles"):
-            return None
-    if not cursor.is_dir():
-        return None
-    if require_marketplace and not _has_valid_marketplace_manifest(cursor):
-        return None
-    resolved = canonical_path(cursor, must_exist=True)
-    return resolved if path_is_within(resolved, root) else None
+def _vmp(mp: Path, pid: str | None = None) -> bool:
+    if _ex(mp / ".changefiles") or not mp.is_dir(): return False
+    for r in ((".github", "plugin", "marketplace.json"), (".claude-plugin", "marketplace.json")):
+        c = _wunl(mp, r)
+        if c is None or (_ex(c) and not c.is_file()): return False
+        if not _ex(c): continue
+        try: doc = read_json(c)
+        except _P_ERR: return False
+        ps = _pr(doc, "plugins") if isinstance(doc, Mapping) else None
+        if not isinstance(ps, list) or not ps: return False
+        seen: set[str] = set()
+        hit = False
+        for e in ps:
+            nm, s = (_sp(e, "name").strip(), _sp(e, "source")) if isinstance(e, Mapping) else ("", "")
+            if not nm or nm in seen or not _srel(s): return False
+            seen.add(nm)
+            if pid and nm != pid: continue
+            rp = PurePosixPath(s).parts
+            pts = tuple(p for p in rp if p != ".")
+            pd = _wunl(mp, pts) if pts and ".." not in rp else None
+            if pd is None or not pd.is_dir() or not _wi(pd, mp) or not _opj(pd): return False
+            hit = True
+        return hit if pid else True
+    return False
 
 
-def _promoted_overlay_context(
-    environment: Mapping[str, str] | None,
-    durable_home: str | os.PathLike[str] | None,
-) -> tuple[Path | None, Path | None, tuple[Path, ...], Path | None]:
-    env = os.environ if environment is None else environment
-    home_text = env.get("HOME") or (env.get("USERPROFILE") if os.name == "nt" else None)
-    home = Path(home_text) if home_text else Path.home()
+def _spdir(rt: Path, v: Any, *, mp: bool = True) -> Path | None:
+    pts = PurePosixPath(v).parts if _srel(v) else ()
+    c = _wunl(rt, pts, cf=True) if pts and not any(p in {".", ".."} for p in pts) else None
+    r = _cp(c, must_exist=True) if c is not None and c.is_dir() and (not mp or _vmp(c)) else None
+    return r if r is not None and _wi(r, rt) else None
+
+
+def _droot(env: Mapping[str, str] | None, dh: str | os.PathLike[str] | None, *, mgr: bool = False) -> Path | None:
+    e = os.environ if env is None else env
+    ht = (e.get("USERPROFILE") or e.get("HOME")) if os.name == "nt" else e.get("HOME")
+    h = Path(ht) if ht else Path.home()
+    try: return _cp((h / f".{_CE}") if mgr else _default_durable_home(dh, h, e))
+    except _P_ERR: return None
+
+
+def _snew(d: Path) -> bool:
+    s = d / "install-footprint"
     try:
-        resolved_durable: Path | None = canonical_path(
-            _default_durable_home(durable_home, home, env)
-        )
-    except (InstallationContextError, OSError, ValueError):
-        resolved_durable = None
+        st = s.lstat()
+        return _ochain(s) and stat.S_ISREG(st.st_mode) and st.st_size <= 32 and s.read_text(encoding="utf-8-sig").strip().lower() == "new"
+    except (OSError, UnicodeError): return False
 
-    raw_text = env.get(_PROMOTED_OVERRIDE_ENV, "").strip()
-    if not raw_text:
-        if (
-            resolved_durable is None
-            or env.get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") == "1"
-        ):
-            return None, None, (), resolved_durable
-        override_file = resolved_durable / _PROMOTED_OVERRIDE_FILE
-        if os.path.lexists(override_file):
-            if not _is_ordinary_path_chain(override_file) or not override_file.is_file():
-                return None, None, (), resolved_durable
+
+def _opdir(raw: Path, *, allow_ip: bool = False) -> Path | None:
+    try: return _cp(raw, must_exist=True) if _fq(raw) and _ochain(raw) and raw.is_dir() and not _ex(raw / ".changefiles") and (allow_ip or not _ex(raw / ".local-promotion-in-progress.json")) else None
+    except _P_ERR: return None
+
+
+def _valid_pipeline_root(rt: Path, pid: str | None = None) -> bool:
+    pp = rt / ".github/release-pipeline-state.json"
+    if not _ex(pp) or _lj(pp.parent) or _lj(pp): return False
+    st = read_json(pp)
+    lp = _pr(st, "last_promotion") if isinstance(st, Mapping) else None
+    return _sv1(st, f"{_CE}.release-pipeline-state") and _P_SHA40.fullmatch(_sp(lp, "dev_head") if isinstance(lp, Mapping) else "") is not None and _vmp(rt, pid)
+
+
+def _rlpm(rt: Path) -> tuple[Mapping[str, Any], str, str] | None:
+    p = rt / f"{_PF}.json"
+    try: mf = read_json(p) if _ex(p) and _ochain(p) and p.is_file() else None
+    except _P_ERR: return None
+    c, t = (_sp(mf, "source_commit"), _sp(mf, "source_tree")) if isinstance(mf, Mapping) else ("", "")
+    return (mf, c, t) if isinstance(mf, Mapping) and _sv1(mf, f"{_CE}.{_PF}") and _pr(mf, "kind") == "local-promotion" and _P_SHA40.fullmatch(c) and _P_SHA40.fullmatch(t) else None
+
+
+def _poctx(env: Mapping[str, str] | None, dh: str | os.PathLike[str] | None) -> tuple[Path | None, Path | None, tuple[Path, ...], Path | None]:
+    e = os.environ if env is None else env
+    d = _droot(e, dh)
+    em: tuple[Path | None, Path | None, tuple[Path, ...], Path | None] = (None, None, (), d)
+    rt = e.get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", "").strip()
+    if not rt:
+        if d is None or e.get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") == "1": return em
+        ov = d / f"{_PF}-override.json"
+        if _ex(ov):
             try:
-                doc = read_json(override_file)
-                if (
-                    not isinstance(doc, Mapping)
-                    or _property(doc, "schema") != _PROMOTED_OVERRIDE_SCHEMA
-                    or type(_property(doc, "version")) is not int
-                    or _property(doc, "version") != 1
-                ):
-                    return None, None, (), resolved_durable
-                raw_text = _string_property(doc, "path").strip()
-            except (InstallationContextError, OSError, ValueError):
-                return None, None, (), resolved_durable
-        else:
-            selector = resolved_durable / "install-footprint"
-            if _is_ordinary_path_chain(selector) and selector.is_file():
-                try:
-                    info = selector.lstat()
-                    if stat.S_ISREG(info.st_mode) and info.st_size <= 32:
-                        with selector.open("rb") as stream:
-                            if stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                                val = stream.read(9)
-                            else:
-                                val = b""
-                        if val in (b"new", b"new\n", b"new\r\n"):
-                            main_mp = resolved_durable / "main-marketplace"
-                            if os.path.lexists(main_mp):
-                                raw_text = str(main_mp)
-                except OSError:
-                    pass
-    if not raw_text:
-        return None, None, (), resolved_durable
-
-    raw_root = Path(raw_text).expanduser()
-    if (
-        not _path_is_fully_qualified(raw_root) or not _is_ordinary_path_chain(raw_root)
-        or not raw_root.is_dir()
-        or os.path.lexists(raw_root / ".changefiles")
-        or os.path.lexists(raw_root / ".local-promotion-in-progress.json")
-    ):
-        return None, None, (), resolved_durable
+                doc = read_json(ov) if _ochain(ov) and ov.is_file() else None
+                rt = _sp(doc, "path").strip() if isinstance(doc, Mapping) and _sv1(doc, f"{_CE}.{_PF}-override") else ""
+            except _P_ERR: return em
+        elif _snew(d) and _ex(d / _MM): rt = str(d / _MM)
+    fp = _opdir(Path(rt).expanduser()) if rt else None
+    if fp is None: return em
+    rr, al = Path(rt).expanduser(), []
     try:
-        footprint_root = canonical_path(raw_root, must_exist=True)
-    except (InstallationContextError, OSError, ValueError):
-        return None, None, (), resolved_durable
-
-    allowed: list[Path] = []
-    manifest_path = footprint_root / _PROMOTED_MANIFEST_FILE
-    pipeline_path = footprint_root / _PROMOTED_PIPELINE_STATE
-    try:
-        if os.path.lexists(manifest_path):
-            if _is_link_or_junction(manifest_path):
-                return None, None, (), resolved_durable
-            manifest = read_json(manifest_path)
-            is_map = isinstance(manifest, Mapping)
-            commit = _string_property(manifest, "source_commit") if is_map else ""
-            tree = _string_property(manifest, "source_tree") if is_map else ""
-            if (
-                is_map
-                and _property(manifest, "schema") == _PROMOTED_MANIFEST_SCHEMA
-                and type(_property(manifest, "version")) is int
-                and _property(manifest, "version") == 1
-                and _property(manifest, "kind") == "local-promotion"
-                and _PROMOTED_SHA40.fullmatch(commit) is not None
-                and _PROMOTED_SHA40.fullmatch(tree) is not None
-            ):
-                generation_rel = _property(manifest, "generation_dir")
-                if generation_rel is not None:
-                    gen_path = _safe_promoted_rel_dir(
-                        footprint_root, generation_rel, require_marketplace=False,
-                    )
-                    if gen_path is None or paths_equal(gen_path, footprint_root):
-                        return None, None, (), resolved_durable
-                mp_path = _safe_promoted_rel_dir(
-                    footprint_root, _property(manifest, "marketplace_dir"),
-                )
-                if mp_path is None or (
-                    generation_rel is not None and paths_equal(mp_path, footprint_root)
-                ):
-                    return None, None, (), resolved_durable
-                allowed.append(mp_path)
-                persistent_rel = _property(manifest, "persistent_marketplace_dir")
-                if persistent_rel is not None:
-                    persistent_path = _safe_promoted_rel_dir(footprint_root, persistent_rel)
-                    if persistent_path is None or paths_equal(persistent_path, footprint_root):
-                        return None, None, (), resolved_durable
-                    allowed.append(persistent_path)
-                receipt_path = footprint_root / "marketplace-manifest.json"
-                if os.path.lexists(receipt_path) and not _is_link_or_junction(receipt_path):
-                    try:
-                        receipt = read_json(receipt_path)
-                    except (InstallationContextError, OSError, ValueError):
-                        receipt = None
-                    if (
-                        isinstance(receipt, Mapping)
-                        and _property(receipt, "source_commit") == commit
-                        and _property(receipt, "source_tree") == tree
-                    ):
-                        constant_mp = _safe_promoted_rel_dir(footprint_root, "marketplace")
-                        if constant_mp is not None:
-                            allowed.append(constant_mp)
-        elif os.path.lexists(pipeline_path):
-            if (
-                _is_link_or_junction(pipeline_path.parent)
-                or _is_link_or_junction(pipeline_path)
-            ):
-                return None, None, (), resolved_durable
-            state = read_json(pipeline_path)
-            last = _property(state, "last_promotion") if isinstance(state, Mapping) else None
-            dev_head = _string_property(last, "dev_head") if isinstance(last, Mapping) else ""
-            if (
-                isinstance(state, Mapping)
-                and _property(state, "schema") == _PROMOTED_PIPELINE_SCHEMA
-                and type(_property(state, "version")) is int
-                and _property(state, "version") == 1
-                and _PROMOTED_SHA40.fullmatch(dev_head) is not None
-                and _has_valid_marketplace_manifest(footprint_root)
-            ):
-                allowed.append(footprint_root)
-    except (InstallationContextError, OSError, ValueError):
-        return None, None, (), resolved_durable
-
-    if not allowed:
-        return None, None, (), resolved_durable
-    return raw_root, footprint_root, tuple(allowed), resolved_durable
+        if _ex(fp / f"{_PF}.json"):
+            if (p := _rlpm(fp)) is None: return em
+            mf, c, t = p
+            gr = _pr(mf, "generation_dir")
+            if gr is not None and ((gp := _spdir(fp, gr, mp=False)) is None or _pe(gp, fp)): return em
+            if (mp := _spdir(fp, _pr(mf, "marketplace_dir"))) is None or (gr is not None and _pe(mp, fp)): return em
+            al.append(mp)
+            if (pr := _pr(mf, "persistent_marketplace_dir")) is not None:
+                if (pp := _spdir(fp, pr)) is None or _pe(pp, fp): return em
+                al.append(pp)
+            rp = fp / "marketplace-manifest.json"
+            if _ex(rp) and not _lj(rp):
+                try: rc = read_json(rp)
+                except _P_ERR: rc = None
+                if isinstance(rc, Mapping) and _pr(rc, "source_commit") == c and _pr(rc, "source_tree") == t and (cm := _spdir(fp, "marketplace")) is not None: al.append(cm)
+        elif _valid_pipeline_root(fp): al.append(fp)
+    except _P_ERR: return em
+    return (rr, fp, tuple(al), d) if al else em
 
 
-def _lexical_path_key(path: Path) -> str:
-    return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
-
-
-def _raw_path_unlinked_to_root(
-    raw_path: Path, raw_footprint_root: Path, footprint_root: Path,
-) -> bool:
-    if ".." in raw_path.parts:
-        return False
-    target_keys = {
-        _lexical_path_key(raw_footprint_root),
-        _lexical_path_key(footprint_root),
-    }
-    cursor = Path(os.path.abspath(str(raw_path)))
-    while True:
-        if _is_link_or_junction(cursor) or os.path.lexists(cursor / ".changefiles"):
-            return False
-        if _lexical_path_key(cursor) in target_keys:
-            return True
-        if cursor.parent == cursor:
-            return False
-        cursor = cursor.parent
-
-
-def _is_verified_promoted_overlay(
-    item: Mapping[str, Any],
-    raw_footprint_root: Path | None,
-    footprint_root: Path | None,
-    allowed_dirs: tuple[Path, ...],
-    durable_root: Path | None,
-) -> bool:
-    if not item.get("isProjectCopilotLocal") or footprint_root is None or raw_footprint_root is None:
-        return False
-    source = item["source"]
-    if (
-        source.kind != "directory"
-        or source.ref != ""
-        or not source.canonical.startswith("directory:")
-    ):
-        return False
-    raw_declared = item.get("rawDeclaredPath")
-    if not isinstance(raw_declared, Path) or not _raw_path_unlinked_to_root(
-        raw_declared, raw_footprint_root, footprint_root,
-    ):
-        return False
-    declared_dir = Path(source.canonical[10:])
-    if any(paths_equal(declared_dir, candidate) for candidate in allowed_dirs):
-        return True
-    if durable_root is None:
-        return False
-    generations_root = footprint_root / "generations"
-    if (
-        not generations_root.is_dir() or _is_link_or_junction(generations_root)
-        or _is_link_or_junction(declared_dir) or not declared_dir.is_dir()
-        or not path_is_within(declared_dir, generations_root)
-        or not _has_valid_marketplace_manifest(declared_dir)
-    ):
-        return False
-    ledger = durable_root / _PROMOTED_OVERLAY_LEDGER
-    if not _is_ordinary_path_chain(ledger) or not ledger.is_file():
-        return False
-    try:
-        doc = read_json(ledger)
-        if (
-            not isinstance(doc, Mapping)
-            or _property(doc, "schema") != _PROMOTED_OVERLAY_LEDGER_SCHEMA
-            or type(_property(doc, "version")) is not int
-            or _property(doc, "version") != 1
-        ):
-            return False
-        entries = _property(doc, "entries")
-        if not isinstance(entries, Mapping):
-            return False
-        for entry_key, record in entries.items():
-            if (
-                isinstance(entry_key, str)
-                and _path_is_fully_qualified(entry_key)
-                and paths_equal(entry_key, item["settingsPath"])
-                and isinstance(record, Mapping)
-                and _property(record, "marketplace") == _PROMOTED_MARKETPLACE_KEY
-            ):
-                val = _property(record, "value")
-                src = _property(val, "source") if isinstance(val, Mapping) else None
-                path_text = _string_property(src, "path") if isinstance(src, Mapping) else ""
-                if (
-                    isinstance(src, Mapping)
-                    and _string_property(src, "source").strip().lower() in {"directory", "local"}
-                    and path_text
-                    and _path_is_fully_qualified(path_text)
-                    and paths_equal(path_text, declared_dir)
-                ):
-                    return True
-    except (InstallationContextError, OSError, ValueError):
-        return False
+def _runl(raw: Path, rfp: Path, fp: Path) -> bool:
+    if ".." in raw.parts: return False
+    tks, c = {_lkey(rfp), _lkey(fp)}, Path(os.path.abspath(str(raw)))
+    while not (_lj(c) or _ex(c / ".changefiles")):
+        if _lkey(c) in tks: return True
+        if c.parent == c: return False
+        c = c.parent
     return False
+
+
+def _vsmd(it: Mapping[str, Any], d: Path | None, *, ready: bool = True, pid: str | None = None) -> bool:
+    s, rd = it["source"], it.get("rawDeclaredPath")
+    if d is None or s.kind != "directory" or s.ref or not s.canonical.startswith("directory:") or not isinstance(rd, Path) or not _snew(d): return False
+    rm = d / _MM
+    try: return (mr := _opdir(rm, allow_ip=not ready)) is not None and _runl(rd, rm, mr) and _pe(Path(s.canonical[10:]), mr) and (not ready or _valid_pipeline_root(mr, pid))
+    except _P_ERR: return False
+
+
+def _smroot(it: Mapping[str, Any], roots: tuple[Path | None, ...], *, ready: bool = True, pid: str | None = None) -> Path | None:
+    return next((r for r in roots if r is not None and _vsmd(it, r, ready=ready, pid=pid)), None)
+
+
+def _sdir(v: Any, dd: Path) -> bool:
+    s = _pr(v, "source") if isinstance(v, Mapping) else None
+    p = _sp(s, "path") if isinstance(s, Mapping) else ""
+    return isinstance(s, Mapping) and _sp(s, "source").strip().lower() in _DIRK and bool(p) and _fq(p) and _pe(p, dd)
+
+
+def _read_ledger_json(p: Path, mb: int | None = None) -> Mapping[str, Any] | None:
+    try:
+        raw = _read_regular_file_bytes(p, label="Ledger", require_stable_identity=False, max_bytes=mb)
+        if (mb is not None and len(raw) > mb) or raw.startswith(b"\xef\xbb\xbf"): return None
+        def _ep(ps: list[tuple[str, Any]]) -> dict[str, Any]:
+            o: dict[str, Any] = {}
+            for k, v in ps:
+                if k in o: _fail(f"Duplicate JSON key '{k}'.")
+                o[k] = v
+            return o
+        def _cc(obj: Any, sk: bool = False) -> None:
+            if isinstance(obj, dict):
+                if not sk:
+                    sn: dict[str, str] = {}
+                    for k in obj:
+                        if (lk := k.lower()) in sn and sn[lk] != k: _fail(f"Case-variant keys: '{sn[lk]}'/'{k}'.")
+                        sn[lk] = k
+                for k, v in obj.items(): _cc(v, os.name != "nt" and not sk and k == "entries")
+            elif isinstance(obj, list):
+                for it in obj: _cc(it)
+        if not isinstance(doc := json.loads(raw.decode("utf-8"), object_pairs_hook=_ep), dict): return None
+        _cc(doc); return doc
+    except (*_P_ERR, UnicodeError, ValueError, RecursionError): return None
+
+
+def _fledg(dr: Path | None, rel: str, sch: str, sp: Any, *, flat: bool = False, mb: int | None = None) -> Mapping[str, Any] | None:
+    p = (dr / rel) if dr is not None else None
+    try: ok = p is not None and _ochain(p) and p.is_file() and (mb is None or p.lstat().st_size <= mb)
+    except OSError: return None
+    doc = _read_ledger_json(p, mb) if ok and p is not None else None
+    if not isinstance(doc, Mapping) or not _sv1(doc, sch): return None
+    lk = _lkey(Path(sp)) if flat else ""
+    def _m(c: str) -> bool: return (_lkey(Path(c)) == lk) if flat else _pe(c, sp)
+    if isinstance(es := _pr(doc, "entries"), Mapping):
+        return next((v for k, v in es.items() if isinstance(k, str) and _fq(k) and _m(k) and isinstance(v, Mapping)), None)
+    raw = _sp(doc, "settings_path") if flat else ""
+    return doc if raw and _fq(raw) and _m(raw) else None
+
+
+def _sgh(a: NormalizedSource, b: NormalizedSource) -> bool:
+    if a.ref or b.ref: return False
+    def _gh(s: NormalizedSource) -> str:
+        c = s.canonical.lower()
+        return c[7:] if s.kind == "github" and c.startswith("github:") else (c[23:] if s.kind == "git" and c.startswith("git:https://github.com/") and re.fullmatch(r"[^/]+/[^/]+", c[23:]) else "")
+    return bool(ga := _gh(a)) and ga == _gh(b)
+
+
+def _msys_dirs(p: Path) -> tuple[str, ...]:
+    if os.name != "nt" or len(p.drive) != 2 or p.drive[1] != ":": return ()
+    out = [f"/{p.drive[0].lower()}/{p.as_posix()[3:]}"]
+    for k in ("TMPDIR", "TEMP", "TMP"):
+        if (tv := os.environ.get(k)):
+            try:
+                tp = _cp(tv, must_exist=False)
+                if p.is_relative_to(tp): out.append("/tmp/" + p.relative_to(tp).as_posix())
+            except _P_ERR: pass
+    return tuple(dict.fromkeys(out))
+
+
+def _has_dir_spec(c: str, ref: str, sr: Path, env: Mapping[str, str] | None, dh: str | os.PathLike[str] | None, pid: str | None) -> bool:
+    idn = source_identity(NormalizedSource(kind="directory", canonical=c, ref=ref), _PROMOTED_MARKETPLACE_KEY)
+    fp, mid = idn["fingerprint"], idn["marketplaceId"]
+    for r in (sr, _droot(env, dh)):
+        if r is None: continue
+        try:
+            if (ns := r / "marketplaces" / mid / "namespace.json").is_file() and validate_namespace_receipt(ns, r)["identity"]["fingerprint"] == fp: return True
+        except _P_ERR: pass
+        try:
+            if pid and (dm := r.parent / f".{pid}" / "deploy-manifest.json").is_file() and _ochain(dm) and isinstance(cb := _pr(read_json(dm), "commandBinding"), Mapping) and _pr(cb, "sourceFingerprint") == fp and _pr(cb, "pluginId") == pid: return True
+        except _P_ERR: pass
+    return False
+
+
+def _lsm(dd: Path, sp: Path, dr: Path | None, ch: Path, *, pid: str | None = None, env: Mapping[str, str] | None = None, dh: str | os.PathLike[str] | None = None) -> tuple[NormalizedSource, bool] | None:
+    try:
+        um = "promoted-user-marketplace"
+        rec = _fledg(dr, f"agent-worktrees/{um}.json", f"{_CE}.{um}", sp, flat=True, mb=65536)
+        if rec is None or not (_sdir(_pr(rec, "stamped_value"), dd) or (_pr(rec, "pending") is True and _sdir(_pr(rec, "pending_stamped_value"), dd))): return None
+        hp, us = _pr(rec, "had_prior"), _pr(rec, "upstream_source")
+        if us is not None:
+            uk = _sp(us, "source").strip().lower() if isinstance(us, Mapping) else ""
+            if uk in _DIRK:
+                up = _sp(us, "path").strip()
+                cp = _cp(up, must_exist=False) if up and _fq(up) and dr is not None and _ochain(Path(up)) else None
+                if cp is None or dr is None or not _wi(cp, dr): return None
+                ref, nat = _sp(us, "ref"), f"directory:{cp}"
+                ms_hit = next((f"directory:{m}" for m in _msys_dirs(cp) if _has_dir_spec(f"directory:{m}", ref, dr, env, dh, pid)), None) if not _has_dir_spec(nat, ref, dr, env, dh, pid) else None
+                return NormalizedSource(kind="directory", canonical=ms_hit or nat, ref=ref), hp is True
+            return (normalize_source(us, ch), hp is True) if uk else None
+        if hp is False: return _UPSTREAM_DEF, False
+        if hp is True and isinstance(pv := _pr(rec, "prior_value"), Mapping) and isinstance(ps := _pr(pv, "source"), Mapping) and _sp(ps, "source").strip().lower() not in {"", *_DIRK}:
+            return normalize_source(ps, ch), True
+    except _P_ERR: pass
+    return None
+
+
+def _logical_standing_main_source(dd: Path, sp: Path, dr: Path | None, ch: Path) -> NormalizedSource | None:
+    return r[0] if (r := _lsm(dd, sp, dr, ch)) is not None else None
+
+
+def _has_dir_owner(mr: Path, sr: Path, env: Mapping[str, str] | None, dh: str | os.PathLike[str] | None, pid: str | None) -> bool:
+    return _has_dir_spec(f"directory:{mr}", "", sr, env, dh, pid) or any(_has_dir_spec(f"directory:{m}", "", sr, env, dh, pid) for m in _msys_dirs(mr))
+
+
+def _read_mkt_src(p: Path, k: str, u: bool) -> Mapping[str, Any] | None:
+    if u:
+        if not _ex(p): return None
+        if _lj(p) or not p.is_file(): _fail(f"User settings '{p}' is unreadable or not a regular file.")
+    elif not p.is_file(): return None
+    tok, mtok = _ALLOW_JSON_BANNER.set(u), _MAX_JSON_BYTES.set(_MAX_SET_B if u else None)
+    try: doc = read_json(p)
+    finally: _ALLOW_JSON_BANNER.reset(tok); _MAX_JSON_BYTES.reset(mtok)
+    if not isinstance(doc, Mapping): _fail(f"Settings '{p}' must be a JSON object.")
+    if (mps := _pr(doc, "extraKnownMarketplaces")) is None: return None
+    if not isinstance(mps, Mapping):
+        if u: _fail(f"extraKnownMarketplaces must be an object in '{p}'.")
+        return None
+    if any(c != k and c.casefold() == k.casefold() for c in mps): _fail(f"JSON property conflicts with exact case '{k}' in '{p}'.")
+    if k not in mps: return None
+    if not isinstance(decl := mps[k], Mapping) or not isinstance(d := _pr(decl, "source"), Mapping): _fail(f"Marketplace '{k}' has no source in '{p}'.")
+    return _powershell_source_descriptor(d) if _POWERSHELL_PATHS.get() else d
+
+
+def _sminp(mr: Path, ch: Path, env: Mapping[str, str] | None, dh: str | os.PathLike[str] | None, pr: Path | None = None, pid: str | None = None) -> NormalizedSource | None:
+    sp, sr0 = ch / "settings.json", (_droot(env, None, mgr=True), _droot(env, dh))
+    if mr.name != _MM or not _ex(sp) or not any(r is not None and _snew(r) and _pe(mr, r / _MM) for r in sr0): return None
+    if (d := _read_mkt_src(sp, _PROMOTED_MARKETPLACE_KEY, True)) is None: return None
+    try:
+        rt = _sp(d, "path")
+        src = normalize_source(d, ch) if _sp(d, "source").strip().lower() in _DIRK and rt.strip() else None
+        if src is None or src.ref or not src.canonical.startswith("directory:") or not _pe(Path(src.canonical[10:]), mr): return None
+        rp, csp = Path(rt), _cp(sp)
+        sr = _smroot({"source": src, "rawDeclaredPath": rp if rp.is_absolute() else ch / rp, "settingsPath": csp}, sr0, ready=True, pid=pid)
+        if sr is None or (lr := _lsm(mr, csp, sr, ch, pid=pid, env=env, dh=dh)) is None or _has_dir_owner(mr, sr, env, dh, pid): return None
+        if not lr[1] and pr is not None:
+            try:
+                ds = _get_declarations(_PROMOTED_MARKETPLACE_KEY, ch, pr, env, dh, pid)
+                if ds and _sgh(lr[0], ds[0]["source"]): return cast(NormalizedSource, ds[0]["source"])
+            except _P_ERR: pass
+        return lr[0]
+    except _P_ERR: return None
+
+
+def _ivpo(it: Mapping[str, Any], rfp: Path | None, fp: Path | None, al: tuple[Path, ...], d: Path | None) -> bool:
+    s, rd = it["source"], it.get("rawDeclaredPath")
+    if not it.get("isProjectCopilotLocal") or fp is None or rfp is None or s.kind != "directory" or s.ref or not s.canonical.startswith("directory:") or not isinstance(rd, Path) or not _runl(rd, rfp, fp): return False
+    dd = Path(s.canonical[10:])
+    if any(_pe(dd, c) for c in al): return True
+    gen = fp / "generations"
+    if d is None or not gen.is_dir() or _lj(gen) or _lj(dd) or not dd.is_dir() or not _wi(dd, gen) or not _vmp(dd): return False
+    try:
+        rec = _fledg(d, f"agent-worktrees/{_PF}-overlays.json", f"{_CE}.{_PF}-overlays", it["settingsPath"])
+        return rec is not None and _pr(rec, "marketplace") == _PROMOTED_MARKETPLACE_KEY and _sdir(_pr(rec, "value"), dd)
+    except _P_ERR: return False

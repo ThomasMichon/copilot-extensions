@@ -207,8 +207,10 @@ def test_post_install_marketplace_sync_gets_fresh_deadline_after_long_prep_and_i
 
     def fake_sync(
         _checkout: Path, _commit: str, *, suite_root: Path, deadline: float,
+        source_repo: str | None = None,
     ) -> None:
         del suite_root
+        assert source_repo == "https://github.com/example/suite"
         sync_deadlines.append(deadline)
 
     def fake_refresh(*_args: Any, **_kwargs: Any) -> None:

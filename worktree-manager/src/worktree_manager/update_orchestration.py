@@ -600,9 +600,25 @@ def run_update_steps(
 
             if passthrough_env is None:
                 passthrough_env = dict(os.environ)
-            if not passthrough_env.get(_pf.OVERRIDE_ENV):
+            caller_had_override = bool(passthrough_env.get(_pf.OVERRIDE_ENV))
+            if not caller_had_override:
                 passthrough_env[_pf.OVERRIDE_ENV] = str(engine_marketplace)
+            if (
+                prepared.promoted_footprint is None
+                and prepared.payload_marketplace is not None
+                and not caller_had_override
+                and _scoped_update(forwarded) is None
+            ):
+                passthrough_env["COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF"] = "1"
+            else:
+                passthrough_env.pop("COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF", None)
             passthrough_env.pop(_pf.OVERRIDE_DISABLE_ENV, None)
+        elif passthrough_env is not None:
+            passthrough_env.pop("COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF", None)
+        elif "COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF" in os.environ:
+            passthrough_env = {
+                k: v for k, v in os.environ.items() if k != "COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF"
+            }
         if passthrough_env is not None:
             options["environment"] = passthrough_env
         if prepared.engine_command is not None:

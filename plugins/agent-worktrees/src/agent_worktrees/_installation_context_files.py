@@ -52,11 +52,8 @@ def _validate_retirement_id(value: Any) -> str:
 
 
 def _read_regular_file(
-    path: Path,
-    *,
-    label: str,
-    require_stable_identity: bool = False,
-    consume_chunk: Callable[[bytes], Any] | None = None,
+    path: Path, *, label: str, require_stable_identity: bool = False,
+    consume_chunk: Callable[[bytes], Any] | None = None, max_bytes: int | None = None,
 ) -> tuple[bytes, os.stat_result]:
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     flags |= getattr(os, "O_CLOEXEC", 0)
@@ -87,15 +84,16 @@ def _read_regular_file(
             descriptor = -1
         else:
             raise _FileIdentityChanged(f"{label} changed while it was being opened.")
+        if max_bytes is not None and opened_stat.st_size > max_bytes: _fail(f"{label} exceeds {max_bytes} bytes.")
         chunks: list[bytes] = []
+        tot = 0
         while True:
             chunk = os.read(descriptor, 1024 * 1024)
-            if not chunk:
-                break
-            if consume_chunk is None:
-                chunks.append(chunk)
-            else:
-                consume_chunk(chunk)
+            if not chunk: break
+            tot += len(chunk)
+            if max_bytes is not None and tot > max_bytes: _fail(f"{label} exceeds {max_bytes} bytes.")
+            if consume_chunk is None: chunks.append(chunk)
+            else: consume_chunk(chunk)
         final_stat = os.fstat(descriptor)
         if require_stable_identity and (
             _stat_identity(opened_stat) != _stat_identity(final_stat)
@@ -133,17 +131,9 @@ def _read_regular_file(
 
 
 def _read_regular_file_bytes(
-    path: Path,
-    *,
-    label: str,
-    require_stable_identity: bool = False,
+    path: Path, *, label: str, require_stable_identity: bool = False, max_bytes: int | None = None,
 ) -> bytes:
-    content, _validated_stat = _read_regular_file(
-        path,
-        label=label,
-        require_stable_identity=require_stable_identity,
-    )
-    return content
+    return _read_regular_file(path, label=label, require_stable_identity=require_stable_identity, max_bytes=max_bytes)[0]
 
 
 def _sha256_file(path: Path) -> str:
