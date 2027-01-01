@@ -422,14 +422,21 @@ def _admit_claim_with_receipt(
                     "shared lease is unconfirmed; reconcile the original acquisition",
                 ) from error
         raise
-    if journal and holder_ref:
-        coordination.journal_obligation(codespace, holder_ref)
-    return ClaimReceipt(
+    receipt = ClaimReceipt(
         lease=claimed,
         created_local=created_local,
         acquired_l2=acquired_here,
         prior_lease=prior_held,
     )
+    if journal and holder_ref:
+        try:
+            coordination.journal_obligation(codespace, holder_ref)
+        except BaseException:
+            _rollback_fresh_connect_claim_unguarded(
+                codespace, receipt, holder_ref,
+            )
+            raise
+    return receipt
 
 
 @lease._serialized()
@@ -559,34 +566,37 @@ def is_rollback_eligible(receipt: ClaimReceipt | None) -> bool:
     return True
 
 
-def rollback_fresh_connect_claim(
+def _tokenless_obligation_cleared(codespace: str, holder_ref: str) -> bool:
+    """Confirm a tokenless obligation is settled, released, or absent on the ledger."""
+    if coordination.settle_obligation(
+        codespace, holder_ref, released=True, confirmed=True,
+    ):
+        return True
+    from .driving_worktrees import _qualified_claim_states
+
+    try:
+        states = _qualified_claim_states(holder_ref)
+    except Exception:
+        return False
+    return states.get(codespace) not in ("active", "at-rest")
+
+
+def _rollback_fresh_connect_claim_unguarded(
     codespace: str,
     receipt: ClaimReceipt | None,
     holder_ref: str | None = None,
     *,
     timeout: float = 10.0,
 ) -> bool:
-    """Roll back only a provably fresh claim acquired before remote setup began.
-
-    Never releases a pre-existing exclusive claim or an adopted shared L2 lease.
-    Holds the per-CodeSpace ``claim_guard`` across return, tokenless ledger
-    settlement, and optional prior-advisory-borrow restoration so no concurrent
-    successor can interleave. Best-effort and timeout-bounded.
-    """
+    """Roll back eligible fresh custody when ``claim_guard(codespace)`` is already held."""
     if not is_rollback_eligible(receipt):
         return False
     assert receipt is not None
     from . import claim_return
-    from .claim_guard import claim_guard
 
     owner = receipt.lease.worktree
-    owner_cwd = owner if owner and os.path.isdir(owner) else None
     try:
-        with (
-            claim_guard(codespace),
-            coordination.working_directory(owner_cwd),
-            coordination.bounded_timeout(timeout),
-        ):
+        with coordination.bounded_timeout(timeout):
             if not receipt.lease.lease_token and holder_ref:
                 with lease._lease_lock():
                     current = lease._read_records(
@@ -594,9 +604,7 @@ def rollback_fresh_connect_claim(
                     ).get(codespace)
                 if current != receipt.lease:
                     return False
-                if not coordination.settle_obligation(
-                    codespace, holder_ref, released=True, confirmed=True,
-                ):
+                if not _tokenless_obligation_cleared(codespace, holder_ref):
                     lease.log.warning(
                         "Could not confirm obligation settlement for fresh claim on '%s'; "
                         "retaining local custody for retry",
@@ -619,6 +627,43 @@ def rollback_fresh_connect_claim(
                         records[codespace] = receipt.prior_lease
                         lease._write_leases(records)
             return released
+    except Exception as exc:
+        lease.log.warning(
+            "Could not roll back freshly acquired claim on '%s'; retaining custody: %s",
+            codespace, exc,
+        )
+        return False
+
+
+def rollback_fresh_connect_claim(
+    codespace: str,
+    receipt: ClaimReceipt | None,
+    holder_ref: str | None = None,
+    *,
+    timeout: float = 10.0,
+) -> bool:
+    """Roll back only a provably fresh claim acquired before remote setup began.
+
+    Never releases a pre-existing exclusive claim or an adopted shared L2 lease.
+    Holds the per-CodeSpace ``claim_guard`` across return, tokenless ledger
+    settlement, and optional prior-advisory-borrow restoration so no concurrent
+    successor can interleave. Best-effort and timeout-bounded.
+    """
+    if not is_rollback_eligible(receipt):
+        return False
+    assert receipt is not None
+    from .claim_guard import claim_guard
+
+    owner = receipt.lease.worktree
+    owner_cwd = owner if owner and os.path.isdir(owner) else None
+    try:
+        with (
+            claim_guard(codespace),
+            coordination.working_directory(owner_cwd),
+        ):
+            return _rollback_fresh_connect_claim_unguarded(
+                codespace, receipt, holder_ref, timeout=timeout,
+            )
     except Exception as exc:
         lease.log.warning(
             "Could not roll back freshly acquired claim on '%s'; retaining custody: %s",

@@ -441,17 +441,77 @@ def test_rollback_fresh_connect_claim_never_releases_adopted_l2_and_settles_toke
     monkeypatch.setattr(claim_return, "_release_claim", fake_release)
     monkeypatch.setattr(coord, "settle_obligation", fake_settle)
 
-    # First attempt: settlement fails -> local row retained, release NOT called.
+    # First attempt: settlement fails and ledger is unreadable -> local row retained.
+    monkeypatch.setattr(
+        "agent_codespaces.driving_worktrees._qualified_claim_states",
+        lambda holder: (_ for _ in ()).throw(RuntimeError("ledger unreadable")),
+    )
     assert claim_admission.rollback_fresh_connect_claim("cs-tokless", tokenless_receipt, "m/p/a") is False
     assert lease_mod.get_lease("cs-tokless") == tokenless
     assert guard_events == ["enter:cs-tokless", "settle", "exit:cs-tokless"]
+
+    # Second attempt: settlement fails and ledger still shows active -> local row retained.
+    guard_events.clear()
+    monkeypatch.setattr(
+        "agent_codespaces.driving_worktrees._qualified_claim_states",
+        lambda holder: {"cs-tokless": "active"},
+    )
+    assert claim_admission.rollback_fresh_connect_claim("cs-tokless", tokenless_receipt, "m/p/a") is False
+    assert lease_mod.get_lease("cs-tokless") == tokenless
+    assert guard_events == ["enter:cs-tokless", "settle", "exit:cs-tokless"]
+
+    # Third attempt: settlement fails (not_found after failed best-effort journaling),
+    # but complete qualified ledger confirms absence -> local row cleaned up.
+    guard_events.clear()
+    monkeypatch.setattr(
+        "agent_codespaces.driving_worktrees._qualified_claim_states",
+        lambda holder: {},
+    )
+    assert claim_admission.rollback_fresh_connect_claim("cs-tokless", tokenless_receipt, "m/p/a") is True
+    assert guard_events == ["enter:cs-tokless", "settle", "release", "exit:cs-tokless"]
 
     # Retry once settlement succeeds -> settle runs BEFORE release under claim_guard.
     guard_events.clear()
     settle_ok[0] = True
     assert claim_admission.rollback_fresh_connect_claim("cs-tokless", tokenless_receipt, "m/p/a") is True
-    assert settled == [("cs-tokless", "m/p/a", True, True)] * 2
     assert guard_events == ["enter:cs-tokless", "settle", "release", "exit:cs-tokless"]
+
+
+def test_interrupted_journaling_unwinds_fresh_claim_without_reacquiring_guard(
+    isolated_leases: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # When L2 degrades (tokenless) and Ctrl-C interrupts journal_obligation,
+    # the fresh local claim is rolled back in-place without re-entering claim_guard,
+    # while a pre-existing exclusive claim is preserved.
+    monkeypatch.setattr(coord, "preflight", lambda holder: coord.PreflightResult("ready"))
+    monkeypatch.setattr(coord, "acquire", lambda cs, holder, **kw: coord.L2Result("unavailable"))
+    monkeypatch.setattr(coord, "settle_obligation", lambda *a, **k: False)
+    monkeypatch.setattr("agent_codespaces.driving_worktrees._qualified_claim_states", lambda holder: {})
+
+    def interrupt_journal(cs: str, holder: str) -> bool:
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(coord, "journal_obligation", interrupt_journal)
+
+    # Fresh claim is rolled back cleanly (and prior advisory borrow is restored).
+    prior_borrow = lease_mod.borrow("effort-j", "cs-j")
+    with pytest.raises(KeyboardInterrupt):
+        claim_admission.claim_with_receipt(
+            "cs-j", "effort-j", active={"/wt/a"}, holder_ref="m/p/a", journal=True,
+        )
+    assert lease_mod.get_lease("cs-j") == prior_borrow
+
+    # Pre-existing exclusive claim is NOT removed if journaling is interrupted on refresh.
+    existing = lease_mod.claim("cs-j2", "/wt/a", active={"/wt/a"}, coordinate=False)
+    with pytest.raises(KeyboardInterrupt):
+        claim_admission.claim_with_receipt(
+            "cs-j2", "/wt/a", active={"/wt/a"}, holder_ref="m/p/a", journal=True,
+        )
+    retained = lease_mod.get_lease("cs-j2")
+    assert retained is not None
+    assert retained.worktree == "/wt/a"
+    assert retained.acquired_at == existing.acquired_at
 
 
 def test_ssh_target_lock_busy_rolls_back_fresh_claim_restores_borrow_and_preserves_preexisting(
