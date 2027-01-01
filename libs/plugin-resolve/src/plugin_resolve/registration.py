@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -37,19 +38,19 @@ from .settings import (
 )
 
 
+_BANNER_PREFIX_RE = re.compile(r"\A(?:[ \t]*(?://[^\r\n]*)?(?:\r\n|\r|\n))+")
+
+
 def strict_json(path: Path, *, jsonc_header: bool = False) -> dict[str, Any]:
     if not path.exists():
         return {}
     raw = path.read_text(encoding="utf-8")
     if jsonc_header:
-        lines = raw.splitlines(keepends=True)
-        start = 0
-        for index, line in enumerate(lines):
-            if line.lstrip().startswith("//") or not line.strip():
-                start = index + 1
-            else:
-                break
-        raw = "".join(lines[start:])
+        if raw.startswith("\ufeff"):
+            raw = raw[1:]
+        match = _BANNER_PREFIX_RE.match(raw)
+        if match is not None:
+            raw = raw[match.end():]
     value = json.loads(raw)
     if not isinstance(value, dict):
         raise ValueError(f"Expected JSON object: {path}")

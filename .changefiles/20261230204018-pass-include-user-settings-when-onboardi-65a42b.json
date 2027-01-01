@@ -1,0 +1,9 @@
+{
+  "comment": "Pass --include-user-settings when onboarding with Manager-owned main-marketplace (#17935)",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

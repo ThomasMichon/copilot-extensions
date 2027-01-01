@@ -1,0 +1,6 @@
+{
+  "contract": "agent-worktrees.refresh-promoted-overlays",
+  "version": 1,
+  "capabilities": ["include-user-settings"],
+  "legacy_default": "checkout-only"
+}

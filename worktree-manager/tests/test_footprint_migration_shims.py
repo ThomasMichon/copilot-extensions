@@ -1665,11 +1665,9 @@ def test_windows_retained_service_shims_preserve_cli_contracts_and_rollback(
 
 
 def test_onboarding_overlay_refresh_cli_overrides_inherited_promoted_footprint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Explicit --local-promoted-footprint overrides inherited COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT."""
-    from types import SimpleNamespace
-
     from worktree_manager import (
         footprint_migration_services as migration_services,
         harness_onboarding,
@@ -1678,6 +1676,7 @@ def test_onboarding_overlay_refresh_cli_overrides_inherited_promoted_footprint(
 
     home = tmp_path / "home"
     root = home / ".copilot-extensions"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     launcher = root / "apps" / "agent-worktrees" / "versions" / "1.0.0" / "agent-worktrees.ps1"
     launcher.parent.mkdir(parents=True, exist_ok=True)
     launcher.write_text("# stub\n", encoding="utf-8")
@@ -1695,12 +1694,12 @@ def test_onboarding_overlay_refresh_cli_overrides_inherited_promoted_footprint(
 
     captured: dict[str, Any] = {}
 
-    def fake_run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
+    def fake_run(argv: list[str], env: dict[str, str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         captured["argv"] = argv
-        captured["env"] = dict(kwargs.get("env") or {})
-        return SimpleNamespace(returncode=0)
+        captured["env"] = dict(env)
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(harness_onboarding, "_run_owned_refresh", fake_run)
 
     harness_onboarding._refresh_onboarded_overlays(
         root, local_promoted_folder=folder_b, anchors={"harness": anchor},
@@ -1708,6 +1707,429 @@ def test_onboarding_overlay_refresh_cli_overrides_inherited_promoted_footprint(
     assert captured["env"][promoted_footprint.OVERRIDE_ENV] == str(folder_b)
     assert promoted_footprint.OVERRIDE_DISABLE_ENV not in captured["env"]
     assert "--checkout" in captured["argv"] and str(anchor) in captured["argv"]
+    assert "--include-user-settings" not in captured["argv"]
+
+    # Older agent-worktrees runtime without slot capability descriptor runs single checkout-only call.
+    calls_old: list[list[str]] = []
+
+    def fake_run_old(argv: list[str], _env: dict[str, str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls_old.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    monkeypatch.setattr(harness_onboarding, "_run_owned_refresh", fake_run_old)
+    harness_onboarding._refresh_onboarded_overlays(
+        root, local_promoted_folder=None, anchors={"harness": anchor},
+    )
+    assert len(calls_old) == 1
+    assert "--include-user-settings" not in calls_old[0]
+    assert "--checkout" in calls_old[0] and str(anchor) in calls_old[0]
+
+    # Newer agent-worktrees runtime declaring refresh-promoted-overlays-v1.json passes the flag in separate call.
+    slot_dir = launcher.parent
+    descriptor = (
+        slot_dir / ".venv" / "Lib" / "site-packages" / "agent_worktrees" / "refresh-promoted-overlays-v1.json"
+        if os.name == "nt"
+        else slot_dir / ".venv" / "lib" / "python3.12" / "site-packages" / "agent_worktrees" / "refresh-promoted-overlays-v1.json"
+    )
+    descriptor.parent.mkdir(parents=True, exist_ok=True)
+    descriptor.write_text(
+        json.dumps({
+            "contract": "agent-worktrees.refresh-promoted-overlays",
+            "version": 1,
+            "capabilities": ["include-user-settings"],
+            "legacy_default": "checkout-only",
+        }),
+        encoding="utf-8",
+    )
+    calls_new: list[list[str]] = []
+
+    def fake_run_new(argv: list[str], _env: dict[str, str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls_new.append(list(argv))
+        if "--include-user-settings" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps({
+                    "ok": True,
+                    "errors": [],
+                    "user_global_marketplace": {
+                        "action": "skipped_incompatible_installed_plugins",
+                        "incompatible_plugins": ["agent-bridge"],
+                    },
+                }),
+                "",
+            )
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    monkeypatch.setattr(harness_onboarding, "_run_owned_refresh", fake_run_new)
+    harness_onboarding._refresh_onboarded_overlays(
+        root, local_promoted_folder=None, anchors={"harness": anchor},
+    )
+    assert len(calls_new) == 2
+    assert "--include-user-settings" not in calls_new[0]
+    assert "--checkout" in calls_new[0] and str(anchor) in calls_new[0]
+    assert "--include-user-settings" in calls_new[1]
+    assert "--checkout" not in calls_new[1]
+    assert "--no-anchors" in calls_new[1] and "--no-worktrees" in calls_new[1]
+    warn_err = capsys.readouterr().err
+    assert "agent-bridge" in warn_err
+    assert "agent-worktrees refresh-promoted-overlays --include-user-settings" in warn_err
+
+    # Published ~/.local/bin/agent-worktrees front-door fallback resolves capability from current-version slot.
+    if os.name != "nt":
+        (slot_dir / "agent-worktrees.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (root / "apps" / "agent-worktrees" / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    published = home / ".local" / "bin" / ("agent-worktrees.ps1" if os.name == "nt" else "agent-worktrees")
+    published.parent.mkdir(parents=True, exist_ok=True)
+    published.write_text(
+        f"$root = '{root / 'apps' / 'agent-worktrees'}'\n$v = Get-Content (Join-Path $root 'current-version')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(migration_services, "side_launcher", lambda _h, _app, _side: (published, False))
+    calls_pub: list[list[str]] = []
+
+    def fake_run_pub(argv: list[str], _env: dict[str, str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls_pub.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    monkeypatch.setattr(harness_onboarding, "_run_owned_refresh", fake_run_pub)
+    harness_onboarding._refresh_onboarded_overlays(
+        root, local_promoted_folder=None, anchors={"harness": anchor},
+    )
+    assert len(calls_pub) == 2
+    assert "--include-user-settings" not in calls_pub[0]
+    assert "--checkout" in calls_pub[0] and str(anchor) in calls_pub[0]
+    assert "--include-user-settings" in calls_pub[1] and "--checkout" not in calls_pub[1]
+
+    # When published launcher pins an older slot (0.9.0, no descriptor) while a newer slot (1.0.0)
+    # IS installed with the descriptor, onboarding must NOT pass --include-user-settings.
+    older_slot = root / "apps" / "agent-worktrees" / "versions" / "0.9.0"
+    (older_slot / ".venv").mkdir(parents=True, exist_ok=True)
+    published.write_text(f"& '{older_slot / 'agent-worktrees.ps1'}' @args\n", encoding="utf-8")
+    calls_pinned_old: list[list[str]] = []
+
+    def fake_run_pinned_old(argv: list[str], _env: dict[str, str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls_pinned_old.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    monkeypatch.setattr(harness_onboarding, "_run_owned_refresh", fake_run_pinned_old)
+    harness_onboarding._refresh_onboarded_overlays(
+        root, local_promoted_folder=None, anchors={"harness": anchor},
+    )
+    assert len(calls_pinned_old) == 1
+    assert "--include-user-settings" not in calls_pinned_old[0]
+    assert "--checkout" in calls_pinned_old[0] and str(anchor) in calls_pinned_old[0]
+
+    # Real generated POSIX launcher (with `[ -n "$root" ] || root=...`) AND ~/.local/lib present
+    # (no pyvenv.cfg) still resolves the actual slot, pins its executable, and runs separate profile reconciliation.
+    (home / ".local" / "lib").mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        posix_slot_exec = slot_dir / "agent-worktrees.sh"
+        posix_slot_exec.write_text("#!/bin/sh\n", encoding="utf-8")
+    import importlib.util
+
+    binstubs_path = Path(__file__).resolve().parents[2] / "libs" / "installer-engine" / "runtime_application_binstubs.py"
+    spec = importlib.util.spec_from_file_location("_test_binstubs", binstubs_path)
+    assert spec is not None and spec.loader is not None
+    binstubs_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(binstubs_mod)
+    posix_text = binstubs_mod.global_binstubs(
+        "agent-worktrees",
+        "AGENT_WORKTREES_ROOT",
+        ".agent-worktrees",
+        root=root / "apps" / "agent-worktrees",
+    )["agent-worktrees"]
+    published_posix = home / ".local" / "bin" / "agent-worktrees"
+    published_posix.write_text(posix_text, encoding="utf-8")
+    monkeypatch.setattr(migration_services, "side_launcher", lambda _h, _app, _side: (published_posix, False))
+    calls_posix: list[list[str]] = []
+
+    def fake_run_posix(argv: list[str], _env: dict[str, str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls_posix.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    monkeypatch.setattr(harness_onboarding, "_run_owned_refresh", fake_run_posix)
+    harness_onboarding._refresh_onboarded_overlays(
+        root, local_promoted_folder=None, anchors={"harness": anchor},
+    )
+    assert len(calls_posix) == 2
+    assert "--include-user-settings" not in calls_posix[0]
+    assert "--checkout" in calls_posix[0] and str(anchor) in calls_posix[0]
+    assert "--include-user-settings" in calls_posix[1] and "--checkout" not in calls_posix[1]
+    # Verify onboarding invoked the pinned slot executable directly (not the unpinned ~/.local/bin front door).
+    assert any("versions" in part and "1.0.0" in part for part in calls_posix[1]), calls_posix[1]
+
+    # Non-default --root stays checkout-only (must NOT pass --include-user-settings).
+    non_default_root = tmp_path / "alt-home" / ".copilot-extensions"
+    non_default_root.mkdir(parents=True)
+    calls_non_default: list[list[str]] = []
+
+    def fake_run_non_default(argv: list[str], _env: dict[str, str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls_non_default.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    monkeypatch.setattr(harness_onboarding, "_run_owned_refresh", fake_run_non_default)
+    harness_onboarding._refresh_onboarded_overlays(
+        non_default_root, local_promoted_folder=None, anchors={"harness": anchor},
+    )
+    assert len(calls_non_default) == 1
+    assert "--include-user-settings" not in calls_non_default[0]
+
+
+def test_onboarding_overlay_refresh_real_process_boundary_mixed_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real subprocess boundary (no subprocess.run mock): a prior checkout-only launcher
+    rejecting --include-user-settings refreshes the checkout without touching user settings,
+    while a current launcher running the real agent_worktrees CLI refreshes both."""
+    import sys
+
+    from worktree_manager import harness_onboarding
+
+    repo_root = Path(__file__).resolve().parents[2]
+    home = tmp_path / "home"
+    root = home / ".copilot-extensions"
+    main_mp = root / "main-marketplace"
+    (main_mp / ".github" / "plugin").mkdir(parents=True)
+    (main_mp / "plugins" / "agent-worktrees").mkdir(parents=True)
+    (main_mp / "plugins" / "agent-worktrees" / "plugin.json").write_text(
+        json.dumps({"name": "agent-worktrees", "version": "1.0.0"}), encoding="utf-8",
+    )
+    (main_mp / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({
+            "name": "copilot-extensions",
+            "plugins": [{"name": "agent-worktrees", "source": "./plugins/agent-worktrees"}],
+        }),
+        encoding="utf-8",
+    )
+    (main_mp / ".github" / "release-pipeline-state.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.release-pipeline-state",
+            "version": 1,
+            "last_promotion": {"dev_head": "a" * 40},
+        }),
+        encoding="utf-8",
+    )
+    (root / "install-footprint").write_text("new\n", encoding="utf-8")
+    (root / "main-marketplace-state.json").write_text(
+        json.dumps({"source_repo": "ThomasMichon/copilot-extensions"}), encoding="utf-8",
+    )
+
+    copilot_home = home / ".copilot"
+    copilot_home.mkdir(parents=True)
+    user_settings = copilot_home / "settings.json"
+    prior_upstream = {"source": {"source": "github", "repo": "ThomasMichon/copilot-extensions"}}
+    user_settings.write_text(
+        json.dumps({"extraKnownMarketplaces": {"copilot-extensions": prior_upstream}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    initial_user_bytes = user_settings.read_bytes()
+
+    anchor = tmp_path / "anchor-repo"
+    anchor.mkdir()
+    subprocess.run(
+        ["git", "init", "-q", str(anchor)],
+        check=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("COPILOT_HOME", str(copilot_home))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+
+    app_root = root / "apps" / "agent-worktrees"
+
+    def _write_slot_launcher(slot: Path, py_script: Path) -> None:
+        if os.name == "nt":
+            launcher = slot / "agent-worktrees.ps1"
+            launcher.write_text(
+                f"& '{sys.executable}' -B '{py_script}' @args\nexit $LASTEXITCODE\n",
+                encoding="utf-8",
+            )
+        else:
+            launcher = slot / "agent-worktrees"
+            launcher.write_text(
+                f"#!/bin/sh\nexec '{sys.executable}' -B '{py_script}' \"$@\"\n",
+                encoding="utf-8",
+            )
+            launcher.chmod(0o755)
+
+    # 1. Prior checkout-only launcher (slot 0.9.0, NO capability descriptor):
+    #    real argparse parser rejects --include-user-settings with exit 2.
+    old_slot = app_root / "versions" / "0.9.0"
+    (old_slot / ".venv").mkdir(parents=True)
+    old_py = old_slot / "old_cli.py"
+    old_py.write_text(
+        "import argparse, json, sys\n"
+        "from pathlib import Path\n"
+        "parser = argparse.ArgumentParser()\n"
+        "sub = parser.add_subparsers(dest='cmd', required=True)\n"
+        "p = sub.add_parser('refresh-promoted-overlays')\n"
+        "p.add_argument('--json', action='store_true')\n"
+        "p.add_argument('--checkout', action='append', default=[])\n"
+        "args = parser.parse_args()\n"
+        "for co in args.checkout:\n"
+        "    out = Path(co) / '.github' / 'copilot' / 'settings.local.json'\n"
+        "    out.parent.mkdir(parents=True, exist_ok=True)\n"
+        f"    out.write_text(json.dumps({{'extraKnownMarketplaces': {{'copilot-extensions': {{'source': {{'source': 'directory', 'path': {main_mp.as_posix()!r}}}}}}}}}), encoding='utf-8')\n"
+        "print(json.dumps({'processed': len(args.checkout), 'errors': []}))\n",
+        encoding="utf-8",
+    )
+    _write_slot_launcher(old_slot, old_py)
+    (app_root / "current-version").write_text("0.9.0\n", encoding="utf-8")
+
+    harness_onboarding._refresh_onboarded_overlays(
+        root, local_promoted_folder=None, anchors={"anchor": anchor},
+    )
+    checkout_overlay = anchor / ".github" / "copilot" / "settings.local.json"
+    assert checkout_overlay.is_file()
+    assert Path(
+        json.loads(checkout_overlay.read_text(encoding="utf-8"))[
+            "extraKnownMarketplaces"
+        ]["copilot-extensions"]["source"]["path"]
+    ).resolve() == main_mp.resolve()
+    assert user_settings.read_bytes() == initial_user_bytes
+    assert not (root / "agent-worktrees" / "promoted-user-marketplace.json").exists()
+
+    # 2a. Current agent-worktrees launcher (slot 0.10.0, REAL shipped capability descriptor +
+    #     REAL agent_worktrees CLI) WITHOUT a rollback-capable Manager slot installed:
+    #     refreshes the checkout overlay, and the real CLI skips user settings because Manager lacks rollback.
+    checkout_overlay.unlink()
+    new_slot = app_root / "versions" / "0.10.0"
+    site_pkg = (
+        new_slot / ".venv" / "Lib" / "site-packages" / "agent_worktrees"
+        if os.name == "nt"
+        else new_slot / ".venv" / "lib" / "python3.12" / "site-packages" / "agent_worktrees"
+    )
+    site_pkg.mkdir(parents=True)
+    real_descriptor = repo_root / "plugins" / "agent-worktrees" / "src" / "agent_worktrees" / "refresh-promoted-overlays-v1.json"
+    (site_pkg / "refresh-promoted-overlays-v1.json").write_bytes(real_descriptor.read_bytes())
+
+    extra_paths = [
+        str(repo_root / "plugins" / "agent-worktrees" / "src"),
+        *(str(p) for p in sorted((repo_root / "libs").glob("*/src"))),
+    ]
+    new_py = new_slot / "real_cli.py"
+    new_py.write_text(
+        "import argparse, sys\n"
+        f"for p in {extra_paths!r}:\n"
+        "    if p not in sys.path: sys.path.insert(0, p)\n"
+        "from agent_worktrees import promoted_footprint_overlay as pfo\n"
+        "parser = argparse.ArgumentParser()\n"
+        "sub = parser.add_subparsers(dest='cmd', required=True)\n"
+        "pfo.add_parsers(sub)\n"
+        "args = parser.parse_args()\n"
+        "raise SystemExit(pfo.cmd_refresh_promoted_overlays(args))\n",
+        encoding="utf-8",
+    )
+    _write_slot_launcher(new_slot, new_py)
+    (app_root / "current-version").write_text("0.10.0\n", encoding="utf-8")
+
+    harness_onboarding._refresh_onboarded_overlays(
+        root, local_promoted_folder=None, anchors={"anchor": anchor},
+    )
+    assert checkout_overlay.is_file()
+    assert user_settings.read_bytes() == initial_user_bytes
+    assert not (root / "agent-worktrees" / "promoted-user-marketplace.json").exists()
+
+    # 2b. Supported pairing: install current Manager slot with the REAL shipped rollback descriptor
+    #     (`user-marketplace-rollback-v1.json`). Real CLI now refreshes BOTH checkout and user settings.
+    checkout_overlay.unlink()
+    wm_root = root / "apps" / "worktree-manager"
+    wm_slot = wm_root / "versions" / "1.0.0"
+    wm_data = (
+        wm_slot / ".venv" / "Lib" / "site-packages" / "worktree_manager" / "data"
+        if os.name == "nt"
+        else wm_slot / ".venv" / "lib" / "python3.12" / "site-packages" / "worktree_manager" / "data"
+    )
+    wm_data.mkdir(parents=True)
+    real_wm_desc = repo_root / "worktree-manager" / "src" / "worktree_manager" / "data" / "user-marketplace-rollback-v1.json"
+    (wm_data / "user-marketplace-rollback-v1.json").write_bytes(real_wm_desc.read_bytes())
+    (wm_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+
+    harness_onboarding._refresh_onboarded_overlays(
+        root, local_promoted_folder=None, anchors={"anchor": anchor},
+    )
+    assert checkout_overlay.is_file()
+    assert Path(
+        json.loads(checkout_overlay.read_text(encoding="utf-8"))[
+            "extraKnownMarketplaces"
+        ]["copilot-extensions"]["source"]["path"]
+    ).resolve() == main_mp.resolve()
+    assert Path(
+        json.loads(user_settings.read_text(encoding="utf-8"))[
+            "extraKnownMarketplaces"
+        ]["copilot-extensions"]["source"]["path"]
+    ).resolve() == main_mp.resolve()
+    assert (root / "agent-worktrees" / "promoted-user-marketplace.json").is_file()
+
+
+def test_update_orchestration_distinguishes_standing_main_handoff_from_temporary_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Standing Manager update sets COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF=1 alongside the
+    main-marketplace pin; temporary local promotion or caller override strips the handoff marker."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from worktree_manager import (
+        engine_client as ec,
+        manager_update_check,
+        runtime_source_update,
+        update_orchestration,
+    )
+
+    home = tmp_path / "home"
+    main_mp = home / ".copilot-extensions" / "main-marketplace"
+    temp_fp = tmp_path / "temp-fp"
+    main_mp.mkdir(parents=True)
+    temp_fp.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF", raising=False)
+    monkeypatch.setattr(update_orchestration, "preflight_runtime_source", lambda *_a, **_kw: True)
+    monkeypatch.setattr(manager_update_check, "invalidate", lambda: None)
+
+    captured_envs: list[dict[str, str]] = []
+
+    def fake_engine(_proj: Any, _argv: Any, **kw: Any) -> int:
+        captured_envs.append(dict(kw.get("environment") or {}))
+        return 0
+
+    monkeypatch.setattr(ec, "run_engine_passthrough", fake_engine)
+    run_obj = SimpleNamespace(
+        child_environment=lambda env: dict(env or {}),
+        self_update_phase=lambda: nullcontext(),
+        say=lambda *_a, **_kw: None,
+        record_self_update=lambda *_a, **_kw: None,
+        record_engine_error=lambda *_a, **_kw: None,
+    )
+
+    # 1. Standing main-marketplace mirror handoff sets both OVERRIDE_ENV and STANDING_MAIN_HANDOFF=1.
+    monkeypatch.setattr(
+        runtime_source_update, "prepare_suite",
+        lambda *_a, **_kw: runtime_source_update.PreparedSuite(
+            arguments=[], payload_marketplace=main_mp,
+        ),
+    )
+    assert update_orchestration.run_update_steps([], run_obj, version="1.0.0", fresh_manager=True) == 0  # type: ignore[arg-type]
+    assert captured_envs[-1]["COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"] == str(main_mp)
+    assert captured_envs[-1].get("COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF") == "1"
+
+    # 2. Temporary promoted_footprint strips STANDING_MAIN_HANDOFF even if inherited.
+    monkeypatch.setenv("COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF", "1")
+    monkeypatch.setattr(
+        runtime_source_update, "prepare_suite",
+        lambda *_a, **_kw: runtime_source_update.PreparedSuite(
+            arguments=[], promoted_footprint=temp_fp,
+        ),
+    )
+    assert update_orchestration.run_update_steps([], run_obj, version="1.0.0", fresh_manager=True) == 0  # type: ignore[arg-type]
+    assert captured_envs[-1]["COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"] == str(temp_fp)
+    assert "COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF" not in captured_envs[-1]
 
 
 def test_dispatch_and_index_retained_service_shims_move_interpreter_and_state_roots_with_rollback(

@@ -60,17 +60,33 @@ def positive_seconds(raw: str) -> float:
     return value
 
 
+_STARTUP_FLAGS = ("--startup-communication-timeout", "--startup-process-timeout")
+
+
+def _flag_subject(observation: StartupObservation) -> tuple[str, str]:
+    flags = observation.flags or _STARTUP_FLAGS
+    if len(flags) == 1:
+        return flags[0], "requires"
+    return " and ".join(flags), "require"
+
+
 def validate_options(args: Any) -> None:
-    if current() is None:
+    observation = current()
+    if observation is None:
         return
     if any(getattr(args, name, None) for name in (
         "force", "queue", "native_invocation_file", "plugin_context_stdin",
         "expected_native_session_id",
     )):
         from .send_outcome import SendRefused
+        names, verb = _flag_subject(observation)
         raise SendRefused(
             "refused_invalid", reason="startup_options", retryable=False,
-            target=args.target, error="startup observation requires an existing ordinary session",
+            target=args.target,
+            error=(
+                f"{names} {verb} an existing ordinary hosted session and cannot be "
+                "combined with --force, --queue, or native-bound send options"
+            ),
         )
 
 
@@ -96,20 +112,33 @@ def ready() -> None:
 
 
 def refuse_missing(target: str) -> None:
-    if current() is not None:
+    observation = current()
+    if observation is not None:
         from .send_outcome import SendRefused
+        names, verb = _flag_subject(observation)
         raise SendRefused(
             "refused_unavailable", reason="not_found", retryable=False,
-            target=target, error="startup observation cannot replace a missing ordinary session",
+            target=target,
+            error=(
+                f"{names} {verb} an existing ordinary hosted session ID; "
+                f"{target!r} did not match an existing session "
+                "(pass an existing session ID or omit startup observation flags)"
+            ),
         )
 
 
 def refuse_live_target(live: object, address: object, target: str) -> None:
-    if current() is not None and (live or address is not None):
+    observation = current()
+    if observation is not None and (live or address is not None):
         from .send_outcome import SendRefused
+        names, verb = _flag_subject(observation)
         raise SendRefused(
             "refused_invalid", reason="startup_target", retryable=False,
-            target=target, error="startup observation requires an existing ordinary hosted session",
+            target=target,
+            error=(
+                f"{names} {verb} an existing ordinary hosted session ID, "
+                "not a live peer session"
+            ),
         )
 
 
@@ -129,10 +158,13 @@ def _safe_label(value: object) -> str:
 
 
 class StartupObservation:
-    def __init__(self, policy: StartupTimeouts) -> None:
+    def __init__(
+        self, policy: StartupTimeouts, *, flags: tuple[str, ...] = _STARTUP_FLAGS,
+    ) -> None:
         self.clock = StartupClock(policy)
         self.phase = "bridge-connect"
         self.caller_id = "startup-observer:" + uuid.uuid4().hex
+        self.flags = flags or _STARTUP_FLAGS
         self._output_lock = threading.Lock()
 
     def report(self, event: str = "progress", **fields: Any) -> None:
@@ -356,7 +388,15 @@ def observing_send(args: Any) -> Iterator[None]:
         communication=defaults.communication if communication is None else communication,
         process=defaults.process if process is None else process,
     )
-    observation = StartupObservation(policy)
+    flags = tuple(
+        flag
+        for attr, flag in (
+            ("startup_communication_timeout", "--startup-communication-timeout"),
+            ("startup_process_timeout", "--startup-process-timeout"),
+        )
+        if getattr(args, attr, None) is not None
+    )
+    observation = StartupObservation(policy, flags=flags or _STARTUP_FLAGS)
     token = _active.set(observation)
     try:
         observation.report()

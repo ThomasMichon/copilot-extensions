@@ -380,6 +380,30 @@ def test_transient_restoration_reuses_original_snapshot_without_reinstall(
     assert waits == ([] if unchanged else [1.0])
 
 
+def test_jsonc_header_preserves_unicode_line_separators_inside_comment_banner(
+    tmp_path: Path,
+) -> None:
+    home = _write_state(tmp_path, True, inventory_enabled=True)
+    settings_path = home / "settings.json"
+    banner = "// operator \u2028 header \u2029 banner\n"
+    settings_path.write_text(
+        banner + json.dumps({"enabledPlugins": {IDENTITY: True}}) + "\n",
+        encoding="utf-8",
+    )
+
+    header, doc = read_json_object(settings_path, jsonc_header=True)
+    assert header == banner
+    assert doc["enabledPlugins"][IDENTITY] is True
+
+    snap = capture(IDENTITY, home)
+    remove_user_activation(IDENTITY, home, apply=True)
+    assert settings_path.read_text(encoding="utf-8").startswith(banner)
+    restore(snap, home)
+    assert settings_path.read_text(encoding="utf-8").startswith(banner)
+    assert inspect_plugin_state(IDENTITY, home)["userActivation"] == "true"
+
+
+
 @pytest.mark.parametrize("code,attempts", [(32, 2), (33, 2), (5, 1), (13, 1)])
 def test_restoration_contention_is_bounded_and_permission_is_terminal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, attempts: int,
@@ -495,6 +519,135 @@ def test_native_install_restores_after_a_transient_lock_without_replay(
     assert observed["inventoryEnabled"] is False
     assert observed["installed"] is True
     assert (home / "settings.json").exists() is (not fresh)
+
+
+def test_restore_acquires_settings_lock_for_any_write_and_leaves_noops_lock_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+
+    home = _write_state(tmp_path, True, inventory_enabled=True)
+    config_path = home / "config.json"
+    header, config_doc = read_json_object(config_path, jsonc_header=True)
+    config_doc["installedPlugins"].append({"name": "other@m", "version": "1.0.0", "enabled": True})
+    write_json_object_atomic(config_path, config_doc, header)
+    snap = capture(IDENTITY, home)
+
+    held = [False]
+    lock_calls = [0]
+    config_saw_lock: list[bool] = []
+    orig_lock = state.settings_mutation_lock
+    orig_restore_config = state._restore_config
+
+    @contextmanager
+    def tracking_lock(sp: Path, *, timeout: float = 5.0) -> Iterator[None]:
+        lock_calls[0] += 1
+        with orig_lock(sp, timeout=timeout):
+            held[0] = True
+            try:
+                yield
+            finally:
+                held[0] = False
+
+    def tracking_restore_config(s: Any, h: Path) -> None:
+        config_saw_lock.append(held[0])
+        orig_restore_config(s, h)
+
+    monkeypatch.setattr(state, "settings_mutation_lock", tracking_lock)
+    monkeypatch.setattr(state, "_restore_config", tracking_restore_config)
+
+    # 1. When settings.json needs a write, _restore_config runs under settings_mutation_lock.
+    (home / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {IDENTITY: False}}), encoding="utf-8",
+    )
+    restore(snap, home)
+    assert lock_calls[0] == 1
+    assert config_saw_lock == [True]
+
+    # 2. When settings.json already matches but config.json needs a write, restore STILL acquires
+    #    settings_mutation_lock and re-reads config.json inside the lock so a concurrent removal
+    #    of another plugin is preserved.
+    lock_calls[0] = 0
+    config_saw_lock.clear()
+    cfg_hdr, cfg = read_json_object(config_path, jsonc_header=True)
+    cfg["installedPlugins"][0]["enabled"] = False
+    write_json_object_atomic(config_path, cfg, cfg_hdr)
+
+    @contextmanager
+    def concurrent_remove_before_lock(sp: Path, *, timeout: float = 5.0) -> Iterator[None]:
+        lock_calls[0] += 1
+        # Simulate another plugin's removal landing right before restore enters the lock.
+        doc_hdr, doc = read_json_object(config_path, jsonc_header=True)
+        doc["installedPlugins"][1]["enabled"] = False
+        write_json_object_atomic(config_path, doc, doc_hdr)
+        with orig_lock(sp, timeout=timeout):
+            held[0] = True
+            try:
+                yield
+            finally:
+                held[0] = False
+
+    monkeypatch.setattr(state, "settings_mutation_lock", concurrent_remove_before_lock)
+    restore(snap, home)
+    assert lock_calls[0] == 1
+    assert config_saw_lock == [True]
+    _, final_doc = read_json_object(config_path, jsonc_header=True)
+    final_cfg = final_doc["installedPlugins"]
+    assert final_cfg[0]["enabled"] is True
+    assert final_cfg[1]["enabled"] is False
+
+    # 3. True no-op (neither settings.json nor config.json needs a write) stays lock-free.
+    monkeypatch.setattr(state, "settings_mutation_lock", tracking_lock)
+    (home / "settings.json.lock").unlink(missing_ok=True)
+    lock_calls[0] = 0
+    config_saw_lock.clear()
+    restore(snap, home)
+    assert lock_calls[0] == 0
+    assert config_saw_lock == []
+    assert not (home / "settings.json.lock").exists()
+
+    # 4. If a failed native update modified settings.json AND left config.json unreadable,
+    #    restore() restores settings.json first before failing on config.json.
+    (home / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {IDENTITY: False}}), encoding="utf-8",
+    )
+    config_path.write_text("{corrupt-json", encoding="utf-8")
+    with pytest.raises(PluginStateError):
+        restore(snap, home)
+    restored_settings = json.loads((home / "settings.json").read_text(encoding="utf-8"))
+    assert restored_settings["enabledPlugins"][IDENTITY] is True
+
+
+def test_remove_user_activation_locks_for_config_write_and_leaves_noops_lock_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+
+    home = _write_state(tmp_path, ..., inventory_enabled=True)
+    lock_calls = [0]
+    orig_lock = state.settings_mutation_lock
+
+    @contextmanager
+    def counting_lock(sp: Path, *, timeout: float = 5.0) -> Iterator[None]:
+        lock_calls[0] += 1
+        with orig_lock(sp, timeout=timeout):
+            yield
+
+    monkeypatch.setattr(state, "settings_mutation_lock", counting_lock)
+    # Config-only write (enabled=false) acquires settings_mutation_lock to serialize with restore().
+    res = remove_user_activation(IDENTITY, home, apply=True)
+    assert res["changed"] is True
+    assert lock_calls[0] == 1
+    # Second call is a complete no-op -> lock-free and never creates settings.json.lock.
+    (home / "settings.json.lock").unlink(missing_ok=True)
+    lock_calls[0] = 0
+    res2 = remove_user_activation(IDENTITY, home, apply=True)
+    assert res2["changed"] is False
+    assert res2["mode"] == "apply"
+    assert lock_calls[0] == 0
+    assert not (home / "settings.json.lock").exists()
 
 
 @pytest.mark.parametrize(
