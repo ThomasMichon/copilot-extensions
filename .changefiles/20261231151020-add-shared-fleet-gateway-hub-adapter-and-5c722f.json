@@ -1,0 +1,9 @@
+{
+  "comment": "Add shared Fleet Gateway Hub adapter and machine-key-v1 spoke/caller federation clients",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
