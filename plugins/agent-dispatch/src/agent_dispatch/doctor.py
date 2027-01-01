@@ -270,6 +270,29 @@ def _reservation_session_liveness(
     return None
 
 
+def _default_local_machine() -> str | None:
+    from .remote_dispatch import local_machine
+
+    return local_machine()
+
+
+def _reservation_is_remote(
+    reservation: dict[str, Any], local_host: str | None,
+) -> bool:
+    """Return True when recorded creating/execution hosts disagree with ``local_host``."""
+    recorded = [
+        host.strip().casefold()
+        for field in ("execution_machine", "creating_host")
+        if isinstance((host := reservation.get(field)), str) and host.strip()
+    ]
+    if not recorded:
+        return False
+    if not isinstance(local_host, str) or not local_host.strip():
+        return True
+    normalized_local = local_host.strip().casefold()
+    return any(host != normalized_local for host in recorded)
+
+
 def resolve_worktree(
     worktree_id: str, *, project: str | None = None, timeout: float = 15.0,
 ) -> dict[str, Any] | None:
@@ -280,7 +303,9 @@ def resolve_worktree(
     An empty/absent record (agent-worktrees no longer tracks this worktree at
     all) reports back as ``{"status": "absent"}``, itself a confirmed-gone
     signal (see :data:`GONE_STATUSES`). Passing ``project`` scopes the lookup
-    so ``agent-dispatch doctor`` works accurately outside a repository CWD.
+    so ``agent-dispatch doctor`` works accurately outside a repository CWD,
+    and ``--include-other-platforms`` prevents a live worktree on another
+    local platform from being misclassified as absent.
     """
     prefix = agent_worktrees_launch_prefix()
     if prefix is None:
@@ -288,7 +313,10 @@ def resolve_worktree(
     argv = [*prefix]
     if isinstance(project, str) and project:
         argv.extend(["--project", project])
-    argv.extend(["list", "--json", "--all", "--worktree-id", worktree_id])
+    argv.extend([
+        "list", "--json", "--all", "--include-other-platforms",
+        "--worktree-id", worktree_id,
+    ])
     try:
         result = subprocess.run(  # noqa: S603 -- fixed argv, launcher resolved locally
             argv,
@@ -319,6 +347,7 @@ def diagnose(
     reservations: list[dict[str, Any]] | None = None,
     local_session_verdict: Callable[[str], str] = _default_local_session_verdict,
     fleet_session_verdict: Callable[[str, str], str] = _default_fleet_session_verdict,
+    local_machine: str | None = None,
 ) -> Diagnosis:
     """Diagnose one held/suspended task dict (as returned by ``list``/``show``).
 
@@ -391,19 +420,23 @@ def diagnose(
         )
 
     if worktree_id:
-        project = reservation.get("allocation_project")
-        if resolve is resolve_worktree and isinstance(project, str) and project:
-            wt = resolve_worktree(worktree_id, project=project)
-        else:
-            wt = resolve(worktree_id)
-        if wt is not None:
-            wt_status = wt.get("status")
-            if wt_status in GONE_STATUSES:
-                return result(
-                    REPAIRABLE_VERDICT,
-                    f"worktree {worktree_id!r} is {wt_status} -- this task can never "
-                    "resume there; safe to unbind and re-queue",
-                )
+        resolved_host = (
+            local_machine if local_machine is not None else _default_local_machine()
+        )
+        if not _reservation_is_remote(reservation, resolved_host):
+            project = reservation.get("allocation_project")
+            if resolve is resolve_worktree and isinstance(project, str) and project:
+                wt = resolve_worktree(worktree_id, project=project)
+            else:
+                wt = resolve(worktree_id)
+            if wt is not None:
+                wt_status = wt.get("status")
+                if wt_status in GONE_STATUSES:
+                    return result(
+                        REPAIRABLE_VERDICT,
+                        f"worktree {worktree_id!r} is {wt_status} -- this task can never "
+                        "resume there; safe to unbind and re-queue",
+                    )
 
     if reservation.get("state") == SpawnState.RELEASING and not reservation.get("session_handle"):
         updated_at = reservation.get("updated_at")
@@ -675,3 +708,58 @@ def find_stuck_queued_reservations(
             continue
         diagnoses.append(diagnose(task))
     return diagnoses
+
+
+def find_stranded_releasing_reservations(
+    client: DispatchClient,
+    *,
+    repo: str | None = None,
+    label: str | None = None,
+    limit: int = 200,
+    check_live_sessions: bool = False,
+    stale_lease_seconds: float = DEFAULT_STALE_LEASE_GRACE_SECONDS,
+    repair_orphaned: bool = False,
+) -> dict[str, Any]:
+    """Find ``queued`` tasks whose latest spawn reservation is ``RELEASING``
+    and run them through :func:`diagnose_many` (with optional repair) as an
+    independently bounded sweep that never competes with ``EXAMINED_STATUSES``."""
+    matched: list[dict[str, Any]] = []
+    reservations = client.list_reservations(
+        state=SpawnState.RELEASING,
+        repo=repo,
+        label=label,
+        task_status="queued",
+        latest_only=True,
+        limit=limit,
+    )
+    for res in reservations:
+        task_id = res.get("task_id")
+        if not task_id:
+            continue
+        try:
+            task = client.get(task_id)
+        except DispatchError as exc:
+            if exc.status_code != 404:
+                raise
+            log.debug(
+                "find_stranded_releasing_reservations: task %s no longer exists; skipping",
+                task_id,
+            )
+            continue
+        if task.get("status") != "queued":
+            continue
+        current = task.get("spawn_reservation") or {}
+        if current.get("key") != res.get("key"):
+            continue
+        if current.get("state") != SpawnState.RELEASING:
+            continue
+        matched.append(task)
+    if not matched:
+        return {"examined": 0, "diagnoses": [], **({"repaired": []} if repair_orphaned else {})}
+    return diagnose_many(
+        client,
+        matched,
+        check_live_sessions=check_live_sessions,
+        stale_lease_seconds=stale_lease_seconds,
+        repair_orphaned=repair_orphaned,
+    )

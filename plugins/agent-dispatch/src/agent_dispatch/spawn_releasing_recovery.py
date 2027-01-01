@@ -6,9 +6,11 @@ import logging
 import time
 from typing import Any
 
+import httpx
+
 from .client import DispatchError
 from .ordinary_native_bindings import RESERVATION_NATIVE_IDENTITY_PROTOCOL
-from .queue_records import SpawnState, Status
+from .queue_records import SpawnState, Status, TaskError
 
 log = logging.getLogger("agent-dispatch.supervisor")
 
@@ -154,17 +156,22 @@ def recover_stranded_releasing_reservations(
         key = str(res.get("key") or "")
         if key:
             candidates[key] = res
-    if getattr(supervisor, "labels", None):
-        list_safe = getattr(supervisor, "_list_reservations_safe", None)
-        if callable(list_safe):
-            for res in list_safe(
+    if getattr(supervisor, "labels", None) or getattr(supervisor, "_configured_pool_mode", False):
+        concluded_statuses = ",".join(sorted(Status.CONCLUDED))
+        try:
+            concluded_rows = supervisor.client.list_reservations(
                 state=SpawnState.RELEASING,
                 repo=getattr(supervisor, "repo", None),
-                limit=10000,
-            ):
-                key = str(res.get("key") or "")
-                if key and key not in candidates:
-                    candidates[key] = res
+                task_status=concluded_statuses,
+                limit=200,
+            )
+        except (DispatchError, httpx.TransportError, TypeError) as exc:
+            log.warning("concluded releasing reservation scan failed: %s", exc)
+            concluded_rows = []
+        for res in concluded_rows:
+            key = str(res.get("key") or "")
+            if key and key not in candidates:
+                candidates[key] = res
     for key, res in candidates.items():
         if res.get("session_handle"):
             continue  # a real handle exists -- the liveness-checked path owns this
@@ -212,23 +219,16 @@ def recover_stranded_releasing_reservations(
                     f"created worktree {current.get('worktree')!r} positively "
                     "confirmed absent on creating host"
                 )
-                if (
-                    current.get("startup_complete") is not True
-                    and current.get("startup_fenced") is not True
-                ):
-                    supervisor.client.request_spawn_release(
-                        key,
-                        detail=detail,
-                        worktree=current.get("worktree"),
-                        finished_startup_revision=current.get("startup_revision"),
-                    )
                 supervisor.client.retire_spawn(
                     key,
                     exact_absence=True,
                     detail=detail,
                     conclusion_state="skipped",
+                    expected_worktree=current.get("worktree"),
+                    expected_startup_revision=current.get("startup_revision"),
+                    require_no_native=True,
                 )
-            except DispatchError:
+            except (DispatchError, TaskError):
                 log.exception(
                     "failed to auto-recover confirmed-absent pool releasing reservation %s",
                     key,

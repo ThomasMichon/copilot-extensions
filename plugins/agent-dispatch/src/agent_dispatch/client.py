@@ -761,16 +761,26 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
         detail: str | None = None,
         conclusion_state: str | None = None,
         conclusion_detail: str | None = None,
+        expected_worktree: str | None = None,
+        expected_startup_revision: int | None = None,
+        require_no_native: bool = False,
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "exact_absence": exact_absence,
+            "detail": detail,
+            "conclusion_state": conclusion_state,
+            "conclusion_detail": conclusion_detail,
+        }
+        if expected_worktree is not None:
+            payload["expected_worktree"] = expected_worktree
+        if expected_startup_revision is not None:
+            payload["expected_startup_revision"] = expected_startup_revision
+        if require_no_native:
+            payload["require_no_native"] = True
         return cast(dict[str, Any], self._unwrap(
             self._http.post(
                 f"/spawn-reservations/{key}/retire",
-                json={
-                    "exact_absence": exact_absence,
-                    "detail": detail,
-                    "conclusion_state": conclusion_state,
-                    "conclusion_detail": conclusion_detail,
-                },
+                json=payload,
             )
         ))
 

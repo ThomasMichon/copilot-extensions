@@ -314,6 +314,20 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             if stuck_queued:
                 payload["examined"] += len(stuck_queued)
                 payload["diagnoses"].extend(d.as_dict() for d in stuck_queued)
+            releasing_queued = doctor.find_stranded_releasing_reservations(
+                c,
+                repo=repo,
+                label=args.label,
+                limit=args.limit,
+                check_live_sessions=args.check_live_sessions,
+                stale_lease_seconds=args.stale_lease_seconds,
+                repair_orphaned=args.repair,
+            )
+            if releasing_queued["examined"]:
+                payload["examined"] += releasing_queued["examined"]
+                payload["diagnoses"].extend(releasing_queued["diagnoses"])
+                if args.repair and releasing_queued.get("repaired"):
+                    payload.setdefault("repaired", []).extend(releasing_queued["repaired"])
         from . import doctor_deploy_lag
 
         payload["deploy_lag"] = doctor_deploy_lag.gather(c)
