@@ -463,4 +463,49 @@ def test_assembly_files_scandir_skips_generated_and_preserves_subproject_rules(
     ) == fingerprint.fingerprint_source([root / r for r in rels])
 
 
+def test_assembly_files_skips_vanished_pyc_before_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import versioned_runtime_identity as vri
+
+    root = tmp_path / "pkg"
+    root.mkdir()
+    (root / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (root / "mod.pyc").write_bytes(b"pyc")
+
+    class _VanishedPyc:
+        def __init__(self, inner: os.DirEntry[str]) -> None:
+            self._inner = inner
+            self.name = inner.name
+            self.path = inner.path
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            if self.name.endswith(".pyc"):
+                raise FileNotFoundError(self.path)
+            return self._inner.is_dir(follow_symlinks=follow_symlinks)
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            if self.name.endswith(".pyc"):
+                raise AssertionError("excluded .pyc must not be statted")
+            return self._inner.stat(follow_symlinks=follow_symlinks)
+
+    real_scandir = os.scandir
+
+    class _WrappedScan:
+        def __init__(self, path: Any) -> None:
+            self._ctx = real_scandir(path)
+
+        def __enter__(self) -> list[Any]:
+            return [_VanishedPyc(e) for e in self._ctx.__enter__()]
+
+        def __exit__(self, *exc: object) -> None:
+            self._ctx.__exit__(*exc)
+
+    monkeypatch.setattr(vri.os, "scandir", lambda path: _WrappedScan(path))
+    files = vri.assembly_files(root, native_path=fingerprint.native_path)
+    rels = [Path(fingerprint.normalize_windows_extended_path(str(p))).relative_to(root).as_posix() for p in files]
+    assert rels == ["mod.py"]
+
+
 

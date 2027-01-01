@@ -180,10 +180,12 @@ def _read_closed_wheel_identity(
     sfiles = engine._source_input_files(engine._package_roots(resolved, closed_wheels=True), closed_wheel_source=True)
     a_set, s_set = {Path(norm(str(p))) for p in afiles}, {Path(norm(str(p))) for p in sfiles}
     union = sorted(a_set | s_set)
-    if not a_set or not s_set:
-        return sources.read_source_identity(payload, version, plugin=component), None
-    common = Path(os.path.commonpath([str(p) for p in union]))
-    if Path(os.path.commonpath([str(p) for p in a_set])) != common or Path(os.path.commonpath([str(p) for p in s_set])) != common:
+    common = Path(os.path.commonpath([str(p) for p in union])) if a_set and s_set else None
+    if (
+        common is None
+        or Path(os.path.commonpath([str(p) for p in a_set])) != common
+        or Path(os.path.commonpath([str(p) for p in s_set])) != common
+    ):
         return sources.read_source_identity(payload, version, plugin=component), None
     ad, sd, a_n, s_n = hashlib.sha256(), hashlib.sha256(), 0, 0
 
@@ -252,6 +254,15 @@ def select_project(
     selected.composition
     selected.closed_wheel_source
     return selected
+
+
+_DEFAULT_SELECT_PROJECT = select_project
+
+
+def _select_with_fingerprint(snapshot: Path, component: str, capture: bool = True) -> ProjectSource:
+    if capture and select_project is _DEFAULT_SELECT_PROJECT:
+        return select_project(snapshot, component, capture_source_fingerprint=True)
+    return select_project(snapshot, component)
 
 
 def _verify_invocation_payload(payload: Path, selected: ProjectSource, component: str) -> bool:
@@ -610,9 +621,7 @@ def install_application(
         or sum(len(value.encode("utf-8")) for value in arguments) > 65536
     ):
         raise ValueError("application installation arguments exceed their contract")
-    preview = selected if selected is not None else select_project(
-        snapshot, component, capture_source_fingerprint=True,
-    )
+    preview = selected if selected is not None else _select_with_fingerprint(snapshot, component)
     if "application" not in preview.project:
         raise ValueError("application installation requires a prepared application project")
     preview_app = _member(snapshot, preview.project["application"])
@@ -935,7 +944,7 @@ def main(argv: list[str] | None = None) -> int:
     elif any(v is not None for v in construction) or args.repair:
         parser.error("construction arguments require a native or application construction mode")
     capture = bool(args.native_inputs or args.install_application or args.stage_short_application or args.native_session)
-    selected = select_project(args.install_source, args.component, capture_source_fingerprint=capture)
+    selected = _select_with_fingerprint(args.install_source, args.component, capture)
     if args.payload is not None and not _verify_invocation_payload(args.payload, selected, args.component):
         parser.error("invocation payload differs from selected installation source")
     if args.install_application or args.stage_short_application:

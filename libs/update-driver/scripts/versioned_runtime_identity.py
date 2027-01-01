@@ -111,7 +111,16 @@ def assembly_files(
     while stack:
         directory, is_root = stack.pop()
         with os.scandir(directory) as scanned:
-            stats = [(e, e.stat(follow_symlinks=False)) for e in scanned]
+            stats: list[tuple[os.DirEntry[str], os.stat_result]] = []
+            for e in scanned:
+                n = e.name
+                if (is_root and n == SOURCE_FILE) or n.endswith((".pyc", ".pyo")):
+                    try:
+                        if not e.is_dir(follow_symlinks=True):
+                            continue
+                    except FileNotFoundError:
+                        continue
+                stats.append((e, e.stat(follow_symlinks=False)))
         pr = any(e.name == "pyproject.toml" and not linked(i) and stat.S_ISREG(i.st_mode) for e, i in stats)
         subdirs: list[tuple[Path, bool]] = []
         for entry, info in stats:
@@ -122,13 +131,13 @@ def assembly_files(
                     ldir = entry.is_dir(follow_symlinks=True)
                 except OSError:
                     ldir = False
-                if (ldir and skip) or (not ldir and ((is_root and n == SOURCE_FILE) or n.endswith((".pyc", ".pyo")))):
+                if ldir and skip:
                     continue
                 raise SourceIdentityError("Materialized runtime inputs must not be linked")
             if stat.S_ISDIR(info.st_mode):
                 if not skip:
                     subdirs.append((Path(entry.path), False))
-            elif not ((is_root and n in (SOURCE_FILE, "snapshot-provenance.json")) or n.endswith((".pyc", ".pyo"))):
+            elif not (is_root and n == "snapshot-provenance.json"):
                 files.append(Path(entry.path))
                 if on_progress is not None:
                     on_progress()

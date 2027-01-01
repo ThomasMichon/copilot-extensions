@@ -118,13 +118,9 @@ def fingerprint_source(
 ) -> str:
     """Return a stable sha256 fingerprint over a frozen set of source paths.
 
-    Walks directories recursively with 8-byte big-endian length framing over
-    label, entry kind, and bytes in label order. Labels are relative to the
-    most specific declared root, prefixed by that root's path relative to all
-    roots' common ancestor, preserving relocation invariance. Fails closed on
-    missing roots, unreadable files/directories, declared symlink roots,
-    unsupported entry types, or nested symlinks whose resolved target escapes
-    all declared roots (dangling nested symlinks remain identity-only).
+    Walks directories with 8-byte length framing over relative label, kind,
+    and bytes; fails closed on missing/unreadable/unsupported entries,
+    declared symlink roots, or nested symlinks escaping declared roots.
     """
     import os as _os
     os = _os_module
@@ -260,10 +256,6 @@ def fingerprint_source(
         return entry
 
     def _label(f: Path) -> str:
-        # The root's path relative to the common ancestor of every declared
-        # root (see `_root_label`), never the root's bare basename (not
-        # unique across declared roots) and never its absolute path
-        # (would make the digest depend on checkout location).
         for root_path in (f,) if f in root_modes else ordered_roots:
             try:
                 rel = f.relative_to(root_path)
