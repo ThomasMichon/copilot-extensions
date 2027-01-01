@@ -25,13 +25,14 @@
 # GitHub holds every run that Copilot's own review triggers for Actions
 # approval (the signal, and any workflow_run it would wake), so Copilot's
 # review never reaches this workflow as an event. Completed CI runs (which
-# always run under the PR author's actor), an optional repository_dispatch
-# webhook hook (`maintainer-approval-review-submitted`), and a five-minute
-# schedule backstop (GitHub delays or drops scheduled runs under load) catch up
+# always run under the PR author's actor), broad `repository_dispatch` webhook
+# deliveries (without `pull_request_number`), and a five-minute schedule
+# backstop (GitHub delays or drops scheduled runs under load) catch up
 # collaborator heads with unread reviews or due incomplete retries in one
-# coalesced catch-up lane. Pull request signal runs evaluate only their own
-# selected PR heads so push bursts do not fan out O(M x K) duplicate evaluate
-# jobs. An idle catch-up run is one short resolve job.
+# coalesced catch-up lane. Pull request signal runs and targeted webhook
+# dispatches (`client_payload.pull_request_number`) evaluate only their own
+# selected PR heads so push or review bursts do not fan out O(M x K) duplicate
+# evaluate jobs. An idle catch-up run is one short resolve job.
 #
 # A merged change to `dev`'s CODEOWNERS changes the Maintainer roster for every
 # open PR, so that push re-evaluates every open dev head. A push run uses the
@@ -90,15 +91,20 @@ permissions:
 # actionable signals and skip `resolve` before allocating a runner. A signal's
 # run only selects PRs from its head, its PR numbers and its run-name hint, so
 # queued runs with an identical selection coalesce to the newest, which re-reads
-# every fact. Completed CI runs and scheduled ticks only run `staleHeads()`
-# across open collaborator PRs, so they coalesce together in one catch-up lane
-# rather than stacking one run per CI completion under load. Running jobs are
-# never cancelled, and every other trigger (dispatch, push) keeps its own group.
+# every fact. Completed CI runs, scheduled ticks and broad webhook dispatches
+# (no PR number) only run `staleHeads()` across open collaborator PRs, so they
+# coalesce together in one catch-up lane rather than stacking one run per event
+# under load; targeted webhook dispatches coalesce per PR number. Running jobs
+# are never cancelled, and every other trigger (workflow_dispatch, push) keeps
+# its own group.
 concurrency:
   group: >-
     ${{ (github.event_name == 'schedule'
-    || (github.event_name == 'workflow_run' && github.event.workflow_run.path == '.github/workflows/ci.yml'))
+    || (github.event_name == 'workflow_run' && github.event.workflow_run.path == '.github/workflows/ci.yml')
+    || (github.event_name == 'repository_dispatch' && format('{0}', github.event.client_payload.pull_request_number) == ''))
     && format('{0}-catchup', github.workflow)
+    || github.event_name == 'repository_dispatch'
+    && format('{0}-review-dispatch-{1}', github.workflow, github.event.client_payload.pull_request_number)
     || github.event_name == 'workflow_run'
     && github.event.workflow_run.path == '.github/workflows/pr-signal.yml'
     && (github.event.workflow_run.display_title == 'Pull request signal label'

@@ -1343,12 +1343,13 @@ job, or failed closed by an error, is marked `#incomplete=<n>` instead and
 retried after 10, 20, 40, 80 and 160 minutes; after the sixth attempt it waits
 for the next review or signal. One GraphQL query selects those heads on every
 completed `CI` run (which runs under the PR author's actor and skips evaluation
-when no head is stale), on an optional `repository_dispatch` webhook trigger
-(`maintainer-approval-review-submitted`, with optional
+when no head is stale), on a broad `repository_dispatch` webhook trigger
+(`maintainer-approval-review-submitted` without
 `client_payload.pull_request_number`), and on a five-minute `schedule` backstop
-for quiet periods. Pull request signal runs evaluate only their own selected PR
-heads so push bursts do not multiply stale-head evaluate jobs across concurrent
-signals. GitHub delays scheduled runs under load (here by 30 minutes
+for quiet periods. Pull request signal runs and targeted `repository_dispatch`
+webhooks (carrying `client_payload.pull_request_number`, coalesced per PR)
+evaluate only their own selected PR heads so push or review bursts do not
+multiply stale-head evaluate jobs across concurrent runs. GitHub delays scheduled runs under load (here by 30 minutes
 to several hours) and sometimes drops them, so the schedule alone is not
 prompt; an idle catch-up run is a single short resolve job, and queued ones
 coalesce. A head is caught up once per review. If Copilot's review has already
@@ -1584,8 +1585,10 @@ Each workflow's run-level concurrency group is keyed on the signal run's head,
 PR numbers and run-name hint, which is everything the shared selection reads,
 with `cancel-in-progress: false`. Duplicate signals leave one pending run that
 re-reads every fact, and a running evaluation is never cancelled. Promotion,
-dispatch and push runs keep unique groups, and `maintainer-approval`'s
-completed-CI and scheduled catch-ups coalesce together in one catch-up lane.
+manual `workflow_dispatch` and push runs keep unique groups; `maintainer-approval`'s
+completed-CI, scheduled and broad `repository_dispatch` catch-ups coalesce
+together in one catch-up lane, while targeted `repository_dispatch` deliveries
+coalesce per PR number.
 
 Source attribution runs from the same signal as the other trusted checks.
 The guard's `resolve` job re-reads the selected pull requests from the API:
@@ -1703,7 +1706,7 @@ contributions do not restart an executing source-admission run.
 | `copilot-code-review.yml` | `workflow_dispatch`; official Copilot Code Review setup after default-branch publication | The `copilot-setup-steps` job preserves hosted review capacity with literal `ubuntu-latest`, with no checkout or dependency setup; Copilot supplies its own checkout afterward. It does not change the coding-agent fallback. The independently guarded `copilot-extensions-review` ARC role remains available only for an explicit reviewed route change, not additive overflow. A default-branch selector change requires an activation decision and an observed managed-review canary. |
 | `workflow-lockdown-guard.yml` | `workflow_run` of "Pull request signal" (Dev PR activity, including body/label edits, closes and retargets, plus `submitted`/`dismissed` reviews for Copilot re-request; `edited` `pull_request_review` signals skip `resolve` before runner allocation and are isolated from the signal concurrency group), `push` → `main`, `workflow_dispatch` | Runs from the default branch; a `resolve` job maps the signal to open Dev PRs and read-only pre-filters which collaborator PRs still need a Copilot review nudge (`edited` review signals skip `resolve` and all downstream jobs; `submitted`/`dismissed` and legacy unlabelled review signals retain `resolve` + `request-review` while skipping the review-independent guard publishers, leaving `maintainer-approval.yml` as the review verdict consumer). One per-head trusted job publishes both `workflow-lockdown-guard` and `source-attribution` commit statuses from a single checkout (including peers on a departed head), while `request-review` remains an isolated PAT job that boots only when a PR genuinely needs a review nudge. Default-branch push/manual runs retain existing source refresh for open `dev` PRs; job-scoped permissions/concurrency preserve their boundaries. Source changes need qualified trusted-default delivery. No PR code executes. |
 | `pr-signal.yml` | `pull_request` (including `closed`), `pull_request_review` | Token-less "Pull request signal" with no permissions; wakes `maintainer-approval.yml` and `workflow-lockdown-guard.yml` via `workflow_run`. Editing it can only withhold signals, leaving required checks missing. |
-| `maintainer-approval.yml` | `workflow_run` (signal, CI), `push` to `dev` touching `.github/CODEOWNERS`, `schedule` (every 5 minutes), `repository_dispatch` (`maintainer-approval-review-submitted`), `workflow_dispatch` | Publishes the author-aware `maintainer-approval` commit status on the PR head from the default-branch evaluator. Non-approval signals (`label`, title/body-only `metadata`, and `edited` reviews) are isolated from actionable concurrency groups and skip `resolve` before runner allocation; non-`departedSha` single-head signals publish inline inside `resolve` under the shared per-head concurrency lock (1 VM, 1 queue hop). Completed CI runs, optional webhook dispatches, and the schedule backstop catch up collaborators' PRs with a review (typically Copilot's, whose own signal is held for approval) that their latest status did not read. No PR code executes. |
+| `maintainer-approval.yml` | `workflow_run` (signal, CI), `push` to `dev` touching `.github/CODEOWNERS`, `schedule` (every 5 minutes), `repository_dispatch` (`maintainer-approval-review-submitted`), `workflow_dispatch` | Publishes the author-aware `maintainer-approval` commit status on the PR head from the default-branch evaluator. Non-approval signals (`label`, title/body-only `metadata`, and `edited` reviews) are isolated from actionable concurrency groups and skip `resolve` before runner allocation; non-`departedSha` single-head signals publish inline inside `resolve` under the shared per-head concurrency lock (1 VM, 1 queue hop). Targeted `repository_dispatch` deliveries coalesce per PR and evaluate only that PR's head; completed CI runs, broad webhook dispatches, and the schedule backstop coalesce in one catch-up lane for collaborators' PRs with a review (typically Copilot's, whose own signal is held for approval) that their latest status did not read. No PR code executes. |
 | `base-branch-reminder.yml` | `pull_request_target` → `main` | Hosts the trusted `main source gate`, the existing one-time retarget reminder, and identifier reporting for owner-authored PRs that pass admission. Gate permissions are contents-read only; any checkout is pinned trusted main, and PR commits are fetched only as Git data. No PR code executes. This replaces main-PR CI admission and post-CI scanning. |
 | `trusted-ci.yml` | `workflow_dispatch` | Routing metadata only: the old self-hosted PR integration route is retired; hardened periodic Linux integration belongs to `windows-coverage-rotation.yml`. |
 | `windows-qualification.yml` | `workflow_dispatch` | Individual-owner-only protected default-branch controller; one disposable hosted Windows worker per typed source-bound request. Focused selectors and one append-only non-branch transport ref; no required-CI, promotion or periodic-routing changes. [Usage and evidence limits](testing/owner-only-hosted-windows-escape-hatch.md). |
