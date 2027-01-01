@@ -303,7 +303,13 @@ async def prepare_attached(
                 )
             await require_relay_ready(manager, args.name, port)
             if not rejoining:
+                from .claim_admission import note_remote_mutation
+
+                note_remote_mutation()
                 await _provision_relay_helpers(manager, args.name)
+        from .claim_admission import note_remote_mutation
+
+        note_remote_mutation()
         if not rejoining:
             await _provision_repo_hooks(manager, args.name, config, repo, relay_env=prelude)
         # A live host registration cannot guarantee the remote child survives.

@@ -276,6 +276,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     :mod:`agent_dispatch.doctor`."""
     from . import doctor
 
+    repo: str | None = None
+    if not args.task:
+        repo = _core()._scope_repo(args)
+        if not repo:
+            print(_core()._REPO_UNRESOLVED, file=sys.stderr)
+            return 2
+
     with _core()._client(args) as c:
         if args.task:
             try:
@@ -291,10 +298,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 repair_orphaned=args.repair,
             )
         else:
-            repo = _core()._scope_repo(args)
-            if not repo:
-                print(_core()._REPO_UNRESOLVED, file=sys.stderr)
-                return 2
+            assert repo is not None
             tasks = c.list(
                 repo=repo,
                 status=",".join(doctor.EXAMINED_STATUSES),
