@@ -332,6 +332,14 @@ def resolve_worktree(
         return None
     if result.returncode != 0 or not isinstance(payload, dict):
         return None
+    availability = payload.get("availability")
+    if isinstance(availability, dict):
+        avail_status = availability.get("status")
+        if isinstance(avail_status, str) and avail_status.strip().casefold() in {
+            "advisory",
+            "stale",
+        }:
+            return None
     worktrees = payload.get("worktrees")
     if not isinstance(worktrees, list):
         return None

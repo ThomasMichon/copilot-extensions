@@ -702,3 +702,82 @@ def test_unbound_concluded_releasing_refuses_cross_host_reservation(q: TaskQueue
     assert supervisor.recover_stranded_releasing_reservations(now=701) == 0
     still = q.get_reservation(reserved.key)
     assert still is not None and still.state == SpawnState.RELEASING
+
+
+@pytest.mark.parametrize("avail_status", ["advisory", "stale"])
+def test_supervisor_recovery_retains_pool_releasing_on_advisory_or_stale_envelope(
+    q: TaskQueue, monkeypatch: pytest.MonkeyPatch, avail_status: str,
+) -> None:
+    from agent_dispatch import tracking
+
+    publish(q, pool())
+    requested = task(q, exclusive_key="shared")
+    reserved, _ = place(q, requested)
+    q.record_spawn_worktree(
+        reserved.key,
+        "wt-maybe-live",
+        ownership="created",
+        execution_machine="host-a",
+        creating_host="host-a",
+        driver="cli",
+        allocation_project="repo-a",
+    )
+    q.request_spawn_release(reserved.key)
+
+    class _Proc:
+        returncode = 0
+        stdout = json.dumps({"availability": {"status": avail_status}, "worktrees": []})
+
+    monkeypatch.setattr(tracking, "run_agent_worktrees_capture", lambda *_a, **_k: _Proc())
+    client = cast(DispatchClient, _AtomicQueueClient(q))
+    supervisor = Supervisor(
+        client,
+        machine="host-a",
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        worktree_directory_present_fn=lambda wt, proj: tracking.worktree_directory_present(
+            wt, project=proj,
+        ),
+    )
+    assert supervisor.recover_stranded_releasing_reservations(now=701) == 0
+    still = q.get_reservation(reserved.key)
+    assert still is not None and still.state == SpawnState.RELEASING
+
+
+@pytest.mark.parametrize("avail_status", ["advisory", "stale"])
+def test_doctor_repair_retains_queued_releasing_on_advisory_or_stale_envelope(
+    q: TaskQueue, monkeypatch: pytest.MonkeyPatch, avail_status: str,
+) -> None:
+    publish(q, pool())
+    requested = task(q, exclusive_key="shared")
+    reserved, _ = place(q, requested)
+    q.record_spawn_worktree(
+        reserved.key,
+        "wt-maybe-live",
+        ownership="created",
+        execution_machine="host-a",
+        creating_host="host-a",
+        driver="cli",
+        allocation_project="repo-a",
+    )
+    q.request_spawn_release(reserved.key)
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET status = 'queued' WHERE id = ?", (requested.id,))
+        conn.commit()
+
+    class _Proc:
+        returncode = 0
+        stdout = json.dumps({"availability": {"status": avail_status}, "worktrees": []})
+
+    monkeypatch.setattr(doctor, "_default_local_machine", lambda: "host-a")
+    monkeypatch.setattr(doctor, "agent_worktrees_launch_prefix", lambda: ["agent-worktrees"])
+    monkeypatch.setattr(subprocess, "run", lambda _argv, **_kw: _Proc())
+
+    atomic_client = _AtomicQueueClient(q)
+    queued_task = atomic_client.get(requested.id)
+    payload = doctor.diagnose_many(
+        cast(DispatchClient, atomic_client), [queued_task], repair_orphaned=True,
+    )
+    assert payload["diagnoses"][0]["verdict"] != doctor.REPAIRABLE_VERDICT
+    assert payload["repaired"] == []
+    still = q.get_reservation(reserved.key)
+    assert still is not None and still.state == SpawnState.RELEASING
