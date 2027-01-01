@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import time
 from pathlib import Path
@@ -172,7 +173,8 @@ class _SharedGatewayBridgeRig:
     @property
     def state(self) -> gw_server.ServiceRuntime:
         assert self.serving is not None
-        return self.serving.app[gw_server.STATE]
+        runtime: gw_server.ServiceRuntime = self.serving.app[gw_server.STATE]
+        return runtime
 
     def client_cfg(self, principal: str, *, use_conduit: bool = True) -> FederationGatewayConfig:
         return FederationGatewayConfig(
@@ -333,11 +335,32 @@ def test_e2e_two_spoke_reflection_rpc_caller_reads_and_stream_over_shared_gatewa
                     parsed_evt = json.loads(raw_evt)
                     assert "event" in parsed_evt and "hub_epoch" in parsed_evt
 
-                # Explicit 501 for SSE endpoints (including live-sessions with empty log).
+                # Explicit 501 for SSE endpoints (including live-sessions and query edge cases).
                 sse_resp = await caller.request("GET", "/api/v1/federation/events")
                 assert sse_resp.status == 501
-                live_sse_resp = await caller.request("GET", "/api/v1/live-sessions/live-1/events")
+                live_sse_resp = await caller.request(
+                    "GET", "/api/v1/live-sessions/live-1/events", query={"before": "10"},
+                )
                 assert live_sse_resp.status == 501
+                not_before_resp = await caller.request(
+                    "GET", "/api/v1/sessions/sess-alpha-1/events", query={"not_before": "10"},
+                )
+                assert not_before_resp.status == 501
+                # Percent-encoded `before` key on managed-session events is NOT rejected as SSE.
+                from fleet_manager.gateway_service_handler import CallerContext, ServiceRequest
+
+                assert rig.adapter is not None
+                encoded_req = ServiceRequest(
+                    context=CallerContext(
+                        "demo-fleet", "ctrl-gw", "bridge", "bridge-caller", int(time.time()) + 60,
+                    ),
+                    method="GET",
+                    target="/api/v1/sessions/sess-alpha-1/events?%62efore=10",
+                    headers=(),
+                    body=b"",
+                )
+                encoded_resp = await rig.adapter.handle_http(encoded_req)
+                assert encoded_resp.status == 200
 
                 # Live revocation of spoke-alpha severs spoke-alpha without impacting others.
                 await rig.revoke_caller("spoke-alpha-key")
@@ -366,10 +389,10 @@ def test_fail_closed_role_separation_and_impersonation_denied(tmp_path: Path) ->
             assert resp.status == 403
 
             # 2. Caller principal cannot open spoke WebSocket ingress (HTTP 403 pre-accept).
-            from websockets.exceptions import InvalidStatus
+            ws_exc = importlib.import_module("websockets.exceptions")
 
             caller_cfg = rig.client_cfg("bridge-caller", use_conduit=False)
-            with pytest.raises(InvalidStatus) as exc_info:
+            with pytest.raises(ws_exc.InvalidStatus) as exc_info:
                 async with open_gateway_websocket(
                     caller_cfg, suffix="/api/v1/federation/ws",
                 ):
@@ -387,9 +410,7 @@ def test_fail_closed_role_separation_and_impersonation_denied(tmp_path: Path) ->
                     bridge_version="0.4.1",
                 )
                 await ws.send(impersonating_hello.model_dump_json())
-                from websockets.exceptions import ConnectionClosed
-
-                with pytest.raises(ConnectionClosed) as closed_exc:
+                with pytest.raises(ws_exc.ConnectionClosed) as closed_exc:
                     await asyncio.wait_for(ws.recv(), timeout=5.0)
                 assert closed_exc.value.code == 4403
 
@@ -544,9 +565,92 @@ def test_hub_gateway_adapter_retries_transient_conduit_and_recovers(tmp_path: Pa
                 health = await caller.health()
                 assert health.status == 200
                 assert health.json()["hub_id"] == "hub-conduit-retry"
+
+                # 2. Conduit rollover from an already-connected Hub switches immediately on reconnect.
+                # Point conduit at a closed port, drop the active channel, then publish the live port
+                # and verify the Hub reconnects cleanly on its next attempt.
+                first_channel = rig.state.channels["bridge"]
+                _write_conduit(
+                    delayed_conduit,
+                    origin=rig.origin,
+                    host=parsed.hostname,
+                    port=parsed.port,
+                    now=time.time() + 1.0,
+                )
+                await first_channel.close("conduit-rollover-test")
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    cur = rig.state.channels.get("bridge")
+                    if cur is not None and cur is not first_channel:
+                        break
+                    await asyncio.sleep(0.05)
+                assert rig.state.channels.get("bridge") is not first_channel
             finally:
                 stop.set()
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+            # 3. Permanent startup error (invalid proof key) fails fast without retrying.
+            bad_key = tmp_path / "bad.pem"
+            bad_key.write_text("not-a-valid-pem", encoding="utf-8")
+            bad_adapter = BridgeGatewayAdapter(
+                BridgeHubGatewayConfig(
+                    fleet="demo-fleet",
+                    gateway="ctrl-gw",
+                    slot="bridge",
+                    gateway_origin=rig.origin,
+                    gateway_ca=str(rig.ca_path),
+                    proof_key_file=str(bad_key),
+                    service_principal="fleet-bridge",
+                    caller_principals=("bridge-caller",),
+                    spoke_principals={"spoke-alpha-key": "spoke-alpha"},
+                    reflection_spokes=("spoke-alpha",),
+                    hub_id="hub-bad-key",
+                )
+            )
+            with pytest.raises(ValueError):
+                await asyncio.wait_for(bad_adapter.run(asyncio.Event()), timeout=2.0)
+
+            # 4. GatewayHubCallerClient disables aiohttp automatic replay on signed PUT/DELETE.
+            aiohttp_mod = importlib.import_module("aiohttp")
+            seen_retry_flags: list[bool] = []
+            orig_cls = aiohttp_mod.ClientSession
+
+            def _make_observed_session(*args: Any, **kwargs: Any) -> Any:
+                sess = orig_cls(*args, **kwargs)
+                orig_req = sess.request
+
+                def _obs_req(*r_args: Any, **r_kwargs: Any) -> Any:
+                    seen_retry_flags.append(bool(getattr(sess, "_retry_connection", True)))
+                    return orig_req(*r_args, **r_kwargs)
+
+                sess.request = _obs_req
+                return sess
+
+            orig_import = importlib.import_module
+
+            def _patched_import(name: str, *args: Any, **kwargs: Any) -> Any:
+                mod = orig_import(name, *args, **kwargs)
+                if name == "aiohttp":
+                    from types import SimpleNamespace
+
+                    return SimpleNamespace(
+                        ClientSession=_make_observed_session,
+                        DummyCookieJar=mod.DummyCookieJar,
+                        ClientTimeout=mod.ClientTimeout,
+                        TCPConnector=mod.TCPConnector,
+                    )
+                return mod
+
+            monkeypatch = pytest.MonkeyPatch()
+            try:
+                monkeypatch.setattr(importlib, "import_module", _patched_import)
+                caller_obs = GatewayHubCallerClient(
+                    rig.client_cfg("bridge-caller", use_conduit=False),
+                )
+                await caller_obs.request("DELETE", "/api/v1/sessions/missing-sess")
+                assert seen_retry_flags and all(flag is False for flag in seen_retry_flags)
+            finally:
+                monkeypatch.undo()
 
     asyncio.run(scenario())

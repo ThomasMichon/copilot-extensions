@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import json
 import logging
 import os
@@ -21,7 +22,7 @@ from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from agent_procutil.daemon_instances import daemon_entrypoint
 
@@ -408,7 +409,8 @@ def _load_ec_proof_key(proof_key_file: str) -> Any:
     try:
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import ec
-        from joserfc.jwk import ECKey
+
+        ec_key_cls = importlib.import_module("joserfc.jwk").ECKey
     except ImportError as exc:
         raise RuntimeError(
             "Shared Fleet Gateway Hub mode requires the 'agent-bridge[fleet]' extra "
@@ -418,7 +420,7 @@ def _load_ec_proof_key(proof_key_file: str) -> Any:
     key = serialization.load_pem_private_key(pem, password=None)
     if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
         raise ValueError("proof_key_file must contain an EC P-256 private key")
-    return ECKey.import_key(key)
+    return ec_key_cls.import_key(key)
 
 
 class BridgeGatewayAdapter:
@@ -466,18 +468,20 @@ class BridgeGatewayAdapter:
         from fleet_manager.gateway_service_handler import BoundedServiceResponse
 
         path, query_string = _split_target(request.target)
+        query_pairs = parse_qsl(query_string.decode("latin-1"), keep_blank_values=True)
+        has_before_cursor = any(k == "before" and v != "" for k, v in query_pairs)
         # Reject SSE streams explicitly on the buffered HTTP handler path; callers
         # use /api/v1/federation/stream WebSocket over the shared Gateway.
+        # Only managed-session events with an explicit `before` pagination cursor
+        # return bounded JSON; live-session events are always SSE.
         if (
             path == "/api/v1/federation/events"
             or (path.startswith("/api/v1/federation/spokes/") and path.endswith("/commands"))
+            or (path.startswith("/api/v1/live-sessions/") and path.endswith("/events"))
             or (
-                (
-                    path.startswith("/api/v1/sessions/")
-                    or path.startswith("/api/v1/live-sessions/")
-                )
+                path.startswith("/api/v1/sessions/")
                 and path.endswith("/events")
-                and b"before=" not in query_string
+                and not has_before_cursor
             )
         ):
             payload = json.dumps({
@@ -654,15 +658,24 @@ class BridgeGatewayAdapter:
         finally:
             accepted_event.set()
 
-    def build_connector(self) -> Any:
+    def _validate_runtime_ready(self) -> Any:
+        """Fail fast on permanent dependency, key, or CA configuration errors."""
         try:
-            from fleet_manager.gateway_connect_route import (
-                LoopbackRoute,
-            )
+            from fleet_manager.gateway_service_connector import verified_tls
+        except ImportError as exc:
+            raise RuntimeError(
+                "Shared Fleet Gateway Hub mode requires the 'agent-bridge[fleet]' extra "
+                "(fleet-manager[service-gateway])."
+            ) from exc
+        proof_key = _load_ec_proof_key(self.config.proof_key_file)
+        verified_tls(self.config.gateway_ca)
+        return proof_key
+
+    def build_connector(self, *, proof_key: Any = None) -> Any:
+        try:
+            from fleet_manager.gateway_connect_route import LoopbackRoute
             from fleet_manager.gateway_service_channel import RESPONSE_BYTES
-            from fleet_manager.gateway_service_connector import (
-                ServiceConnector,
-            )
+            from fleet_manager.gateway_service_connector import ServiceConnector
             from fleet_manager.gateway_service_handler import HandlerBinding
         except ImportError as exc:
             raise RuntimeError(
@@ -670,7 +683,7 @@ class BridgeGatewayAdapter:
                 "(fleet-manager[service-gateway])."
             ) from exc
 
-        proof_key = _load_ec_proof_key(self.config.proof_key_file)
+        key = proof_key if proof_key is not None else _load_ec_proof_key(self.config.proof_key_file)
         route = None
         if self.config.conduit_file is not None:
             from .federation_gateway_client import read_conduit_route
@@ -687,7 +700,7 @@ class BridgeGatewayAdapter:
         return ServiceConnector(
             slot=self.config.slot,
             gateway_origin=self.config.gateway_origin,
-            proof_key=proof_key,
+            proof_key=key,
             gateway_ca=self.config.gateway_ca,
             handler=binding,
             machine_principal=self.config.service_principal,
@@ -695,26 +708,58 @@ class BridgeGatewayAdapter:
             gateway_route=route,
         )
 
-    async def run(self, stop: asyncio.Event, *, retry_delay_s: float = 2.0) -> None:
-        """Run Hub lifespan and outbound ServiceConnector until *stop* is set."""
+    async def run(self, stop: asyncio.Event, *, retry_delay_s: float = 0.5) -> None:
+        """Run Hub lifespan and outbound ServiceConnector until *stop* is set.
+
+        Permanent dependency, key, and CA errors fail fast before startup. Each
+        connection attempt resolves any configured conduit file fresh so tunnel
+        rollovers switch to the replacement port on the very next attempt.
+        """
+        proof_key = self._validate_runtime_ready()
+        base_delay = max(0.01, retry_delay_s)
+        max_delay = max(base_delay, 4.0)
+        failures = 0
         async with self.app.router.lifespan_context(self.app):
             try:
                 while not stop.is_set():
+                    attempt_started = time.monotonic()
                     try:
-                        connector = self.build_connector()
+                        connector = self.build_connector(proof_key=proof_key)
                         self._connector = connector
-                        await connector.run(stop)
+                        connect_task = asyncio.create_task(connector.connect_once())
+                        stop_task = asyncio.create_task(stop.wait())
+                        try:
+                            done, _ = await asyncio.wait(
+                                {connect_task, stop_task},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if stop_task in done:
+                                break
+                            await connect_task
+                        finally:
+                            for t in (connect_task, stop_task):
+                                if not t.done():
+                                    t.cancel()
+                            await asyncio.gather(
+                                connect_task, stop_task, return_exceptions=True,
+                            )
                     except Exception:
                         if stop.is_set():
                             break
                         log.warning(
-                            "Hub Gateway connector cycle ended; retrying after backoff",
+                            "Hub Gateway connector attempt ended; retrying after backoff",
                             exc_info=True,
                         )
-                        with contextlib.suppress(asyncio.TimeoutError):
-                            await asyncio.wait_for(stop.wait(), timeout=retry_delay_s)
                     finally:
                         self._connector = None
+                    if stop.is_set():
+                        break
+                    if time.monotonic() - attempt_started >= 60.0:
+                        failures = 0
+                    failures += 1
+                    delay = min(max_delay, base_delay * (2 ** min(failures - 1, 4)))
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(stop.wait(), timeout=delay)
             finally:
                 self.app.state.shutting_down = True
 

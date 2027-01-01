@@ -9,6 +9,7 @@ target bindings.
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import math
 import os
@@ -111,7 +112,8 @@ def _load_machine_proof_key(proof_key_file: str) -> Any:
     try:
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import ec
-        from joserfc.jwk import ECKey
+
+        ec_key_cls = importlib.import_module("joserfc.jwk").ECKey
     except ImportError as exc:
         raise RuntimeError(
             "Shared Fleet Gateway client requires the 'agent-bridge[fleet]' extra "
@@ -121,7 +123,7 @@ def _load_machine_proof_key(proof_key_file: str) -> Any:
     key = serialization.load_pem_private_key(pem, password=None)
     if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
         raise ValueError("proof_key_file must contain an EC P-256 private key")
-    return ECKey.import_key(key)
+    return ec_key_cls.import_key(key)
 
 
 class FederationGatewayConfig(BaseModel):
@@ -242,7 +244,7 @@ class FederationGatewayConfig(BaseModel):
 
 
 def _aiohttp_connector(cfg: FederationGatewayConfig, tls: ssl.SSLContext) -> Any:
-    import aiohttp
+    aiohttp_mod = importlib.import_module("aiohttp")
 
     if cfg.conduit_file is not None:
         from fleet_manager.gateway_connect_route import (
@@ -252,7 +254,7 @@ def _aiohttp_connector(cfg: FederationGatewayConfig, tls: ssl.SSLContext) -> Any
 
         host, port = read_conduit_route(cfg.conduit_file, cfg.origin)
         return GatewayTCPConnector(cfg.origin, LoopbackRoute(host, port), ssl=tls)
-    return aiohttp.TCPConnector(ssl=tls)
+    return aiohttp_mod.TCPConnector(ssl=tls)
 
 
 async def fetch_machine_challenge(
@@ -261,17 +263,18 @@ async def fetch_machine_challenge(
     timeout_s: float = 10.0,
 ) -> str:
     """Fetch a fresh machine-key-v1 nonce from ``/_fleet/machine-challenge``."""
-    import aiohttp
+    aiohttp_mod = importlib.import_module("aiohttp")
 
     tls = _verified_tls(cfg.ca_file)
     connector = _aiohttp_connector(cfg, tls)
-    async with aiohttp.ClientSession(
+    async with aiohttp_mod.ClientSession(
         connector=connector,
         trust_env=False,
-        cookie_jar=aiohttp.DummyCookieJar(),
+        cookie_jar=aiohttp_mod.DummyCookieJar(),
         auto_decompress=False,
-        timeout=aiohttp.ClientTimeout(total=timeout_s),
+        timeout=aiohttp_mod.ClientTimeout(total=timeout_s),
     ) as session:
+        session._retry_connection = False
         async with session.get(
             f"{cfg.origin}/_fleet/machine-challenge",
             allow_redirects=False,
@@ -404,8 +407,8 @@ class GatewayHubCallerClient:
         json_body: Any = None,
         timeout_s: float = 30.0,
     ) -> GatewayCallerResponse:
-        import aiohttp
-        from yarl import URL
+        aiohttp_mod = importlib.import_module("aiohttp")
+        url_cls = importlib.import_module("yarl").URL
 
         upper_method = method.upper()
         encoded_query = urlencode(query, doseq=True) if query else ""
@@ -428,16 +431,18 @@ class GatewayHubCallerClient:
 
         tls = _verified_tls(self.config.ca_file)
         connector = _aiohttp_connector(self.config, tls)
-        async with aiohttp.ClientSession(
+        async with aiohttp_mod.ClientSession(
             connector=connector,
             trust_env=False,
-            cookie_jar=aiohttp.DummyCookieJar(),
+            cookie_jar=aiohttp_mod.DummyCookieJar(),
             auto_decompress=False,
-            timeout=aiohttp.ClientTimeout(total=timeout_s),
+            timeout=aiohttp_mod.ClientTimeout(total=timeout_s),
         ) as session:
+            # Never replay single-use signed machine proofs after a dropped response.
+            session._retry_connection = False
             async with session.request(
                 upper_method,
-                URL(target_uri, encoded=True),
+                url_cls(target_uri, encoded=True),
                 headers=req_headers,
                 data=body_bytes if body_bytes else None,
                 allow_redirects=False,
