@@ -1185,3 +1185,88 @@ def test_an_admitted_setup_exiting_75_is_an_ordinary_failure_not_busy(
     assert log.read_text(encoding="utf-8").splitlines() == ["example:stage"]
     requests = update_driver.status()
     assert isinstance(requests, tuple) and requests[-1].state == "completed"
+
+
+def test_install_publishes_source_snapshots_in_parallel_and_cleans_up_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from typing import Any
+    from worktree_manager import application_install_phase as phase_mod
+
+    def _make_app(name: str) -> footprints.Application:
+        src = tmp_path / "src" / name
+        (src / "bin").mkdir(parents=True)
+        (src / "bin" / "setup.ps1").write_text("", encoding="utf-8")
+        (src / "bin" / "setup.sh").write_text("", encoding="utf-8")
+        decl = json.dumps({"name": name}).encode("utf-8")
+        (src / "application.json").write_bytes(decl)
+        return footprints.Application(
+            name, "1.0.0", src, tmp_path / "apps" / name, f"{name.upper()}_ROOT", decl, (), prepared=True,
+        )
+
+    app_a, app_b = _make_app("app-a"), _make_app("app-b")
+    barrier = threading.Barrier(2, timeout=5.0)
+    released: list[str] = []
+    lock = threading.Lock()
+    fail_second = {"enabled": False}
+
+    class _FakeConstruction:
+        @staticmethod
+        def publish_source_snapshot(_src: Path, _parent: Path, _ver: str, **_kw: Any) -> None:
+            barrier.wait()
+            if fail_second["enabled"] and _src.name == "app-b":
+                raise RuntimeError("injected snapshot failure")
+
+    class _FakeRuntime:
+        __file__ = str(tmp_path / "rt.py")
+
+        @staticmethod
+        def _runtime_component(_name: str) -> Any:
+            return _FakeConstruction
+
+        @staticmethod
+        @contextmanager
+        def construction_lease(*_a: Any, **_kw: Any) -> Any:
+            yield
+
+        @staticmethod
+        @contextmanager
+        def retention_custody(root: Path, *_a: Any, **_kw: Any) -> Any:
+            try:
+                yield root, f"fd-{root.name}"
+            finally:
+                with lock:
+                    released.append(root.name)
+
+    fake_installer: Any = SimpleNamespace(runtime=_FakeRuntime(), engine=SimpleNamespace())
+    monkeypatch.setattr(footprints, "_verify_copy", lambda *_a, **_kw: set())
+    monkeypatch.setattr(phase_mod, "run_phase", lambda *_a, **_kw: None)
+
+    footprints.install((app_a, app_b), stage=True, deadline=time.monotonic() + 30.0, prepared=(fake_installer, "pwsh"))
+    assert sorted(released) == ["app-a", "app-b"]
+
+    released.clear()
+    barrier.reset()
+    fail_second["enabled"] = True
+    with pytest.raises(RuntimeError, match="injected snapshot failure"):
+        footprints.install((app_a, app_b), stage=True, deadline=time.monotonic() + 30.0, prepared=(fake_installer, "pwsh"))
+    assert released == ["app-a"]
+
+    # Interrupted wait (Ctrl+C during fut.result()) must drain and close untransferred stacks.
+    released.clear()
+    barrier.reset()
+    fail_second["enabled"] = False
+    real_result = Future.result
+    interrupted = {"fired": False}
+
+    def _interrupt_first(self: Future[Any], timeout: float | None = None) -> Any:
+        if timeout is None and not interrupted["fired"]:
+            interrupted["fired"] = True
+            raise KeyboardInterrupt("simulated ctrl-c")
+        return real_result(self, timeout=timeout)
+
+    monkeypatch.setattr(Future, "result", _interrupt_first)
+    with pytest.raises(KeyboardInterrupt, match="simulated ctrl-c"):
+        footprints.install((app_a, app_b), stage=True, deadline=time.monotonic() + 30.0, prepared=(fake_installer, "pwsh"))
+    assert sorted(released) == ["app-a", "app-b"]

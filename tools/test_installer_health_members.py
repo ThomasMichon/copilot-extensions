@@ -155,3 +155,38 @@ def test_submission_failure_preserves_priority_and_joins_started_work(
         verify(range(8), check)
     assert failure.value is (earlier if earlier_failure else submission)
     assert completed == [0]
+
+
+def test_verify_application_wheels_parallelizes_multi_wheel_verification_and_rejects_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import time
+    from types import SimpleNamespace
+
+    import installer_engine_health as health
+
+    wheels_dir = tmp_path / "wheels"
+    wheels_dir.mkdir()
+    dists: list[tuple[str, str, str, str]] = []
+    for idx in range(3):
+        fn = f"pkg_{idx}-1.0.0-py3-none-any.whl"
+        body = f"wheel-bytes-{idx}".encode("ascii")
+        (wheels_dir / fn).write_bytes(body)
+        dists.append((f"pkg-{idx}", "1.0.0", fn, "sha256:" + hashlib.sha256(body).hexdigest()))
+
+    wheel_inputs = SimpleNamespace(distributions=tuple(dists), deadline=time.monotonic() + 30.0)
+    barrier = threading.Barrier(3, timeout=5.0)
+    real_open = cast("Callable[[Path], Any]", getattr(health, "_open"))
+
+    def _sync_open(path: Path) -> Any:
+        barrier.wait()
+        return real_open(path)
+
+    monkeypatch.setattr(health, "_open", _sync_open)
+    health.verify_application_wheels(cast("Any", wheel_inputs), tmp_path)
+
+    monkeypatch.setattr(health, "_open", real_open)
+    (wheels_dir / "pkg_1-1.0.0-py3-none-any.whl").write_bytes(b"tampered-bytes")
+    with pytest.raises(health.HealthRepairRequired, match="differs from its retained"):
+        health.verify_application_wheels(cast("Any", wheel_inputs), tmp_path)

@@ -572,21 +572,37 @@ def install(
                 retained.push(app_stack.pop_all())
                 descriptors[app_name] = desc
         else:
-            from concurrent.futures import ThreadPoolExecutor
+            from concurrent.futures import Future, ThreadPoolExecutor
 
-            with ThreadPoolExecutor(max_workers=min(4, len(applications))) as pool:
-                futs = [pool.submit(_publish_one, app) for app in applications]
-                first_err: BaseException | None = None
-                for fut in futs:
+            pool = ThreadPoolExecutor(max_workers=min(4, len(applications)))
+            futs: list[Future[tuple[str, int | None, ExitStack]]] = []
+            transferred: set[int] = set()
+            first_err: BaseException | None = None
+            try:
+                for app in applications:
+                    futs.append(pool.submit(_publish_one, app))
+                for idx, fut in enumerate(futs):
                     try:
                         app_name, desc, app_stack = fut.result()
-                        retained.push(app_stack.pop_all())
-                        descriptors[app_name] = desc
-                    except BaseException as exc:
+                    except Exception as exc:
                         if first_err is None:
                             first_err = exc
-                if first_err is not None:
-                    raise first_err
+                        continue
+                    retained.push(app_stack.pop_all())
+                    descriptors[app_name] = desc
+                    transferred.add(idx)
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+                for idx, fut in enumerate(futs):
+                    if idx in transferred or not fut.done() or fut.cancelled():
+                        continue
+                    try:
+                        _name, _desc, leftover = fut.result(timeout=0)
+                    except BaseException:
+                        continue
+                    leftover.close()
+            if first_err is not None:
+                raise first_err
         live_fds = _live_output_fds()
         for staging in ((True,) if stage else (True, False)):
             def prepare(application: Application) -> Callable[[], subprocess.CompletedProcess[str]]:
