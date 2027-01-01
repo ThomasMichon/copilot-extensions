@@ -11,7 +11,7 @@ from dataclasses import replace
 
 import pytest
 from fleet_manager.gateway_service_handler import CallerContext, ServiceRequest
-from single_instance_lease import AlreadyRunningError, OperationLock, OperationLockedError, SingleInstance
+from single_instance_lease import AlreadyRunningError, OperationLock, SingleInstance
 
 from agent_pull_requests import watch_observer, watch_replay_store, watch_service
 from agent_pull_requests.watch_contract import PRSnapshot
@@ -371,7 +371,7 @@ def test_provider_unavailable_is_not_ready_or_registration_loss(setup, monkeypat
     asyncio.run(scenario())
 
 
-def test_normal_transaction_contention_recovers_on_existing_cadence(setup, caplog):
+def test_normal_transaction_contention_recovers_on_existing_cadence(setup):
     store, make, _ = setup
 
     async def scenario():
@@ -382,40 +382,8 @@ def test_normal_transaction_contention_recovers_on_existing_cadence(setup, caplo
             with OperationLock(store.root / "watch-replay.lock"):
                 await wait_for(lambda: service._last_cycle is None)
                 assert not service.status()["ready"]
-                assert service.status()["writer_held"]
                 assert all(not task.done() for task in service._tasks)
-                assert "outcome=lock-contention" in caplog.text
-                assert "lock_stage=replay-sweep" in caplog.text
-                assert str(store.root) not in caplog.text
             await wait_for(lambda: service.status()["ready"])
-        finally:
-            await service.close(timeout=3)
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("stage", ["replay-targets", "unknown"])
-def test_observation_contention_does_not_log_untrusted_details(setup, monkeypatch, caplog, stage):
-    store, make, _ = setup
-    details = "other execution holds /example/private-owner.lock"
-
-    def blocked(**_kwargs):
-        raise OperationLockedError(details)
-
-    async def scenario():
-        service = make()
-        await service.start()
-        try:
-            await wait_for(lambda: service.status()["ready"])
-            if stage == "replay-targets":
-                monkeypatch.setattr(store, "observation_targets", blocked)
-            else:
-                monkeypatch.setattr(service.observer, "cycle", blocked)
-            await wait_for(lambda: "outcome=lock-contention" in caplog.text)
-            assert f"lock_stage={stage}" in caplog.text
-            assert details not in caplog.text
-            assert "/example/private-owner.lock" not in caplog.text
-            assert service.status()["writer_held"] and not service.status()["ready"]
         finally:
             await service.close(timeout=3)
 

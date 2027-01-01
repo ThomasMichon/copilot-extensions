@@ -2,7 +2,7 @@
 
 import time
 from collections.abc import Callable
-from enum import StrEnum
+from enum import Enum
 from typing import TypeVar
 
 from single_instance_lease import OperationLockedError
@@ -10,7 +10,7 @@ from single_instance_lease import OperationLockedError
 _T = TypeVar("_T")
 
 
-class Stage(StrEnum):
+class Stage(str, Enum):
     REPLAY_SWEEP = "replay-sweep"
     REPLAY_TARGETS = "replay-targets"
     REPLAY_PUBLISH = "replay-publication"
