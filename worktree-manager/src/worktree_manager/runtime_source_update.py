@@ -555,18 +555,23 @@ def prepare_suite(
     healed_mirror = False
     recovered_source: ResolvedSource | None = None
     recovered_marketplace: Path | None = None
+    recovered_lifecycle_deadline: float | None = None
     recovery_stack = ExitStack()
     try:
         def _heal_interrupted_mirror() -> bool:
-            nonlocal healed_mirror, recovered_source, recovered_marketplace
+            nonlocal healed_mirror, recovered_source, recovered_marketplace, recovered_lifecycle_deadline
             if not can_heal_mirror or healed_mirror:
                 return False
-            heal_deadline = time.monotonic() + SUITE_PREPARATION_FLOOR_S
+            now_heal = time.monotonic()
+            heal_deadline = now_heal + SUITE_PREPARATION_FLOOR_S
+            heal_lifecycle_deadline = (
+                now_heal + SUITE_PREPARATION_MAX_S + (MANAGER_SELF_UPDATE_BUDGET_S if include_manager else 0.0)
+            )
             healed_source = (
                 runtime_source
                 if runtime_source is not None
                 else recovery_stack.enter_context(
-                    _acquire_with_heartbeat(eff, environment=environment, deadline=heal_deadline)
+                    _acquire_with_heartbeat(eff, environment=environment, deadline=heal_lifecycle_deadline)
                 )
             )
             with _preparation_heartbeat("sync-main-marketplace"):
@@ -581,6 +586,7 @@ def prepare_suite(
                     )
                     return False
             recovered_source = healed_source
+            recovered_lifecycle_deadline = heal_lifecycle_deadline
             healed_mirror = True
             return True
 
@@ -637,6 +643,8 @@ def prepare_suite(
         output = default_root().absolute() / "runtime-sources" / "applications" / uuid.uuid4().hex
         deadline = time.monotonic() + _preparation_budget_seconds(len(names))
         lifecycle_deadline = deadline + (MANAGER_SELF_UPDATE_BUDGET_S if include_manager else 0.0)
+        if recovered_lifecycle_deadline is not None:
+            lifecycle_deadline = min(lifecycle_deadline, recovered_lifecycle_deadline)
         if runtime_source is None and recovered_source is None:
             custody = ExitStack()
             try:

@@ -1010,6 +1010,42 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
     assert suite_exit_ok.manager_prepared_footprint is not None
     assert suite_exit_ok.manager_preparation_error is None
 
+    # 6b. Recovered source from _heal_interrupted_mirror() also receives the full lifecycle deadline
+    #     so recovery_stack.close() succeeds after managed + Manager work outlasts SUITE_PREPARATION_FLOOR_S.
+    clock[0] = 3000.0
+    acq_exit_checked["ok"] = False
+    heal_sync_deadlines: list[float] = []
+    inv_attempts = {"n": 0}
+
+    def _flaky_inv(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        inv_attempts["n"] += 1
+        if inv_attempts["n"] == 1:
+            raise engine_client.EngineError("mirror interrupted")
+        return inventory
+
+    def _record_heal_sync(_resolved: ResolvedSource, *, deadline: float) -> Path:
+        heal_sync_deadlines.append(deadline)
+        return tmp_path / "mp"
+
+    def _slow_recovered_manager_fp(
+        _tool: Path, _resolved: ResolvedSource, output: Path, *, deadline: float, **_kw: Any,
+    ) -> Path:
+        clock[0] = 3000.0 + runtime_source_update.SUITE_PREPARATION_FLOOR_S + 500.0
+        assert clock[0] < deadline
+        return output / "footprint"
+
+    monkeypatch.setattr(main_marketplace, "needs_mirror_recovery", lambda **_kw: True)
+    monkeypatch.setattr(main_marketplace, "is_mirror_current", lambda _r: True)
+    monkeypatch.setattr(main_marketplace, "sync_main_marketplace", _record_heal_sync)
+    monkeypatch.setattr(engine_client, "run_json", _flaky_inv)
+    monkeypatch.setattr(runtime_source_update, "prepare_footprint", _slow_recovered_manager_fp)
+    suite_recovered_ok = runtime_source_update.prepare_suite(None, ["--auto"], include_manager=True)
+    assert inv_attempts["n"] == 2
+    assert heal_sync_deadlines == [3000.0 + runtime_source_update.SUITE_PREPARATION_FLOOR_S]
+    assert acq_exit_checked["ok"] is True
+    assert suite_recovered_ok.manager_prepared_footprint is not None
+    assert suite_recovered_ok.manager_preparation_error is None
+
 
 def test_reconcile_reused_bridge_invokes_slot_source_start_with_install_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
