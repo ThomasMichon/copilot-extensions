@@ -1,0 +1,9 @@
+{
+  "comment": "Pair relative Bridge application home overrides with their suite registry",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

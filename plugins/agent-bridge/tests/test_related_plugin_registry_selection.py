@@ -29,7 +29,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(Path, "home", lambda: profile)
     for key in (
         "AGENT_HOME", "AGENT_BRIDGE_INSTALL_DIR", "AGENT_BRIDGE_CONFIG_DIR",
-        "AGENT_WORKTREES_HOME", "AGENT_WORKTREES_REPOS_YAML",
+        "AGENT_BRIDGE_HOME", "AGENT_WORKTREES_HOME", "AGENT_WORKTREES_REPOS_YAML",
     ):
         monkeypatch.delenv(key, raising=False)
     return profile
@@ -78,6 +78,21 @@ def test_related_registry_preserves_custom_suite_and_explicit_overrides(
     monkeypatch.setenv("AGENT_WORKTREES_REPOS_YAML", str(file))
     assert related_plugins._registered_project(_REMOTE) == "file"
     assert related_plugins._registry_anchor("file") == home / "file-anchor"
+
+
+@pytest.mark.parametrize("override", ["AGENT_BRIDGE_INSTALL_DIR", "AGENT_BRIDGE_HOME"])
+def test_relative_application_home_does_not_read_machine_global_registry(
+    home: Path, monkeypatch: pytest.MonkeyPatch, override: str,
+) -> None:
+    monkeypatch.chdir(home)
+    _registry(home / ".agent-worktrees" / "repos.yaml", "legacy", home / "legacy-anchor")
+    scoped = home / "custom" / "registry" / "repos.yaml"
+    monkeypatch.setenv(override, "./custom/apps/./agent-bridge")
+
+    assert related_plugins._registered_project(_REMOTE) is None
+    _registry(scoped, "custom", home / "custom-anchor")
+    assert related_plugins._registered_project(_REMOTE) == "custom"
+    assert related_plugins._registry_anchor("custom") == home / "custom-anchor"
 
 
 @pytest.mark.parametrize("layered", [False, True])
