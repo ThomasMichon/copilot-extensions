@@ -70,6 +70,7 @@ def holds_belong_to_successor(legacy: sqlite3.Connection, path: Path, successor:
                     log.debug("Successor retirement ownership has an unqualified pending preparer")
                     return False
                 pending.add((scope, key))
+            matched: set[tuple[str, str]] = set()
             for sid, revision in held.items():
                 row = core.execute("SELECT metadata_json FROM v2_sessions WHERE session_id=?", (sid,)).fetchone()
                 if row is None:
@@ -78,13 +79,17 @@ def holds_belong_to_successor(legacy: sqlite3.Connection, path: Path, successor:
                 _, fence = _decode(row[0])
                 if (
                     fence is None or fence.revision != revision or fence.receipt is None
-                    or fence.receipt not in pending or fence.receipt[0] not in (
+                    or fence.receipt not in pending or fence.receipt in matched or fence.receipt[0] not in (
                         end_stop_scope(sid, internal=False), end_stop_scope(sid, internal=True),
                     )
                 ):
                     log.debug("Successor retirement ownership has an unpaired registry fence")
                     return False
-        return bool(pending) and _daemon_instance_identity.birth_identity(pid) == native_birth
+                matched.add(fence.receipt)
+            if not matched or matched != pending:
+                log.debug("Successor retirement ownership has an unpaired pending preparation")
+                return False
+        return _daemon_instance_identity.birth_identity(pid) == native_birth
     except (OSError, sqlite3.Error, ValueError, RuntimeError, TypeError) as exc:
         log.debug("Successor retirement ownership deferred (%s)", type(exc).__name__)
         return False

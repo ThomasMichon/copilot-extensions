@@ -284,7 +284,7 @@ def test_conditional_check_revisits_retirement_at_publication_under_the_writer_s
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux exact preparer identity")
-@pytest.mark.parametrize("evidence", ["successor", "foreign", "unpaired"])
+@pytest.mark.parametrize("evidence", ["successor", "foreign", "unpaired", "fenceless", "mixed"])
 def test_only_the_exact_successors_paired_custody_is_exempt(
     tmp_path: Path, evidence: str, caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -318,21 +318,29 @@ def test_only_the_exact_successors_paired_custody_is_exempt(
             assert store.reserve_end_preparation(
                 scope=scope, alternate=f"unkeyed-end:{sid}", dedup_key=key, owner="fixture", birth=birth,
             )
-            registry.upsert(
-                session_id=sid, venue_id="local", cwd=str(tmp_path), secret_hex="00" * 32,
-                state=SessionState.STOPPED,
-            )
-            legacy.create_session(sid, sid, None, str(tmp_path), "local", "stopped", time.time())
-            revision = persist_fence(registry, sid, "stopping", receipt=(scope, key) if evidence != "unpaired" else None)
-            assert legacy.retain_worktree_for_exact_end(sid, revision=revision)
-            fence = read_fence(registry, sid)
-            assert fence is not None and fence.revision == revision
+            if evidence != "fenceless":
+                registry.upsert(
+                    session_id=sid, venue_id="local", cwd=str(tmp_path), secret_hex="00" * 32,
+                    state=SessionState.STOPPED,
+                )
+                legacy.create_session(sid, sid, None, str(tmp_path), "local", "stopped", time.time())
+                revision = persist_fence(
+                    registry, sid, "stopping", receipt=(scope, key) if evidence != "unpaired" else None,
+                )
+                assert legacy.retain_worktree_for_exact_end(sid, revision=revision)
+                fence = read_fence(registry, sid)
+                assert fence is not None and fence.revision == revision
+            if evidence == "mixed":
+                store.acquire(scope="session:other", dedup_key=key, kind="end-stop")
+                assert store.reserve_end_preparation(
+                    scope="session:other", alternate="unkeyed-end:other", dedup_key=key, owner="fixture", birth=birth,
+                )
             with source_retirement_admission(path) as held:
                 assert held()
             with caplog.at_level("DEBUG"), source_retirement_admission(path, successor=owner) as held:
                 with routing.routing_lock(tmp_path, deadline=time.monotonic() + 1):
                     assert held() is (evidence != "successor"), caplog.messages[-3:]
-            assert legacy.exact_end_worktree_held(sid)
+            assert legacy.exact_end_worktree_held(sid) is (evidence != "fenceless")
             receipt = store.get(scope=scope, dedup_key=key)
             assert receipt is not None and receipt.result is not None
     finally:
