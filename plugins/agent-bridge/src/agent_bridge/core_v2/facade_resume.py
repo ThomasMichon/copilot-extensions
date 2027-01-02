@@ -442,7 +442,7 @@ class _FacadeResumeMixin:
         from zdd.private_protocol import Deadline, PrivateIPCError
         from agent_bridge.session_host.deferred_cleanup import CLOSE_TIMEOUT
         from .driver_transport import DriverRemoteVenueTransport
-        from .mesh_profile import drain_venue_mesh_commands, drain_venue_readbacks, start_readback_retirement
+        from .mesh_profile import drain_venue_mesh_commands, drain_venue_readbacks, start_readback_retirement, verify_mesh_end_absence
         from .transports import TransportUnavailableError
 
         facade = cast("CoreV2SessionFacade", self)
@@ -456,6 +456,8 @@ class _FacadeResumeMixin:
                 raise TransportUnavailableError("session-end-launch-changed")
             self._require_stopped_end_snapshot(snap, None)
             self._require_stopped_end_snapshot(current, actor)
+            if actor is not None:
+                actor._require_unbound_end()
             if check_busy is not None:
                 check_busy()
 
@@ -480,12 +482,16 @@ class _FacadeResumeMixin:
                         raise TransportUnavailableError("hosted-forward-cleanup-pending")
                     if actor is None:
                         raise TransportUnavailableError("session-end-target-unconfirmed")
-                    await asyncio.wait_for(actor._verify_unbound_end_absence(remember=False), cleanup_budget())
                     mesh_drain = (
                         drain_venue_mesh_commands(transport, timeout=cleanup_budget())
                         if type(transport) is DriverRemoteVenueTransport else contextlib.nullcontext()
                     )
                     async with mesh_drain as commit_mesh:
+                        require_stopped_launch()
+                        if commit_mesh is not None and type(transport) is DriverRemoteVenueTransport:
+                            await verify_mesh_end_absence(transport, sid, cleanup_budget)
+                        else:
+                            await asyncio.wait_for(actor._verify_unbound_end_absence(remember=False), cleanup_budget())
                         require_stopped_launch()
                         cleanup_budget()
                         result = facade._remove_ended_session(sid, snap, native=native)

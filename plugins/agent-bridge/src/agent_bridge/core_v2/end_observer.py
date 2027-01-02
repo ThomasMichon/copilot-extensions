@@ -12,7 +12,7 @@ from .transports import TransportUnavailableError
 if TYPE_CHECKING:
     from .driver_transport import DriverRemoteVenueTransport
     from .session_view import CoreV2SessionRecord, SessionRegistryStore
-    from .transports import VenueTransport
+    from .transports import HostRegistration, VenueTransport
 
 
 @dataclass(frozen=True)
@@ -92,3 +92,27 @@ async def ensure_bundle(venue: DriverRemoteVenueTransport, *, read_only: bool) -
         if not read_only:
             venue._remote_bundle_path = remote_bundle
         return remote_bundle
+
+
+async def list_verified_bundle(
+    venue: DriverRemoteVenueTransport, bundle: str, session_id: str, *, require_complete: bool,
+) -> list[HostRegistration]:
+    from agent_bridge.session_host import far_side_v2
+    from .driver_transport import _registrations_from_listing
+
+    try:
+        command = far_side_v2.list_command(bundle, session_id, require_complete=require_complete)
+    except far_side_v2.FarSideError as exc:
+        raise ValueError(f"invalid list arguments: {exc.code}") from None
+    rc, out, _err = await venue._run_remote(command, timeout=venue._list_timeout_s)
+    try:
+        listing = far_side_v2.parse_list(rc, out, session_id=session_id)
+    except far_side_v2.FarSideRefusal as refusal:
+        if refusal.code == "bad-session":
+            raise ValueError("invalid session_id") from None
+        raise TransportUnavailableError(f"registration-list-{refusal.code}") from None
+    except far_side_v2.FarSideError as exc:
+        if exc.code == "no-reply":
+            await venue._invalidate_bundle(bundle)
+        raise TransportUnavailableError(f"registration-list-{exc.code}") from None
+    return _registrations_from_listing(listing, session_id=session_id, require_complete=require_complete)

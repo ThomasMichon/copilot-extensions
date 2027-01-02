@@ -44,6 +44,7 @@ from .transports import (
 )
 
 if TYPE_CHECKING:
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
     from ssh_manager import UnixEndpoint
 
 log = logging.getLogger("agent-bridge.core-v2.driver-transport")
@@ -398,6 +399,7 @@ class DriverRemoteVenueTransport:
         self._bundle_lock = asyncio.Lock()
         self._remote_bundle_path: str | None = None
         self.end_observer: ObserverBundle | None = None
+        self._end_observer_transport: MeshSshTransport | None = None
         self._secrets: dict[tuple[str, str], str] = {}
         self._stop_forward_witnesses: dict[str, dict[str, object]] = {}
         self._admitted_generated_forwards: dict[int, tuple[object, TunnelHandle, HostRegistration]] = {}
@@ -750,25 +752,10 @@ class DriverRemoteVenueTransport:
         return await self.list_registrations(session_id, require_complete=True)
 
     async def list_registrations(self, session_id: str, *, require_complete: bool = False) -> list[HostRegistration]:
-        bundle = await self._ensure_bundle(read_only=True) if require_complete else await self._ensure_bundle()
-        try:
-            command = far_side_v2.list_command(bundle, session_id, require_complete=require_complete)
-        except far_side_v2.FarSideError as exc:
-            raise ValueError(f"invalid list arguments: {exc.code}") from None
-        rc, out, _err = await self._run_remote(command, timeout=self._list_timeout_s)
-        try:
-            listing = far_side_v2.parse_list(rc, out, session_id=session_id)
-        except far_side_v2.FarSideRefusal as refusal:
-            if refusal.code == "bad-session":
-                raise ValueError("invalid session_id") from None
-            raise TransportUnavailableError(f"registration-list-{refusal.code}") from None
-        except far_side_v2.FarSideError as exc:
-            if exc.code == "no-reply":
-                await self._invalidate_bundle(bundle)
-            raise TransportUnavailableError(f"registration-list-{exc.code}") from None
+        from .end_observer import list_verified_bundle
 
-        regs = _registrations_from_listing(listing, session_id=session_id, require_complete=require_complete)
-        # A dead registrar can still have an undrained child; only its own drain removes the claim.
+        bundle = await self._ensure_bundle(read_only=True) if require_complete else await self._ensure_bundle()
+        regs = await list_verified_bundle(self, bundle, session_id, require_complete=require_complete)
         return regs if require_complete else await self._filter_live_remote_registrations(regs)
 
     async def _open_forward(

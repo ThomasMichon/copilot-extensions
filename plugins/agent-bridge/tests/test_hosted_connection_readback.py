@@ -857,6 +857,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         if case in ("end-session-residue", "end-session-pending"):
             from types import SimpleNamespace
 
+            from agent_bridge.core_v2 import end_observer
             from agent_bridge.core_v2.facade import CoreV2SessionFacade
             from agent_bridge.core_v2.facade_prompts import _TurnHandle
             from agent_bridge.core_v2.session_lineage import last_launch
@@ -907,6 +908,22 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 return []
 
             actor._transport = SimpleNamespace(venue_id=venue.venue_id, list_registrations_for_end=absent)
+            mesh._generated_identity = ("/fixture", "a" * 32)
+            venue._remote_dir = "/fixture/host-cache"
+            venue.end_observer = end_observer.ObserverBundle("fixture.pyz", 10, "b" * 64)
+
+            async def verify_bundle(reader: DriverRemoteVenueTransport, *_args: object) -> str:
+                assert reader._transport is not mesh and reader._transport._generated_identity == mesh._generated_identity
+                return "MATCH"
+
+            async def list_at_retirement(
+                reader: DriverRemoteVenueTransport, _bundle: str, session_id: str, *, require_complete: bool,
+            ) -> list[HostRegistration]:
+                assert reader._transport is not mesh and require_complete
+                return cast(list[HostRegistration], await actor._transport.list_registrations_for_end(session_id))
+
+            monkeypatch.setattr(DriverRemoteVenueTransport, "_verify_remote_bundle", verify_bundle)
+            monkeypatch.setattr(end_observer, "list_verified_bundle", list_at_retirement)
             managed_queue: list[str] = []
             legacy_queue: list[str] = []
             admitted_queue: list[str] = []
@@ -914,6 +931,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             facade._turn_handles = {sid: turn}
             facade._turn_generations = {sid: 7}
             facade._reattach_pending = set()
+            facade._adopted_hosts = set()
 
             def clear(queue: list[str]) -> int:
                 count = len(queue)
@@ -933,7 +951,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 list_pending_receipt_turns=lambda _: [],
             ), raising=False)
             monkeypatch.setattr(facade, "_clear_legacy_managed_queue", lambda _: clear(legacy_queue), raising=False)
-            monkeypatch.setattr(facade, "_oldest_legacy_managed_created_at", lambda _: None, raising=False)
+            monkeypatch.setattr(facade, "_oldest_legacy_managed_created_at", lambda _, strict=False: None, raising=False)
             monkeypatch.setattr(facade, "_has_active_turn_task", lambda _: False, raising=False)
             monkeypatch.setattr(facade, "_active_async_busy_items", lambda *_args, **_kwargs: [], raising=False)
             monkeypatch.setattr(facade, "_reconcile_pending_receipt_turns", lambda _, **_kw: None, raising=False)

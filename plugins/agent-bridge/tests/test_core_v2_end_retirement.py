@@ -2442,6 +2442,98 @@ async def test_local_launch_withdraws_only_proven_unsent_origin(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="generated mesh profiles use POSIX")
+@pytest.mark.parametrize("observation", ["empty", "replacement", "unclosed"])
+async def test_mesh_end_observes_original_venue_after_ordinary_cleanup(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observation: str,
+) -> None:
+    from ssh_manager.generated_profile import GeneratedHostProfile
+
+    from agent_bridge.core_v2 import end_observer
+    from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+
+    sid, worktree = "followup-mesh-end", "held-worktree"
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    profile = GeneratedHostProfile(
+        "fixture", "a" * 64, b"Host fixture\n HostName test.invalid\n User fixture\n StrictHostKeyChecking yes\n",
+    )
+    identity = ("/fixture", "a" * 32)
+    mesh = MeshSshTransport("fixture", generated=profile, generated_identity=identity)
+    remote_dir = "/fixture/host-cache"
+    venue = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"], remote_dir=remote_dir)
+    bundle = end_observer.ObserverBundle("fixture.pyz", 10, "b" * 64)
+    venue.end_observer = bundle
+    drained = closed = False
+    block_close = observation == "unclosed"
+    drain_profile, close = mesh.close_generated_profile_for_end, MeshSshTransport.aclose
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        replacement_host = replace(transport.registrations[sid], launch_id="replacement")
+        await facade.stop_session(sid, force=True, reap_host=True)
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None
+        facade._transports[sid] = venue
+        assert db.reserve_worktree_ownership(worktree, sid, now=time.time())
+        assert facade._retain_end_worktree(sid, receipt=None)
+
+        async def drain() -> None:
+            nonlocal drained
+            await drain_profile()
+            drained = True
+
+        async def verify(
+            observer: DriverRemoteVenueTransport, directory: str, name: str, size: int, digest: str,
+        ) -> str:
+            assert drained and observer._transport is not mesh
+            assert observer._transport._selected_generated == profile
+            assert observer._transport._generated_identity == identity
+            assert (directory, name, size, digest) == (remote_dir, bundle.name, bundle.size, bundle.digest)
+            return "MATCH"
+
+        async def listed(
+            observer: DriverRemoteVenueTransport, path: str, session_id: str, *, require_complete: bool,
+        ) -> list[HostRegistration]:
+            assert drained and not closed and observer._transport is not mesh
+            assert path == f"{remote_dir}/{bundle.name}" and session_id == sid and require_complete
+            assert db.get_worktree_ownership(worktree) is not None
+            return [replacement_host] if observation == "replacement" else []
+
+        async def finish(reader: MeshSshTransport, timeout: float, **kwargs: Any) -> bool:
+            nonlocal closed
+            if reader is not mesh and block_close:
+                return False
+            result = await close(reader, timeout=timeout, **kwargs)
+            if reader is not mesh and result:
+                assert db.get_worktree_ownership(worktree) is not None
+                closed = True
+            return result
+
+        monkeypatch.setattr(mesh, "close_generated_profile_for_end", drain)
+        monkeypatch.setattr(DriverRemoteVenueTransport, "_verify_remote_bundle", verify)
+        monkeypatch.setattr(end_observer, "list_verified_bundle", listed)
+        monkeypatch.setattr(MeshSshTransport, "aclose", finish)
+        if observation == "empty":
+            await facade._retire_ended_session(sid, actor.snapshot())
+            assert closed and facade._registry.is_ended(sid)
+            assert db.get_worktree_ownership(worktree) is None
+        else:
+            with pytest.raises(TransportUnavailableError, match="target-unconfirmed|observer-cleanup-pending"):
+                await facade._retire_ended_session(sid, actor.snapshot())
+            assert not facade._registry.is_ended(sid) and db.exact_end_worktree_held(sid)
+            assert db.get_worktree_ownership(worktree) is not None
+            assert closed is (observation == "replacement")
+        assert drained and transport.stop_calls == 1
+    finally:
+        block_close = False
+        await venue.aclose()
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("listing", ["empty", "unavailable", "changed"])
 async def test_exact_end_after_refused_first_launch_requires_current_absence(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],

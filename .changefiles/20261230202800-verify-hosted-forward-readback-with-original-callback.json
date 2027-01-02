@@ -74,6 +74,10 @@
       "type": "dev"
     },
     {
+      "plugin": "libs/zdd",
+      "type": "dev"
+    },
+    {
       "plugin": "services/chat",
       "type": "dev"
     },

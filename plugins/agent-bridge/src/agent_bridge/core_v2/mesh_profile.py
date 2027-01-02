@@ -69,6 +69,9 @@ def start_readback_retirement(owner: DriverRemoteVenueTransport) -> asyncio.Task
 
 
 async def _settle_readbacks(owner: DriverRemoteVenueTransport) -> None:
+    from agent_bridge.session_host.deferred_cleanup import CLOSE_TIMEOUT
+
+    await _settle_end_observer(owner, CLOSE_TIMEOUT)
     for sid in {sid for sid, _ in owner._retained_readback_tunnels.values()}:
         await retry_readback_forwards(owner, sid)
     if owner._retained_readback_tunnels:
@@ -133,6 +136,56 @@ async def drain_venue_mesh_commands(
         task.result()
 
         yield commit
+
+
+async def _settle_end_observer(owner: DriverRemoteVenueTransport, timeout: float) -> None:
+    observer = owner._end_observer_transport
+    if observer is not None:
+        if not await observer.aclose(timeout):
+            raise TransportUnavailableError("session-end-observer-cleanup-pending")
+        owner._end_observer_transport = None
+
+
+async def verify_mesh_end_absence(
+    owner: DriverRemoteVenueTransport, sid: str, remaining: Callable[[], float],
+) -> None:
+    """Observe the original venue after ordinary SSH admission is drained."""
+    from zdd.private_protocol import PrivateIPCError
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+    from .driver_transport import DriverRemoteVenueTransport
+    from .end_observer import list_verified_bundle
+    from .stop_forward_custody import require_original_ssh_venue
+
+    await _settle_end_observer(owner, remaining())
+    mesh = owner._transport
+    require_original_ssh_venue(mesh)
+    bundle, remote_dir = owner.end_observer, owner._remote_dir
+    if type(mesh) is not MeshSshTransport or mesh._selected_generated is None or bundle is None or remote_dir is None:
+        raise TransportUnavailableError("session-end-original-venue-unverified")
+    reader = MeshSshTransport(
+        mesh.host_alias, generated=mesh._selected_generated, generated_identity=mesh._generated_identity,
+    )
+    owner._end_observer_transport = reader
+
+    async def verify() -> None:
+        observer = DriverRemoteVenueTransport(
+            reader, venue_id=owner.venue_id, child_argv=owner._child_argv, remote_dir=remote_dir,
+            list_timeout_s=remaining(),
+        )
+        if await observer._verify_remote_bundle(remote_dir, bundle.name, bundle.size, bundle.digest) != "MATCH":
+            raise TransportUnavailableError("preprovisioned-remote-observer-unavailable")
+        if await list_verified_bundle(observer, f"{remote_dir}/{bundle.name}", sid, require_complete=True):
+            raise TransportUnavailableError("session-end-target-unconfirmed")
+
+    try:
+        timeout = remaining()
+        await asyncio.wait_for(verify(), timeout)
+    finally:
+        try:
+            timeout = remaining()
+        except (PrivateIPCError, TimeoutError):
+            timeout = 0.0
+        await _settle_end_observer(owner, timeout)
 
 
 class GeneratedForwardUnavailable(TransportUnavailableError):
