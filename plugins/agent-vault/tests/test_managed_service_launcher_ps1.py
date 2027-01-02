@@ -453,12 +453,20 @@ def _assert_launcher_only_publication(fixture: ServiceFixture, shell: str, tmp_p
             )
             environment = dict(
                 fixture.environment, PATH=fixture.environment["PROBE_MANAGER_PATH"],
-                FIXTURE_REFUSE="digest", USERPROFILE=str(windows_profile), HOME=str(windows_profile),
+                FIXTURE_REFUSE="preview", USERPROFILE=str(windows_profile), HOME=str(windows_profile),
             )
             for name in ("COPILOT_EXTENSIONS_CONTEXT", "AGENT_RT_FOLLOW", "AGENT_RT_ROOT",
                          "AGENT_VAULT_INSTALLATION_ID", "AGENT_VAULT_INSTALL_PROFILE",
                          "COPILOT_EXTENSIONS_HUMAN_UTF8", "COPILOT_PLUGIN_INSTALL_SMOKE"):
                 environment.pop(name, None)
+            result = _run(shell, harness, environment)
+            assert result.returncode == 0, result.stderr
+            preview = json.loads(result.stdout)
+            assert preview["State"] == "preview" and preview["ObservedVersion"] == "2.0.0"
+            assert all(path.read_bytes() == data for path, data in original.items())
+            assert sorted(bin_dir.iterdir()) == [resolver]
+            assert not (stable / ".install.lock").exists()
+            environment["FIXTURE_REFUSE"] = "digest"
             result = _run(shell, harness, environment)
             assert result.returncode != 0
             assert "reviewed launcher or UV changed" in result.stderr
@@ -468,14 +476,6 @@ def _assert_launcher_only_publication(fixture: ServiceFixture, shell: str, tmp_p
             assert result.returncode != 0
             assert all(path.read_bytes() == data for path, data in original.items())
             assert sorted(bin_dir.iterdir()) == [resolver]
-            environment["FIXTURE_REFUSE"] = "preview"
-            result = _run(shell, harness, environment)
-            assert result.returncode == 0, result.stderr
-            preview = json.loads(result.stdout)
-            assert preview["State"] == "preview" and preview["ObservedVersion"] == "2.0.0"
-            assert all(path.read_bytes() == data for path, data in original.items())
-            assert sorted(bin_dir.iterdir()) == [resolver]
-            assert not (stable / ".install.lock").exists()
             environment["FIXTURE_REFUSE"] = "race"
             result = _run(shell, harness, environment)
             assert result.returncode != 0
