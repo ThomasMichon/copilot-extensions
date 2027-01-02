@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from time import monotonic
 from typing import Any, Callable, TypeVar, cast
 
 _windows_ctypes: Any = ctypes
@@ -27,6 +28,7 @@ _BACKLOG = 32
 _SYNCHRONIZE = 0x00100000
 _PROCESS_ACCESS = _SYNCHRONIZE | 0x0001 | 0x0800 | 0x1000
 _WAIT_TIMEOUT = 0x102
+_ERROR_ACCESS_DENIED = 5
 _CREATE_SUSPENDED = 0x00000004
 _PROCESS_DUP_HANDLE = 0x0040
 _DUPLICATE_SAME_ACCESS = 0x00000002
@@ -112,13 +114,13 @@ class WindowsDaemonProcess:
         process._handle = handle
         return process
 
-    def poll(self) -> int | None:
+    def _observe(self, milliseconds: int) -> int | None:
         from ctypes import wintypes
 
         if self.returncode is not None:
             return self.returncode
         kernel = _kernel32()
-        result = kernel.WaitForSingleObject(self._handle, 0)
+        result = kernel.WaitForSingleObject(self._handle, milliseconds)
         if result == _WAIT_TIMEOUT:
             return None
         if result != 0:
@@ -129,24 +131,33 @@ class WindowsDaemonProcess:
         self.returncode = code.value
         return self.returncode
 
+    def poll(self) -> int | None:
+        return self._observe(0)
+
     def wait(self, timeout: float | None = None) -> int:
         if self.returncode is not None:
             return self.returncode
         if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
             raise ValueError("timeout must be finite and nonnegative")
         milliseconds = 0xFFFFFFFF if timeout is None else min(math.ceil(timeout * 1000), 0xFFFFFFFE)
-        result = _kernel32().WaitForSingleObject(self._handle, milliseconds)
-        if result == _WAIT_TIMEOUT:
-            raise subprocess.TimeoutExpired(self.args, cast(float, timeout))
-        code = self.poll()
+        code = self._observe(milliseconds)
         if code is None:
-            raise OSError("daemon wait did not observe process exit")
+            raise subprocess.TimeoutExpired(self.args, cast(float, timeout))
         return code
 
-    def terminate(self) -> None:
-        if self.poll() is None and not _kernel32().TerminateProcess(self._handle, 1):
-            if self.poll() is None:
-                raise _windows_ctypes.WinError(_windows_ctypes.get_last_error())
+    def terminate(self, *, exit_timeout: float | None = None) -> None:
+        end = monotonic() + exit_timeout if exit_timeout is not None else None
+        if self.poll() is not None or _kernel32().TerminateProcess(self._handle, 1):
+            return
+        code = _windows_ctypes.get_last_error()
+        error = _windows_ctypes.WinError(code)
+        try:
+            timeout = max(0.0, end - monotonic()) if end is not None and code == _ERROR_ACCESS_DENIED else 0.0
+            self.wait(timeout)
+        except subprocess.TimeoutExpired:
+            raise error from None
+        except OSError as cause:
+            raise error from cause
 
     kill = terminate
 

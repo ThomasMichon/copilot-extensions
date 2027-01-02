@@ -1813,6 +1813,9 @@ disposable** instances and observed-exit finite control records. It never
 signals a live process by default: expired live instances remain held, including
 their supervisors. Explicit lifecycle owners may opt into `terminate=True`;
 that retains the existing identity, lease, protection and self-cleanup checks.
+On Windows, if termination is denied after the process identity is verified,
+cleanup waits for exit on that same handle within the remaining stop budget.
+Without observed exit it preserves the refusal and leaves the record held.
 Resident production records are preserved unless their own guard marked them
 `finished` (see below); unexpired disposable records are preserved.
 An optional absolute, unredirected `runtime_root` selects only records with that
