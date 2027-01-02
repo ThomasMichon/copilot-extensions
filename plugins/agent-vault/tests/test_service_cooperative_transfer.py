@@ -72,7 +72,12 @@ class FixtureOwner:
                 self.fail == "stalled_after_restore" and self.trace[-1] == "restore"
             ):
                 self.recovery_cancelled.set()
-        return self.snapshot()
+        observed = self.snapshot()
+        if self.fail in {"transient_transfer_contradiction", "transient_read_contradiction"} and (
+            observed.writer == self.incoming.peer and observed.admitted == self.original.writer
+        ):
+            self.observed = replace(observed, admitted=None)
+        return observed
 
     def authorize(
         self,
@@ -100,7 +105,11 @@ class FixtureOwner:
             self.observed = replace(self.observed, writer=writer, admitted=None)
             return False
         self.incoming_lease.acquire(expected_file_identity=self.identity)
-        admitted = self.original.admitted if self.fail == "contradictory" else None
+        admitted = (
+            self.original.admitted
+            if self.fail in {"contradictory", "transient_transfer_contradiction"}
+            else None
+        )
         if self.fail == "unknown_admission":
             admitted = "unknown"
         self.observed = replace(self.observed, writer=self.incoming.peer, admitted=admitted)
@@ -126,6 +135,8 @@ class FixtureOwner:
         assert self.incoming_lease.held_file_identity() == self.identity
         assert self.transfer_attempt == attempt_id
         self.trace.append("read-primary")
+        if self.fail == "transient_read_contradiction":
+            self.observed = replace(self.observed, admitted=self.original.admitted)
         if self.fail == "foreign_read":
             candidate = replace(candidate, cache_scope=("another", "cache"))
         read_attempt = "previous-attempt" if self.fail == "stale_read" else attempt_id
@@ -211,15 +222,16 @@ def test_scoped_primary_pins_the_store_during_selection_aba(
     assert not instance._store_pinned
 
 
-@pytest.mark.parametrize("decrypts", [False, True])
+@pytest.mark.parametrize("result", ["no_decryption", "decrypted", "removed_during_read"])
 def test_scoped_primary_never_attests_a_synthesized_empty_store(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    decrypts: bool,
+    result: str,
 ) -> None:
     root = tmp_path / "cache"
     root.mkdir()
-    (root / "credential-cache.enc").write_bytes(b"fixture")
+    primary = root / "credential-cache.enc"
+    primary.write_bytes(b"fixture")
     (root / "credential-cache.key").write_bytes(b"fixture")
     monkeypatch.setenv(CACHE_ENABLE_ENV, "1")
     monkeypatch.setattr(cache_recovery, "selected_cache", lambda _root: (root, None))
@@ -230,12 +242,53 @@ def test_scoped_primary_never_attests_a_synthesized_empty_store(
     class Cipher:
         def decrypt(self, raw: bytes) -> bytes:
             decrypted.append(raw)
+            if result == "removed_during_read":
+                primary.unlink()
             return b'{"v":1,"entries":{}}'
 
-    monkeypatch.setattr(instance, "_get_fernet", lambda **_: Cipher() if decrypts else None)
+    monkeypatch.setattr(
+        instance,
+        "_get_fernet",
+        lambda **_: None if result == "no_decryption" else Cipher(),
+    )
     actual = cache_protection.inspect_scoped_primary(instance)
-    assert actual == (("readable", ("cache", "cache")) if decrypts else ("unreadable", None))
-    assert decrypted == ([b"fixture"] if decrypts else [])
+    assert actual == (
+        ("readable", ("cache", "cache")) if result == "decrypted" else ("unreadable", None)
+    )
+    assert decrypted == ([] if result == "no_decryption" else [b"fixture"])
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_alias_cannot_be_a_distinct_route(tmp_path: Path, windows: bool) -> None:
+    context: Literal["windows-interactive", "unix-user"]
+    if windows:
+        transport = "pipe"
+        original, candidate_address = r"\\.\pipe\Vault-Fixture", r"\\.\pipe\VAULT-fixture"
+        context = "windows-interactive"
+    else:
+        transport = "unix"
+        original, candidate_address = "/tmp/vault.sock", "/tmp//vault.sock"
+        context = "unix-user"
+    incumbent = PeerIdentity(123, "41", "fixture")
+    peer = PeerIdentity(124, "44", "fixture")
+    route = Endpoint(transport, original, incumbent.pid)
+    candidate = transfer.Candidate(
+        peer,
+        Endpoint(transport, candidate_address, peer.pid),
+        "new",
+        "selection",
+        context,
+        ("device", "inode"),
+        ("configured", "selected"),
+    )
+    initial = transfer.Observation(route, incumbent, incumbent, candidate.selection)
+    owner = FixtureOwner(tmp_path, initial, candidate)
+    try:
+        with pytest.raises(ValueError, match="distinct bound peers"):
+            transfer.CooperativeTransfer(initial, candidate, owner, Deadline(1))
+        assert owner.trace == [] and owner.snapshot() == initial
+    finally:
+        owner.incumbent_lease.release()
 
 
 @contextmanager
@@ -299,6 +352,8 @@ def native_channel(
         ("stalled_before_restore", "unconfirmed", ["transfer"]),
         ("stalled_after_restore", "unconfirmed", ["transfer", "restore"]),
         ("contradictory", "unconfirmed", ["transfer"]),
+        ("transient_transfer_contradiction", "unconfirmed", ["transfer"]),
+        ("transient_read_contradiction", "unconfirmed", ["transfer", "read-primary"]),
         ("unknown_admission", "unconfirmed", ["transfer"]),
         ("missing_primary", "aborted", ["transfer", "read-primary", "restore"]),
         ("foreign_read", "aborted", ["transfer", "read-primary", "restore"]),

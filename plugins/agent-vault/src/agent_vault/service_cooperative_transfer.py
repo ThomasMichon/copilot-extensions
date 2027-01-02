@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 import uuid
 from collections.abc import Callable
@@ -22,6 +23,15 @@ _CONTRACT = "agent-vault.cooperative-prepare"
 _VERSION = 1
 _RECOVERY_SECONDS = 2.0
 Verdict = Literal["committed", "aborted", "refused", "unconfirmed"]
+_TransferVerdict = Literal["ready", "restore", "unconfirmed"]
+
+
+def _route_address(endpoint: Endpoint) -> str:
+    if endpoint.transport == "pipe":
+        return endpoint.address.casefold()
+    if os.name == "nt":
+        return posixpath.normpath(endpoint.address)
+    return os.path.realpath(endpoint.address)
 
 
 @dataclass(frozen=True)
@@ -212,7 +222,11 @@ class CooperativeTransfer:
             or incumbent.writer.principal != candidate.peer.principal
             or incumbent.route.installation_id != candidate.endpoint.installation_id
             or incumbent.route.transport != candidate.endpoint.transport
-            or incumbent.route.address == candidate.endpoint.address
+            or not is_local_native_endpoint(
+                incumbent.route,
+                is_windows=candidate.context == "windows-interactive",
+            )
+            or _route_address(incumbent.route) == _route_address(candidate.endpoint)
         ):
             raise ValueError("Vault transaction requires distinct bound peers and one incumbent")
         self._incumbent = incumbent
@@ -267,7 +281,10 @@ class CooperativeTransfer:
                     return "refused"
                 self._deadline.remaining()
                 effects_started = True
-                if not self._transfer_and_read():
+                transferred = self._transfer_and_read()
+                if transferred == "unconfirmed":
+                    return "unconfirmed"
+                if transferred == "restore":
                     return self._abort_transfer()
                 if self._owner.publish_route(self._deadline) is not True:
                     return "unconfirmed"
@@ -292,33 +309,35 @@ class CooperativeTransfer:
         except (OSError, RuntimeError, ValueError):
             return "unconfirmed" if effects_started else "refused"
 
-    def _transfer_and_read(self) -> bool:
+    def _transfer_and_read(self) -> _TransferVerdict:
         successor = self._candidate
         ready = Observation(self._incumbent.route, successor.peer, None, successor.selection)
         try:
             attempt_id = uuid.uuid4().hex
-            if (
-                self._owner.transfer_writer(attempt_id, self._deadline) is not True
-                or self._observe(self._deadline) != ready
-            ):
-                return False
+            transferred = self._owner.transfer_writer(attempt_id, self._deadline)
+            actual = self._observe(self._deadline)
+            if not self._can_restore(actual):
+                return "unconfirmed"
+            if transferred is not True or actual != ready:
+                return "restore"
             read = self._owner.read_primary(successor, attempt_id, self._deadline)
+            actual = self._observe(self._deadline)
+            if not self._can_restore(actual):
+                return "unconfirmed"
             verified = bool(
                 type(read) is PrimaryRead
                 and read.candidate == successor
                 and read.attempt_id == attempt_id
                 and read.complete_primary is True
                 and read.noninteractive is True
-                and self._observe(self._deadline) == ready
+                and actual == ready
             )
             self._deadline.remaining()
-            return verified
+            return "ready" if verified else "restore"
         except (OSError, RuntimeError, ValueError):
-            return False
+            return "restore"
 
-    def _abort_transfer(self) -> Verdict:
-        recovery = Deadline(_RECOVERY_SECONDS)
-        observed = self._observe(recovery)
+    def _can_restore(self, observed: Observation) -> bool:
         original = self._incumbent
         paired = (
             observed.writer == original.writer
@@ -326,12 +345,18 @@ class CooperativeTransfer:
             or observed.writer in (self._candidate.peer, "vacant")
             and observed.admitted is None
         )
-        if (
+        return (
             observed.route == original.route
             and observed.selection == original.selection
             and paired
+        )
+
+    def _abort_transfer(self) -> Verdict:
+        recovery = Deadline(_RECOVERY_SECONDS)
+        if (
+            self._can_restore(self._observe(recovery))
             and self._owner.restore_incumbent(recovery) is True
-            and self._observe(recovery) == original
+            and self._observe(recovery) == self._incumbent
         ):
             return "aborted"
         return "unconfirmed"

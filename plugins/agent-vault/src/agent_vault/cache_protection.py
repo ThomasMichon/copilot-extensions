@@ -34,9 +34,13 @@ def inspect_scoped_primary(cache: PersistentCache) -> tuple[str, tuple[str, str]
             finally:
                 cache._store_pinned = pinned
             cache._refresh_selection()
-            if cache_enabled_state() is True and scope == (
-                cache_recovery.source_key(cache._root_dir),
-                cache_recovery.source_key(cache._base_dir),
+            if (
+                cache_enabled_state() is True
+                and scope == (
+                    cache_recovery.source_key(cache._root_dir),
+                    cache_recovery.source_key(cache._base_dir),
+                )
+                and _path_exists(cache._cache_file)
             ):
                 return "readable", scope
     except (OSError, RuntimeError, ValueError, ImportError):

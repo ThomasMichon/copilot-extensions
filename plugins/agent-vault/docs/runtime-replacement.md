@@ -195,7 +195,8 @@ endpoint, configuration selection and primary cache scope against the offer.
 Preparation does not hand over the lease, publish discovery, retire
 the predecessor, or move credentials. A missing or incompatible legacy
 peer cannot participate. The owner sends a fresh challenge for each private
-read; cancellation during preparation prevents any later commit.
+read; cancellation during preparation prevents any later commit. Two aliases
+for one native address are not distinct peers' routes.
 
 An explicit commit rechecks both peers, selection and the owner's
 pair-scoped consent inside the native fence. Both generations stay
@@ -204,7 +205,8 @@ an independently verified successful read of the required primary cache
 targets for that exact writer acquisition, without prompting, before the
 route can change. Incoming admission
 opens separately, after positive route readback while both peers are still
-non-admitting. Unknown admission is not proof of closure. Before
+non-admitting. Unknown admission is not proof of closure, and later readback
+cannot erase contradictory custody observed in the attempt. Before
 publication, abort recovery requires unambiguous
 custody (including a positively vacant lease) and positive incumbent route,
 writer and admission readback. Recovery and both readbacks share a bounded
