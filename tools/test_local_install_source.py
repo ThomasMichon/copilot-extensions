@@ -4103,6 +4103,8 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     source, snapshot = native_source
     with source.project_inputs(snapshot, "demo-app") as (selected, inputs):
         selection = source.native_selection(selected, inputs)
+        lock_id = inputs.receipt()["lock_id"]
+        prepared_app = snapshot / selected.project["application"]
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -4112,6 +4114,7 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     monkeypatch.setenv("UV_OFFLINE", "1")
     monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
     root = tmp_path / "app"
+    root.mkdir(mode=0o700)
     legacy = root / "versions" / "0.9"
     old_python = legacy / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     old_python.parent.mkdir(parents=True)
@@ -4135,6 +4138,15 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
         source.install_application(snapshot, "demo-app", selected.payload, collision, short_stage=True, **options)
     assert (existing / "preserved").read_bytes() == b"existing generation"
     assert list(existing.parent.iterdir()) == [existing]
+    artifact_helper = prepared_app / "runtime" / "runtime_application_artifacts.py"
+    saved_helper = artifact_helper.with_suffix(".original")
+    artifact_helper.rename(saved_helper)
+    try:
+        with pytest.raises(ValueError, match="missing its artifact owner"):
+            source.install_application(snapshot, "demo-app", selected.payload, root, short_stage=True, **options)
+        assert list(legacy.parent.iterdir()) == [legacy]
+    finally:
+        saved_helper.rename(artifact_helper)
     assert source.main([
         "--install-source", str(snapshot), "--component", "demo-app", "--payload", str(selected.payload),
         "--stage-short-application", "--root", str(root), "--uv", str(options["uv"]),
@@ -4153,6 +4165,12 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     assert json.loads(before)["version"] == version
     assert source.install_application(snapshot, "demo-app", selected.payload, root, short_stage=True, **options) == result
     assert receipt.read_bytes() == before
+    binding = {
+        "component": "demo-app", "payload_hash": selection["payload_hash"], "profile_lock_id": lock_id,
+    }
+    seal = slot / ".application-artifacts.json"
+    inventory = json.loads(seal.read_bytes())
+    assert inventory["logical_version"] == version and inventory["binding"] == binding
     with pytest.raises(ValueError, match="short application candidate already owns"):
         source.install_application(snapshot, "demo-app", selected.payload, root, **options)
     assert all(path.read_bytes() == b"0.9\n" for path in selectors)
@@ -4216,6 +4234,7 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     owner.rename(slot / ".fixture-missing-ownership")
     unbound = launch()
     assert unbound.returncode != 0 and not unbound.stdout
+    (slot / ".fixture-missing-ownership").rename(owner)
 
     failed_root = tmp_path / "failed-app"
 
@@ -4223,22 +4242,193 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
         (candidate / "partial-build").write_bytes(b"retain this incomplete candidate")
         raise RuntimeError("fixture construction stopped")
 
-    monkeypatch.setattr(source.engine, "_construct", fail_build)
-    with pytest.raises(RuntimeError, match="fixture construction stopped"):
-        source.install_application(snapshot, "demo-app", selected.payload, failed_root, short_stage=True, **options)
-    partial = failed_root / "versions" / slot.name
-    with pytest.raises(source.engine.HealthRepairRequired):
-        source.install_application(snapshot, "demo-app", selected.payload, failed_root, short_stage=True, **options)
-    assert (partial / "partial-build").read_bytes() == b"retain this incomplete candidate"
-    assert not (partial / ".install-complete.json").exists()
-    assert not any((failed_root / name).exists() for name in ("current-version", "last-known-good"))
+    with monkeypatch.context() as failing:
+        failing.setattr(source.engine, "_construct", fail_build)
+        with pytest.raises(RuntimeError, match="fixture construction stopped"):
+            source.install_application(snapshot, "demo-app", selected.payload, failed_root, short_stage=True, **options)
+        partial_slot = failed_root / "versions" / slot.name
+        with pytest.raises(source.engine.HealthRepairRequired):
+            source.install_application(snapshot, "demo-app", selected.payload, failed_root, short_stage=True, **options)
+        assert (partial_slot / "partial-build").read_bytes() == b"retain this incomplete candidate"
+        assert not (partial_slot / ".install-complete.json").exists()
+        assert not any((failed_root / name).exists() for name in ("current-version", "last-known-good"))
 
+    from installer_engine_short_slot import artifact_owner
+
+    artifacts = artifact_owner(root, prepared_app)
+    retire_owner = artifacts.ShortApplicationSlot(runtime, root, version)
+    retire = retire_owner.retire_unpublished
+    cleanup_receipt = tmp_path / "short-cleanup.json"
+    deadline = time.monotonic() + 60
+    with pytest.raises(ValueError, match="external prepared application"):
+        source.engine.open_short_slot(runtime, root, version, slot)
+    foreign_owner = tmp_path / "foreign-owner"
+    (foreign_owner / "runtime").mkdir(parents=True)
+    (foreign_owner / "runtime" / artifact_helper.name).write_text(
+        'raise AssertionError("unverified owner code must not execute")\n', encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="artifact owner is unverified"):
+        source.engine.open_short_slot(runtime, root, version, foreign_owner)
+    assert _module_path(artifacts).samefile(_module_path(source.engine).with_name(artifact_helper.name))
+    with monkeypatch.context() as unsupported:
+        unsupported.setattr(artifacts, "os", SimpleNamespace(name="nt"))
+        with pytest.raises(NotImplementedError, match="durable directory ordering"):
+            retire(binding, cleanup_receipt, deadline=deadline)
+        assert seal.is_file() and receipt.read_bytes() == before
+        assert not cleanup_receipt.exists() and not retire_owner.retirement_record.exists()
+    if os.name == "nt":
+        with pytest.raises(NotImplementedError, match="durable directory ordering"):
+            retire(binding, cleanup_receipt, deadline=deadline)
+        return
+    root.chmod(0o770)
+    try:
+        with pytest.raises(PermissionError, match="owner-controlled installation root"):
+            retire(binding, cleanup_receipt, deadline=deadline)
+    finally:
+        root.chmod(0o700)
+    with pytest.raises(ValueError, match="selector names the short candidate"):
+        retire(binding, cleanup_receipt, deadline=deadline)
+    selectors[0].write_bytes(b"0.9\n")
+    with runtime.retention_lease(root, version, short_slot=slot):
+        with pytest.raises(RuntimeError, match="retirement is busy"):
+            retire(binding, cleanup_receipt, deadline=deadline)
+    scans = 0
+
+    def processes(**_kw: Any) -> list[int]:
+        nonlocal scans
+        scans += 1
+        return [42]
+
+    with monkeypatch.context() as live:
+        live.setattr(runtime, "_iter_all_pids", processes)
+        live.setattr(runtime, "_pid_cmdline_argv0", lambda _pid: str(python))
+        live.setattr(runtime, "_pid_image_path", lambda _pid: None)
+        with pytest.raises(RuntimeError, match="selected or in use"):
+            retire(binding, cleanup_receipt, deadline=deadline)
+    assert scans == 1
+    published = slot / "install-success.json"
+    published.write_bytes(b"an install-success marker is never staged evidence\n")
+    with pytest.raises(ValueError, match="requires its publication owner"):
+        retire(binding, cleanup_receipt, deadline=deadline)
+    published.unlink()
+    saved_seal = tmp_path / "original-seal.json"
+    unissued = tmp_path / "unissued-cleanup.json"
+    artifacts.prepare_cleanup(slot, binding, unissued, deadline=deadline, logical_version=version)
+    seal.rename(saved_seal)
+    with pytest.raises(ValueError, match="receipt was not issued"):
+        retire(binding, unissued, deadline=deadline)
+    with pytest.raises(FileNotFoundError):
+        retire(binding, cleanup_receipt, deadline=deadline)
+    saved_seal.rename(seal)
+    unrelated = home / ".local" / "bin" / "unrelated-launcher"
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_bytes(b"retirement must not inspect or remove this\n")
+    (slot / "unsealed-artifact").write_bytes(b"preserve unknown artifact\n")
+    with pytest.raises(RuntimeError, match="inventory changed"):
+        retire(binding, cleanup_receipt, deadline=deadline)
+    (slot / "unsealed-artifact").unlink()
+    assert not cleanup_receipt.exists() and receipt.read_bytes() == before
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    original_publish = publication._publish_receipt
+    uncommitted_cleanup = tmp_path / "uncommitted-cleanup.json"
+    synced = []
+    original_sync = artifacts._sync_directory
+
+    def record_sync(path: Path) -> None:
+        original_sync(path)
+        synced.append((path, slot.exists()))
+
+    def interrupt_issuer(staged: Path, target: Path) -> None:
+        if target.name == retire_owner.retirement_record.name:
+            assert synced == [(tmp_path, True)]
+            raise PermissionError("fixture issuance interrupted")
+        original_publish(staged, target)
+
+    with monkeypatch.context() as issuing:
+        issuing.setattr(publication, "_publish_receipt", interrupt_issuer)
+        issuing.setattr(artifacts, "_sync_directory", record_sync)
+        with pytest.raises(PermissionError, match="fixture issuance interrupted"):
+            retire(binding, uncommitted_cleanup, deadline=deadline)
+    assert not list(root.glob(".retirement-*"))
+    assert uncommitted_cleanup.is_file() and seal.is_file() and receipt.read_bytes() == before
+    with pytest.raises(ValueError, match="receipt was not issued"):
+        retire(binding, uncommitted_cleanup, deadline=deadline)
+
+    with monkeypatch.context() as external:
+        external.setattr(sys, "_base_executable", str(tmp_path / "unrelated-base"), raising=False)
+        external.setattr(artifacts, "_sync_directory", record_sync)
+        original_unlink = Path.unlink
+
+        def interrupt(path: Path, *args: Any, **kwargs: Any) -> None:
+            if path.name == "runtime-source.json":
+                assert synced[-3:] == [(tmp_path, True), (root, True), (slot.parent, True)]
+                raise PermissionError("fixture removal interrupted")
+            original_unlink(path, *args, **kwargs)
+
+        with monkeypatch.context() as first:
+            first.setattr(Path, "unlink", interrupt)
+            with pytest.raises(PermissionError, match="fixture removal interrupted"):
+                retire(binding, cleanup_receipt, deadline=deadline)
+        original_cleanup = cleanup_receipt.read_bytes()
+        copied_cleanup = tmp_path / "copied-cleanup.json"
+        cleanup_receipt.rename(copied_cleanup)
+        shutil.copy2(copied_cleanup, cleanup_receipt)
+        try:
+            with pytest.raises(ValueError, match="original issued receipt"):
+                retire(binding, cleanup_receipt, deadline=deadline)
+        finally:
+            copied_cleanup.replace(cleanup_receipt)
+        original_state = publication.state_path
+
+        def replace_after_preflight(path: Path, **kwargs: Any) -> object:
+            state = original_state(path, **kwargs)
+            if path.name == cleanup_receipt.name:
+                path.rename(copied_cleanup)
+                shutil.copy2(copied_cleanup, path)
+            return state
+
+        with monkeypatch.context() as racing:
+            racing.setattr(publication, "state_path", replace_after_preflight)
+            try:
+                with pytest.raises(ValueError, match="original issued receipt"):
+                    retire(binding, cleanup_receipt, deadline=deadline)
+                assert (slot / "runtime-source.json").is_file()
+            finally:
+                copied_cleanup.replace(cleanup_receipt)
+
+        def interrupt_settlement(path: Path, *args: Any, **kwargs: Any) -> None:
+            if path.name == retire_owner.retirement_record.name:
+                assert synced[-1] == (slot.parent, False)
+                raise PermissionError("fixture settlement interrupted")
+            original_unlink(path, *args, **kwargs)
+
+        with monkeypatch.context() as settling:
+            settling.setattr(Path, "unlink", interrupt_settlement)
+            with pytest.raises(PermissionError, match="fixture settlement interrupted"):
+                retire(binding, cleanup_receipt, deadline=deadline)
+        assert not slot.exists()
+        with pytest.raises(ValueError, match="settlement of its prior retirement"):
+            source.install_application(snapshot, "demo-app", selected.payload, root, short_stage=True, **options)
+        retire(binding, cleanup_receipt, deadline=deadline)
+        assert cleanup_receipt.read_bytes() == original_cleanup
+    assert not slot.exists() and cleanup_receipt.is_file()
+    assert source.install_application(snapshot, "demo-app", selected.payload, root, short_stage=True, **options) == result
+    with pytest.raises(ValueError, match="receipt was not issued"):
+        retire(binding, cleanup_receipt, deadline=deadline)
+    assert receipt.is_file()
+    fresh_cleanup = tmp_path / "fresh-short-cleanup.json"
+    retire(binding, fresh_cleanup, deadline=deadline)
+    assert not slot.exists() and fresh_cleanup.is_file()
+    assert cleanup_receipt.read_bytes() == original_cleanup
+    assert unrelated.read_bytes() == b"retirement must not inspect or remove this\n"
+    assert all(path.read_bytes() == b"0.9\n" for path in selectors)
+    assert old_python.read_bytes() == b"incumbent"
 
 def test_short_application_budget_counts_windows_working_directory_and_payload_paths(
     application_adapter: SimpleNamespace,
 ) -> None:
     from pathlib import PureWindowsPath
-    from installer_engine_short_slot import check_windows_paths
+    from runtime_application_artifacts import check_windows_paths
 
     check_windows_paths(PureWindowsPath("C:/applications") / ("x" * 190))
     with pytest.raises(ValueError, match="limit 259"):
