@@ -15,8 +15,6 @@ import pytest
 
 from agent_procutil import _daemon_instance_store as store
 from agent_procutil import _daemon_instance_clock as lease_clock
-from agent_procutil import _daemon_instance_identity as identity
-from agent_procutil import daemon_broker as broker
 from agent_procutil.daemon_instances import DaemonInstanceReceipt, InstanceCleanupResult, TEST_CONTEXT_ENV
 
 
@@ -25,13 +23,16 @@ from agent_procutil.daemon_instances import DaemonInstanceReceipt, InstanceClean
     pytest.param(True, 5, False, None, id="access-denied-unconfirmed"),
     pytest.param(True, 1314, False, None, id="different-permission-error"),
     pytest.param(True, 5, False, 2, id="access-denied-before-termination"),
-    pytest.param(True, 5, False, 3, id="failed-poll-after-termination"),
-    pytest.param(True, 5, False, 4, id="failed-bounded-wait-after-termination"),
+    pytest.param(True, 1314, False, 3, id="failed-zero-wait-after-termination"),
+    pytest.param(True, 5, False, 3, id="failed-bounded-wait-after-termination"),
     pytest.param(False, 5, False, None, id="reused-pid"),
 ])
 def test_windows_daemon_stop_settles_only_with_exit_on_the_pinned_handle(
     monkeypatch: pytest.MonkeyPatch, same_birth: bool, error_code: int, signals: bool, failed_wait: int | None,
 ) -> None:
+    from agent_procutil import _daemon_instance_identity as identity
+    from agent_procutil import daemon_broker as broker
+
     pid, handle = 731, 42
     last_error = 0
     exited = False
@@ -78,11 +79,11 @@ def test_windows_daemon_stop_settles_only_with_exit_on_the_pinned_handle(
         with pytest.raises(PermissionError) as exc:
             identity.stop_identity(pid, "expected", timeout=3)
         assert exc.value is failure
-        assert exc.value.__cause__ is (observation_error if failed_wait in (3, 4) else None)
+        assert exc.value.__cause__ is (observation_error if failed_wait == 3 else None)
 
     assert all(native_handle == handle for native_handle, _ in waits)
     issued_stop = same_birth and failed_wait != 2
-    assert [ms for _, ms in waits if ms] == ([2000] if issued_stop and error_code == 5 and failed_wait != 3 else [])
+    assert [ms for _, ms in waits if ms] == ([2000] if issued_stop and error_code == 5 else [])
     if issued_stop:
         kernel.TerminateProcess.assert_called_once_with(handle, 1)
     else:
