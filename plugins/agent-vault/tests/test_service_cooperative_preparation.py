@@ -21,7 +21,14 @@ from single_instance_lease import AlreadyRunningError, SingleInstance
 from zdd.private_protocol import Channel, Deadline, PeerIdentity, read_frame, write_frame
 from zdd.private_receiver import GuardedChannel
 
-from agent_vault import cache_machine, cache_recovery, config, service_generation, serving_context
+from agent_vault import (
+    cache_machine,
+    cache_protection,
+    cache_recovery,
+    config,
+    service_generation,
+    serving_context,
+)
 from agent_vault import service_cooperative_preparation as preparation
 from agent_vault.cache import CACHE_ENABLE_ENV, PersistentCache
 from agent_vault.cache_dpapi import CacheProtectionError
@@ -313,3 +320,43 @@ def test_bound_read_compares_ctime_only_within_the_same_stat_source(
             cache_machine._read(primary, expected=expected)
     else:
         assert cache_machine._read(primary, expected=expected) == b"fixture-encrypted-store"
+
+
+@pytest.mark.parametrize("replace_key", [False, True])
+def test_scoped_primary_revalidates_the_fernet_key_used_by_the_real_cipher(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replace_key: bool,
+) -> None:
+    pytest.importorskip("Cryptodome")
+    from agent_vault.protected_crypto import Fernet
+
+    root = tmp_path / "synthetic-cache"
+    root.mkdir()
+    key_path = root / "credential-cache.key"
+    primary = root / "credential-cache.enc"
+    fixture_key = Fernet.generate_key()
+    key_path.write_bytes(fixture_key)
+    primary.write_bytes(Fernet(fixture_key).encrypt(b'{"v":1,"entries":{}}'))
+    monkeypatch.setenv(CACHE_ENABLE_ENV, "1")
+    monkeypatch.setattr(cache_recovery, "selected_cache", lambda _root: (root, None))
+    monkeypatch.setattr(cache_recovery, "source_key", lambda selected: selected.name)
+    original_decrypt = Fernet.decrypt
+    reads = []
+
+    def decrypt(cipher: Fernet, encrypted: bytes | str) -> bytes:
+        plaintext = original_decrypt(cipher, encrypted)
+        reads.append(True)
+        if replace_key:
+            replacement = root / "replacement"
+            replacement.write_bytes(Fernet.generate_key())
+            replacement.replace(key_path)
+        return plaintext
+
+    monkeypatch.setattr(Fernet, "decrypt", decrypt)
+    scope = (root.name, root.name)
+    assert cache_protection.inspect_scoped_primary(
+        PersistentCache(root),
+        expected_scope=scope,
+    ) == (None if replace_key else scope)
+    assert reads == [True]
