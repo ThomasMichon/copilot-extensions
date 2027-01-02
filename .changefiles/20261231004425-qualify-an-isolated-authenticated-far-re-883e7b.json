@@ -1,9 +1,0 @@
-{
-  "comment": "Qualify an isolated authenticated far registrar receipt with a synthetic fixture; no runtime behavior changes.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "dev"
-    }
-  ]
-}

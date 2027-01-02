@@ -1,9 +1,0 @@
-{
-  "comment": "Add service-owned automatic graceful slot adoption trigger on Windows (#6389)",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Fence opt-in Linux TaskQueue writes and held-worker continuity across a native receiver epoch change.",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "dev"
-    }
-  ]
-}

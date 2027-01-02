@@ -1,9 +1,0 @@
-{
-  "comment": "Map FinalizeLock TimeoutError and LaunchAdmissionBusy to structured code=busy in checkout_hydration_cli, stage pane-wrapper slot in native dehydration-resume test, and record passing hosted Windows qualification run 52965117447 (#13784, #13785)",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

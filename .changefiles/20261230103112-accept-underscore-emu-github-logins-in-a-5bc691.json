@@ -1,9 +1,0 @@
-{
-  "comment": "Accept underscore (EMU) GitHub logins in agent-codespaces authorize and unify gh auth status account parsing across picker_auth and auth_preflight",
-  "changes": [
-    {
-      "plugin": "agent-codespaces",
-      "type": "patch"
-    }
-  ]
-}

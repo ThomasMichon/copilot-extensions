@@ -1,9 +1,0 @@
-{
-  "comment": "Propagate origin, interface, and dispatch_attempt provenance from harness worktrees to paired knowledge worktrees during creation and pair recovery",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

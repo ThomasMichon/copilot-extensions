@@ -1,9 +1,0 @@
-{
-  "comment": "Tighten useful-autonomy.mdc to restore agent-conduct-guidance rule byte budget after concurrent merges",
-  "changes": [
-    {
-      "plugin": "agent-conduct-guidance",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Isolate known local bridges and exact routes from degraded optional namespaces and remote fleet discovery",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

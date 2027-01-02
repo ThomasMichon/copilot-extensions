@@ -1,9 +1,0 @@
-{
-  "comment": "Require session-qualified mux targets and self-session guard for psmux cycle-out and pane reads",
-  "changes": [
-    {
-      "plugin": "agent-roles",
-      "type": "patch"
-    }
-  ]
-}

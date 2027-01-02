@@ -1,9 +1,0 @@
-{
-  "comment": "Clarify 'no blind replay' to capture failure evidence first, then restart or retry within authority",
-  "changes": [
-    {
-      "plugin": "agent-conduct-guidance",
-      "type": "patch"
-    }
-  ]
-}

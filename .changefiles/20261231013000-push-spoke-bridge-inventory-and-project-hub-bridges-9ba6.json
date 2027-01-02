@@ -1,9 +1,0 @@
-{
-  "comment": "Push negotiated spoke bridge inventory snapshots to federation Hub and expose projected /api/v1/bridges with atomic SSE cursor handoff",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

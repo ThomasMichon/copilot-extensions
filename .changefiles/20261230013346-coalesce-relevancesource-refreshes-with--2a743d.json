@@ -1,9 +1,0 @@
-{
-  "comment": "Coalesce RelevanceSource refreshes with shared RepositoryResourceSnapshot caching, hold LocalControlServer overload backpressure instead of disconnecting pipes, stamp core_v2 worktrees with delegate origin and dispatch pool/task provenance, safely finalize paired knowledge siblings, and dehydrate long-suspended parked workspaces after one hour",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

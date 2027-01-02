@@ -1,9 +1,0 @@
-{
-  "comment": "Make passive agent-bridge read and inspection verbs side-effect-free by default with structured unavailable status and explicit --ensure/--no-ensure opt-ins (#15977)",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

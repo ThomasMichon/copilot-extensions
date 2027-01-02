@@ -1,9 +1,0 @@
-{
-  "comment": "Refuse unfenced Dispatch startup on writer-epoch-enrolled queues",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

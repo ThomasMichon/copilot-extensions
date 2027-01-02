@@ -1,9 +1,0 @@
-{
-  "comment": "Clarify planning-efforts unknown-effect guidance to capture failure evidence before supported retry or recovery",
-  "changes": [
-    {
-      "plugin": "efforts",
-      "type": "patch"
-    }
-  ]
-}

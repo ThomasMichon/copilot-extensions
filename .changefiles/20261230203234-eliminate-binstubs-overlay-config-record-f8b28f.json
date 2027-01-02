@@ -1,9 +1,0 @@
-{
-  "comment": "Eliminate binstubs overlay config/record storm via config_cache scope, narrow load_config, parallel promoted overlay sync, and unpaired marker filtering (#17736)",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

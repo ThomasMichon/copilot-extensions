@@ -1,9 +1,0 @@
-{
-  "comment": "Add read-only versioned waiter-generation claim status route and claim-status --waiter-generation callback (#17879)",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "minor"
-    }
-  ]
-}

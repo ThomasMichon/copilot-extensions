@@ -1,9 +1,0 @@
-{
-  "comment": "Fence the independent Dispatch worktree steering and status relay stores during native startup",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}
