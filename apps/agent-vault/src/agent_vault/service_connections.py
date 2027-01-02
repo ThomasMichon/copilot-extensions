@@ -36,6 +36,13 @@ class ClientHandler(Protocol):
 log = logging.getLogger(__name__)
 
 
+def is_cooperative_probe(request: Message) -> bool:
+    return (
+        request.get("action") == "ping" and request.get("health_only") is True
+        and request.get("cooperative_readiness") is True
+    )
+
+
 async def settle_owned(awaitable: Awaitable[T]) -> T:
     """Defer cancellation until owned work has actually settled."""
     future = asyncio.ensure_future(awaitable)
@@ -114,7 +121,9 @@ class VaultConnections:
     @staticmethod
     def _is_control(request: Message) -> bool:
         action = request.get("action")
-        return action == "diagnostics" or (action == "ping" and request.get("health_only") is True)
+        return action == "diagnostics" or (
+            action == "ping" and request.get("health_only") is True and not is_cooperative_probe(request)
+        )
 
     def callback(
         self, transport: str,
@@ -141,7 +150,9 @@ class VaultConnections:
     ) -> asyncio.Future[Message] | None:
         if self.closing or self.service._shutdown:
             return None
-        credential_work = request.get("action") not in {"ping", "stop", "handoff-export"}
+        credential_work = is_cooperative_probe(request) or request.get("action") not in {
+            "ping", "stop", "handoff-export",
+        }
         if credential_work and not self.service._runtime_can_work:
             response: asyncio.Future[Message] = asyncio.get_running_loop().create_future()
             response.set_result({"ok": False, "error": "service_transition", "retryable": True})

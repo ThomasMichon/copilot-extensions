@@ -161,6 +161,30 @@ their ordinary full ping; new readers accept that response while retaining
 PID, generation and admission checks. Ordinary public ping and strict
 installer configuration/backend readiness keep their existing behavior.
 
+### Cooperative-only readiness (no launch)
+
+`python -m agent_vault.service --cooperative-only` is an explicit no-fallback
+readiness check. It also accepts the foreground and persistent flags carried
+by the service launcher; those flags do not start a resident in this mode.
+Exit 0 means the already-selected immutable generation is serving on its
+native endpoint, its process matches the durable instance record, it supports
+compatible private auth handoff, and its own fresh check can read the primary
+protected cache (a valid empty cache is allowed). The check does not unlock,
+read through a replica, use TCP or an endpoint override, or change selection.
+Before dialing, it requires the resident's capability record to match the
+current endpoint, native process birth and immutable slot. Older residents
+have no matching record and receive no readiness request or keepalive.
+
+On a missing, stale, foreign, or incompatible owner or unavailable cache
+context, exit 1 leaves the incumbent and route in place. A different
+generation is refused even if it supports the existing private auth transfer:
+that protocol begins **after** discovery publication, so it cannot attest
+pre-publication successor readiness or undo a refused or timed-out handoff.
+A cooperative-only replacement needs a separately qualified pre-publication
+protocol. This check neither performs nor authorizes that operation. It never
+invokes the scheduler, ordinary startup, the legacy cold retirement path, or
+an authentication prompt. The normal service management path is unchanged.
+
 Prior generation observers send ordinary pings without the hint or a vault
 context. Those pings use the resident's default database selected at service
 initialization, not another configuration-owner lookup. Local public clients

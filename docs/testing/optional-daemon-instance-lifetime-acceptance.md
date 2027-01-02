@@ -21,6 +21,17 @@ the standalone creator tests do not replace that consumer boundary.
 No existing-path ACL repair, installed-state migration or desktop observation
 is needed for these ownership controls.
 
+For #15704, the focused tools selector
+`tools/test_daemon_exit_handle_native.py` runs two contained native Windows
+cases with the explicit process-owner tier. It injects access denied at the
+stop boundary, not at the OS observation boundary: the original Windows
+handle starts unsignaled and either signals after the child exits or remains
+live at the stop deadline. Both exercise real birth identity and cleanup
+receipts. A held record stays intact until the fixture releases its child and
+settles it without a signal. The JUnit property records the wait and receipt
+outcomes. This qualifies original-handle cleanup, not the timing or activation
+of a full Manager overlap.
+
 `tools/clean-room/scenarios/leased-daemon-instances` is a credential-free Tier-P
 source/native consumer proof. Use a fresh disposable Linux container, a
 read-only candidate and its generated Python source archive, with compilers

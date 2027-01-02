@@ -1302,7 +1302,7 @@ def _run_resident(
 
 
 def main() -> None:
-    from .service_arguments import parse_service_arguments
+    from .service_arguments import parse_service_arguments, report_health
     from .serving_context import ServingContextError, verify
 
     args = parse_service_arguments()
@@ -1316,22 +1316,16 @@ def main() -> None:
 
     log.setLevel(level)
 
+    if getattr(args, "cooperative_only", False):
+        sys.exit(report_health(cooperative_only=True))
+
     if args.ensure_selected:
         from .service_generation import ensure_selected
 
         sys.exit(0 if ensure_selected(timeout=300.0) else 1)
 
     if args.ping:
-        resp = send_command({"action": "ping"})
-        if resp and resp.get("ok"):
-            print(
-                f"Vault service running - PID {resp['pid']}, "
-                f"TTL {resp['ttl']}s, {resp['cached']} cached entries, "
-                f"cli={resp['cli']}"
-            )
-            sys.exit(0)
-        print("Vault service not running")
-        sys.exit(1)
+        sys.exit(report_health())
 
     if args.export_handoff:
         # Never raises: no daemon, a refusal (non-owner-gated transport), or
