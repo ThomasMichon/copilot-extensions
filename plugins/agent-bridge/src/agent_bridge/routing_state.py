@@ -302,7 +302,10 @@ def _retirement_publication_refusal(
         enrolled = same_retirement_store(database, previous, original_exited=exited)
         if enrolled and exited:
             try:
-                selection.required_boundary = storage_boundary(root, database)
+                expected_boundary = storage_boundary(root, database)
+                if not recoverable_retirement_state(database) or storage_boundary(root, database) != expected_boundary:
+                    return "Exact retirement state could not be verified"
+                selection.required_boundary = expected_boundary
             except (OSError, ValueError):
                 return STORE_UNCONFIRMED
             return None

@@ -228,6 +228,7 @@ def test_normal_start_preserves_held_writer_until_native_exit(
     from agent_bridge import retirement_store, source_start
     from agent_bridge.db import Database
     from agent_bridge.runtime_version import RUNNING_VERSION_FILE, write_running_version
+    from test_retirement_store import retain_fixture_deletion
     from zdd import diagnostics, process_exit
 
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
@@ -238,7 +239,6 @@ def test_normal_start_preserves_held_writer_until_native_exit(
     original, _ = routing.publish_active_with_previous(
         tmp_path, bind="127.0.0.1", port=41021, pid=301, process_start_time="301", demote_existing=True,
     )
-    _enroll(tmp_path, original, monkeypatch)
     monkeypatch.setattr(routing, "_listening", lambda _host, port: port == older.port)
     monkeypatch.setattr(process_exit, "open_process", lambda pid, birth: process_exit.ProcessExitReference(
         pid, birth, lambda _timeout: False, lambda: None,
@@ -260,10 +260,10 @@ def test_normal_start_preserves_held_writer_until_native_exit(
     db = Database(config.db_path)
     try:
         db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
-        assert db.retain_worktree_for_exact_end("held")
+        operations = retain_fixture_deletion(db, "held")
         with monkeypatch.context() as native_owner:
             native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: original.pid)
-            retirement_store.bind_retirement_store(db, original.port, operations=None)
+            retirement_store.bind_retirement_store(db, original.port, operations=operations)
     finally:
         db.close()
     publish = source_start._publish_selected_route

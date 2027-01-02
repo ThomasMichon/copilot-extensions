@@ -12,6 +12,7 @@ from test_runtime_controls import CapturedFixture, configure, listener, publish 
 from test_runtime_restore import captured as captured
 from zdd import process_exit, routing
 
+from agent_bridge.core_v2.store_identity import StoreIdentity
 from agent_bridge.db import Database
 from agent_bridge.retirement_store import (
     STORE_UNCONFIRMED,
@@ -20,6 +21,30 @@ from agent_bridge.retirement_store import (
     same_retirement_store,
 )
 from agent_bridge.routing_state import RetirementPublicationRouting, publish_daemon_route_unless_forwarded
+
+
+def retain_fixture_deletion(legacy: Database, sid: str) -> StoreIdentity:
+    from agent_bridge.core_v2.actor import SessionState
+    from agent_bridge.core_v2.end_retirement import persist_fence
+    from agent_bridge.core_v2.operations import OperationStore
+    from agent_bridge.core_v2.session_view import SessionRegistryStore
+    from agent_bridge.db_end_retirement import exact_end_operation_db
+
+    path = exact_end_operation_db(legacy.db_path)
+    registry = SessionRegistryStore(path)
+    try:
+        with OperationStore(path) as operations:
+            registry.upsert(
+                session_id=sid, venue_id="local", cwd=str(path.parent), secret_hex="00" * 32,
+                state=SessionState.STOPPED,
+            )
+            revision = persist_fence(registry, sid, "deleting")
+            assert legacy.retain_worktree_for_exact_end(sid, revision=revision)
+            identity = operations.owner_store_identity
+            assert identity is not None
+            return identity
+    finally:
+        registry.close()
 
 
 @pytest.mark.asyncio
@@ -291,14 +316,14 @@ def test_crashed_writer_store_is_required_before_route_repair(tmp_path: Path, mo
         crashed, _ = routing.publish_active_with_previous(
             tmp_path, bind="127.0.0.1", port=40232, pid=302, version="crashed", demote_existing=True,
         )
+        old_db.create_session("held", "held", None, str(tmp_path), "local", "stopped", time.time())
+        operations = retain_fixture_deletion(old_db, "held")
         with monkeypatch.context() as native_owner:
             native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: crashed.pid)
-            bind_retirement_store(old_db, crashed.port, operations=None)
+            bind_retirement_store(old_db, crashed.port, operations=operations)
         with monkeypatch.context() as native_owner:
             native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: previous.pid)
             bind_retirement_store(incoming_db, previous.port, operations=None)
-        old_db.create_session("held", "held", None, str(tmp_path), "local", "stopped", time.time())
-        assert old_db.retain_worktree_for_exact_end("held")
         monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_: True)
         monkeypatch.setattr(process_exit, "open_process", lambda pid, birth: process_exit.ProcessExitReference(
             pid, birth, lambda _: False, lambda: None,
@@ -318,7 +343,7 @@ def test_crashed_writer_store_is_required_before_route_repair(tmp_path: Path, mo
         assert routing.read_table(tmp_path, strict=True) == table
         with monkeypatch.context() as native_owner:
             native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: 303)
-            bind_retirement_store(old_db, 40233, operations=None)
+            bind_retirement_store(old_db, 40233, operations=operations)
         publish(original)
         assert (routing.read_table(tmp_path, strict=True) or {})["active"]["port"] == 40233
         assert old_db.exact_end_worktree_held("held")
@@ -341,15 +366,15 @@ def test_same_port_recovery_can_verify_the_crashed_writer_after_successor_enroll
     db = Database(path)
     try:
         crashed = routing.publish_active(tmp_path, bind="127.0.0.1", port=40232, pid=301, version="old")
+        db.create_session("held", "held", None, str(tmp_path), "local", "stopped", time.time())
+        operations = retain_fixture_deletion(db, "held")
         with monkeypatch.context() as native_owner:
             native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: crashed.pid)
-            bind_retirement_store(db, crashed.port, operations=None)
-        db.create_session("held", "held", None, str(tmp_path), "local", "stopped", time.time())
-        assert db.retain_worktree_for_exact_end("held")
+            bind_retirement_store(db, crashed.port, operations=operations)
 
         with monkeypatch.context() as native_owner:
             native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: 302)
-            bind_retirement_store(db, crashed.port, operations=None)
+            bind_retirement_store(db, crashed.port, operations=operations)
         monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, start: (pid, start) == (301, "301"))
 
         successor, _ = RetirementPublicationRouting(routing, tmp_path, path).publish_active_with_previous_guarded(
@@ -448,7 +473,10 @@ def test_record_is_ineligible_after_operation_store_replacement(tmp_path: Path, 
         db.close()
 
 
-@pytest.mark.parametrize("phase", ["stopping", "deleting", "malformed-attempt", "absence-only", "unsent", "unsent-exited"])
+@pytest.mark.parametrize("phase", [
+    "stopping", "deleting", "malformed-attempt", "malformed-exited", "absence-only", "wrong-absence-hash",
+    "unsent", "unsent-exited",
+])
 def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
 ) -> None:
@@ -457,7 +485,7 @@ def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
     from agent_bridge import retirement_store
     from agent_bridge.core_v2.actor import SessionState
     from agent_bridge.core_v2.end_retirement import persist_fence, read_fence
-    from agent_bridge.core_v2.operations import OperationStore
+    from agent_bridge.core_v2.operations import OperationStore, end_binding_scope
     from agent_bridge.core_v2.session_view import SessionRegistryStore
     from agent_bridge.core_v2.transports import TransportUnavailableError
     from zdd import diagnostics
@@ -470,7 +498,7 @@ def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
     try:
         monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
         monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
-        monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, _: phase == "unsent-exited" and pid == os.getpid())
+        monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, _: phase.endswith("-exited") and pid == os.getpid())
         with OperationStore(core_path) as old, OperationStore(core_path) as successor:
             owner, _ = routing.publish_active_with_previous_guarded(
                 root, bind="127.0.0.1", port=40231, pid=os.getpid(),
@@ -480,20 +508,32 @@ def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
             bind_retirement_store(legacy, 40232, operations=successor.owner_store_identity)
             old.end_writer_route = successor.end_writer_route = root
             old.end_writer_port, successor.end_writer_port = owner.port, 40232
-            registry.upsert(
+            absence = phase in {"absence-only", "wrong-absence-hash"}
+            record = registry.upsert(
                 session_id=sid, venue_id="local", cwd=str(tmp_path), secret_hex="00" * 32,
-                state=SessionState.STOPPED,
+                state=SessionState.STOPPED, launch_id="initial" if absence else None,
             )
+            if absence:
+                old.bind_end_target(
+                    scope=end_binding_scope(scope), dedup_key=key,
+                    target={"launch_id": "initial", "lineage": "initial", "created_at": record.created_at},
+                )
+                registry.update_runtime(
+                    sid, state=SessionState.STOPPED, launch_id=None, last_acked=0, background_recovery_enabled=False,
+                )
             legacy.create_session(sid, sid, None, str(tmp_path), "local", "stopped", time.time())
             assert legacy.reserve_worktree_ownership("held-worktree", sid, now=time.time())
-            old.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": "initial"})
+            old.acquire(
+                scope=scope, dedup_key=key, kind="end-stop",
+                payload={"launch_id": "unrelated" if phase == "wrong-absence-hash" else "initial"},
+            )
             assert old.reserve_end_preparation(scope=scope, alternate=f"unkeyed-end:{sid}", dedup_key=key, owner="old")
             revision = persist_fence(registry, sid, "deleting" if phase == "deleting" else "stopping", receipt=(scope, key))
             assert legacy.retain_worktree_for_exact_end(sid, revision=revision)
-            attempt = {} if phase == "malformed-attempt" else {
+            attempt = {} if phase.startswith("malformed-") else {
                 "session_id": sid, "launch_id": "initial", "remote_port": 51000, "host_pid": 201,
             }
-            if phase == "absence-only":
+            if absence:
                 assert old.mark_end_local_teardown(
                     scope=scope, dedup_key=key, owner="old", marker={"local_teardown": None},
                 )
@@ -507,7 +547,7 @@ def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
                     root, bind="127.0.0.1", port=40232, pid=os.getpid(), demote_existing=True, expected_active=owner,
                 )
 
-            if phase in {"deleting", "malformed-attempt", "unsent"}:
+            if phase in {"deleting", "malformed-attempt", "malformed-exited", "wrong-absence-hash", "unsent"}:
                 with pytest.raises(routing.ActivePublicationRefused, match="Exact retirement"):
                     publish()
                 assert routing.read_active_endpoint(root, verify_listener=False) == owner

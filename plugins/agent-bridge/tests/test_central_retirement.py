@@ -125,6 +125,7 @@ def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custod
     from agent_bridge import retirement_store
     from agent_bridge.db import Database
     from agent_bridge.routing_state import RetirementPublicationRouting, repair_retirement_safe_route
+    from test_retirement_store import retain_fixture_deletion
 
     monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
     path = tmp_path / "bridge.db"
@@ -141,13 +142,12 @@ def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custod
     db = Database(path)
     try:
         monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+        db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
+        operations = retain_fixture_deletion(db, "held") if retained else None
         for endpoint in (older, crashed):
             with monkeypatch.context() as native_owner:
                 native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: endpoint.pid)
-                retirement_store.bind_retirement_store(db, endpoint.port, operations=None)
-        db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
-        if retained:
-            assert db.retain_worktree_for_exact_end("held")
+                retirement_store.bind_retirement_store(db, endpoint.port, operations=operations)
         observed = repair_retirement_safe_route(tmp_path, path).table
         if not retained:
             assert observed["active"]["pid"] == older.pid
@@ -156,7 +156,7 @@ def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custod
         assert observed["previous"] == older.to_dict()
         with monkeypatch.context() as native_owner:
             native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: 302)
-            retirement_store.bind_retirement_store(db, 31002, operations=None)
+            retirement_store.bind_retirement_store(db, 31002, operations=operations)
         active, prior = RetirementPublicationRouting(routing, tmp_path, path).publish_active_with_previous_guarded(
             tmp_path, bind="127.0.0.1", port=31002, pid=302, process_start_time="302",
             expected_active=crashed, demote_existing=True,
@@ -680,14 +680,20 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
             monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, birth: (pid, birth) == (202, "202"))
     database = Database(path)
     try:
+        from test_retirement_store import retain_fixture_deletion
+
         monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"native:{pid}")
+        operations = None
+        if case in ("retirement-held", "held-unknown-previous", "held-exited-previous"):
+            database.create_session("held", "held", None, str(root), "local", "idle", time.time())
+            if case == "held-exited-previous":
+                operations = retain_fixture_deletion(database, "held")
+            else:
+                assert database.retain_worktree_for_exact_end("held")
         for writer in known_writers:
             with monkeypatch.context() as native_owner:
                 native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: writer.pid)
-                retirement_store.bind_retirement_store(database, writer.port, operations=None)
-        if case in ("retirement-held", "held-unknown-previous", "held-exited-previous"):
-            database.create_session("held", "held", None, str(root), "local", "idle", time.time())
-            assert database.retain_worktree_for_exact_end("held")
+                retirement_store.bind_retirement_store(database, writer.port, operations=operations)
     finally:
         database.close()
     monkeypatch.setattr(config, "config_dir", lambda: root)
@@ -722,7 +728,7 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
             try:
                 with monkeypatch.context() as native_owner:
                     native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: candidate.pid)
-                    retirement_store.bind_retirement_store(incoming_db, int(argv[argv.index("--port") + 1]), operations=None)
+                    retirement_store.bind_retirement_store(incoming_db, int(argv[argv.index("--port") + 1]), operations=operations)
             finally:
                 incoming_db.close()
         return candidate
