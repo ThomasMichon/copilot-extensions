@@ -45,6 +45,17 @@ def verify_open_store(before: StoreIdentity | None, path: Path) -> StoreIdentity
         return None
 
 
+def store_writer_busy(exc: Exception) -> bool:
+    if isinstance(exc, BlockingIOError):
+        return True
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", 0)
+    return (code & 255) in (5, 6) or str(exc) in (
+        "database is locked", "database table is locked", "retirement store is busy",
+    )
+
+
 @contextmanager
 def nonwaiting_store(conn: sqlite3.Connection, lock: RLock) -> Iterator[None]:
     """Keep route-guarded transitions from waiting on a process or SQLite writer."""

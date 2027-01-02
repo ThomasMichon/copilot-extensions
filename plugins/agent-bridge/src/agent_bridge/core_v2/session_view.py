@@ -262,7 +262,7 @@ class SessionRegistryStore:
         identity = ensure_store_identity(self._db_path)
         self._lock = threading.RLock()
         self.turn_retirement_gate = asyncio.Lock()
-        self._retirement_writers = 0
+        self._isolated_writers = 0
         self._owner_busy_timeout = 5000
         self._conn = sqlite3.connect(
             str(self._db_path),
@@ -526,10 +526,14 @@ class SessionRegistryStore:
     def update_turn_status(self, session_id: str, turn_index: int, status: str) -> None:
         """Advance durable dispatch/settlement status on a ``v2_turns`` record."""
         with self._lock:
-            self._conn.execute(
-                "UPDATE v2_turns SET status = ? WHERE session_id = ? AND turn_index = ?",
-                (status, session_id, int(turn_index)),
-            )
+            self._write_turn_status(self._conn, session_id, turn_index, status)
+
+    @staticmethod
+    def _write_turn_status(conn: sqlite3.Connection, session_id: str, turn_index: int, status: str) -> bool:
+        return conn.execute(
+            "UPDATE v2_turns SET status = ? WHERE session_id = ? AND turn_index = ?",
+            (status, session_id, int(turn_index)),
+        ).rowcount == 1
 
     def has_admitted_turn(self, session_id: str, turn_index: int) -> bool:
         with self._lock:

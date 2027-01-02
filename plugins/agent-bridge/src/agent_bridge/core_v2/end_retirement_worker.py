@@ -4,29 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import sqlite3
 import threading
 import time
 from typing import TYPE_CHECKING
 
 from .end_retirement import commit_end_retirement
+from .store_identity import store_writer_busy
 from .transports import TransportUnavailableError
 
 if TYPE_CHECKING:
     from .actor_types import SessionSnapshot, SessionSubscriberState
     from .facade import CoreV2SessionFacade
     from .session_view import CoreV2SessionRecord, CoreV2SessionView
-
-
-def _writer_busy(exc: Exception) -> bool:
-    if isinstance(exc, BlockingIOError):
-        return True
-    if not isinstance(exc, sqlite3.OperationalError):
-        return False
-    code = getattr(exc, "sqlite_errorcode", 0)
-    return (code & 255) in (5, 6) or str(exc) in (
-        "database is locked", "database table is locked", "retirement store is busy",
-    )
 
 
 async def _retire_in_worker(
@@ -54,7 +43,7 @@ async def _retire_in_worker(
                 commit_end_retirement(facade, record, deadline=deadline, admit=admit)
                 return
             except Exception as exc:
-                if not _writer_busy(exc):
+                if not store_writer_busy(exc):
                     raise
                 if admitted:
                     raise TransportUnavailableError("session-end-retirement-writer-busy") from exc

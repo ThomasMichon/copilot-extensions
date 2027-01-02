@@ -1026,6 +1026,97 @@ async def test_unrelated_turn_settles_after_an_admitted_retirement_write(
 
 
 @pytest.mark.asyncio
+async def test_session_route_remains_responsive_during_an_unrelated_terminal_update(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from fastapi import FastAPI
+
+    from agent_bridge import elevated
+    from agent_bridge.core_v2 import end_retirement
+    from agent_bridge.routes import sessions
+
+    facade, db = reopen_facade(_FakeTransport())
+    loop = asyncio.get_running_loop()
+    running, finish_turn, contended, admitted, timer = [asyncio.Event() for _ in range(5)]
+    release = threading.Event()
+    sid, other = "terminal-writer", "unaffected-during-settlement"
+    turning: asyncio.Task[dict[str, Any]] | None = None
+    commit, write = end_retirement.commit_turn_status, facade._registry._write_turn_status
+
+    async def delayed_turn(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        running.set()
+        await finish_turn.wait()
+        return {"stop_reason": "end_turn", "text": "completed output"}
+
+    def observe_contention(*args: Any, **kwargs: Any) -> bool:
+        try:
+            return commit(*args, **kwargs)
+        except sqlite3.OperationalError:
+            loop.call_soon_threadsafe(contended.set)
+            raise
+
+    def pause_terminal_write(conn: sqlite3.Connection, session_id: str, index: int, status: str) -> bool:
+        result = write(conn, session_id, index, status)
+        if session_id == sid and status == "completed":
+            assert conn.in_transaction
+            loop.call_soon_threadsafe(admitted.set)
+            if not release.wait(3):
+                raise TimeoutError("fixture failed to release the admitted terminal update")
+        return result
+
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        other_dir = tmp_path / "unaffected"
+        other_dir.mkdir()
+        await facade.start_session(session_id=other, cwd=str(other_dir))
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None and actor.driver is not None
+        monkeypatch.setattr(actor.driver, "run_turn", delayed_turn)
+        monkeypatch.setattr(end_retirement, "commit_turn_status", observe_contention)
+        monkeypatch.setattr(facade._registry, "_write_turn_status", pause_terminal_write)
+        monkeypatch.setattr(elevated, "is_subdaemon", lambda: True)
+        app = FastAPI()
+        app.state.session_manager = facade
+        app.include_router(sessions.router)
+        index = await facade.submit_prompt(sid, "finish under writer contention")
+        turning = facade._turn_tasks[sid]
+        await asyncio.wait_for(running.wait(), 2)
+
+        with closing(sqlite3.connect(facade._registry._db_path, isolation_level=None, timeout=0)) as busy:
+            busy.execute("BEGIN IMMEDIATE")
+            finish_turn.set()
+            await asyncio.wait_for(contended.wait(), 1)
+            assert not turning.done()
+            busy.rollback()
+        await asyncio.wait_for(admitted.wait(), 2)
+        started = loop.time()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as api:
+            tick = loop.call_later(.01, timer.set)
+            try:
+                listing = await asyncio.wait_for(api.get("/api/v1/sessions"), 1)
+                listing.raise_for_status()
+                assert other in {item["session_id"] for item in listing.json()["sessions"]}
+                await asyncio.wait_for(timer.wait(), 1)
+                assert loop.time() - started < 1 and not turning.done()
+                assert facade._registry.list_turns_by_status(sid, "dispatched")
+            finally:
+                tick.cancel()
+                release.set()
+        await asyncio.wait_for(turning, 2)
+        assert facade._registry.list_turns_by_status(sid, "completed")
+        assert (db.get_turn(sid, index) or {})["response_text"] == "completed output"
+    finally:
+        finish_turn.set()
+        release.set()
+        if turning is not None:
+            await asyncio.gather(turning, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["fence", "tombstone"])
 async def test_session_route_stays_responsive_during_final_registry_write(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],

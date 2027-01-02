@@ -266,7 +266,9 @@ def registry_nowait(store: SessionRegistryStore) -> contextlib.AbstractContextMa
 
 
 @contextlib.contextmanager
-def _registry_retirement_writer(store: SessionRegistryStore) -> Iterator[sqlite3.Connection]:
+def isolated_registry_writer(
+    store: SessionRegistryStore, *, owner_nowait: bool = True,
+) -> Iterator[sqlite3.Connection]:
     from .transports import TransportUnavailableError
 
     def verify_owner() -> None:
@@ -280,24 +282,47 @@ def _registry_retirement_writer(store: SessionRegistryStore) -> Iterator[sqlite3
         writer.row_factory = sqlite3.Row
         if writer.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
             raise TransportUnavailableError("session-end-retirement-store-unconfirmed")
+        if not owner_nowait:
+            yield writer
+            return
         # WAL readers keep using the owner connection; its synchronous writers
-        # must fail promptly rather than queue behind this separate transaction.
+        # must fail promptly during retirement's cross-store transaction.
         if not store._lock.acquire(blocking=False):
             raise sqlite3.OperationalError("retirement store is busy")
         try:
-            if not store._retirement_writers:
+            if not store._isolated_writers:
                 store._owner_busy_timeout = int(store._conn.execute("PRAGMA busy_timeout").fetchone()[0])
                 store._conn.execute("PRAGMA busy_timeout=0")
-            store._retirement_writers += 1
+            store._isolated_writers += 1
         finally:
             store._lock.release()
         try:
             yield writer
         finally:
             with store._lock:
-                store._retirement_writers -= 1
-                if not store._retirement_writers:
+                store._isolated_writers -= 1
+                if not store._isolated_writers:
                     store._conn.execute(f"PRAGMA busy_timeout={store._owner_busy_timeout}")
+
+
+def commit_turn_status(store: SessionRegistryStore, session_id: str, turn_index: int, status: str) -> bool:
+    from .transports import TransportUnavailableError
+
+    with isolated_registry_writer(store, owner_nowait=False) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+                if verify_open_store(store.owner_store_identity, store._db_path) is None:
+                    raise TransportUnavailableError("session-turn-store-unconfirmed")
+                updated = store._write_turn_status(writer, session_id, turn_index, status)
+                if not updated and writer.execute(
+                    "SELECT 1 FROM v2_sessions WHERE session_id=?", (session_id,),
+                ).fetchone() is not None:
+                    raise TransportUnavailableError("session-turn-settlement-unconfirmed")
+                writer.commit()
+                return updated
+        except BaseException:
+                writer.rollback()
+                raise
 
 
 def clear_end_queues(facade: CoreV2SessionFacade, sid: str, invalidate: Callable[[], None]) -> int:
@@ -404,7 +429,7 @@ def commit_end_retirement(
             raise TransportUnavailableError("session-end-launch-changed")
 
     def remove_registry(*, prior_fence: bool) -> None:
-        with _registry_retirement_writer(registry) as writer:
+        with isolated_registry_writer(registry) as writer:
             def authorize() -> None:
                 require_current(writer)
                 if prior_fence:
@@ -442,7 +467,7 @@ def commit_end_retirement(
             "FROM sessions s WHERE s.id=?",
             (_HOLD_PATH, sid),
         ).fetchone()
-        with _registry_retirement_writer(registry) as writer:
+        with isolated_registry_writer(registry) as writer:
             if row is None and writer.execute(
                 "SELECT 1 FROM v2_ended_sessions WHERE session_id=? "
                 "AND NOT EXISTS (SELECT 1 FROM v2_sessions WHERE session_id=?)", (sid, sid),

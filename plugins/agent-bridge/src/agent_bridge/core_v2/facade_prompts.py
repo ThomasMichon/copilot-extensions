@@ -41,6 +41,8 @@ class _FacadePromptsMixin:
     ) -> None:
         from agent_bridge.committed_cleanup import run_held
         from agent_bridge.session_host.index_writer import held_wait
+        from .end_retirement import commit_turn_status
+        from .store_identity import store_writer_busy
         from .transports import TransportUnavailableError
 
         registry = cast("CoreV2SessionFacade", self)._registry
@@ -51,12 +53,23 @@ class _FacadePromptsMixin:
             async with registry.turn_retirement_gate:
                 if finalized:
                     return True
-                if registry.get(session_id) is None:
-                    finalized = True
-                    return True
-                outcome, interrupted = await held_wait(lambda: registry.update_turn_status(session_id, turn_index, status))
-                outcome.result()
-                finish()
+                delay = .01
+                while True:
+                    outcome, interrupted = await held_wait(
+                        lambda: commit_turn_status(registry, session_id, turn_index, status),
+                    )
+                    try:
+                        updated = outcome.result()
+                        break
+                    except Exception as exc:
+                        if not store_writer_busy(exc):
+                            raise
+                        if interrupted:
+                            raise asyncio.CancelledError from exc
+                    await asyncio.sleep(delay)
+                    delay = min(.25, delay * 2)
+                if updated:
+                    finish()
                 finalized = True
                 if interrupted:
                     raise asyncio.CancelledError
