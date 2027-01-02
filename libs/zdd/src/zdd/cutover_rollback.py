@@ -144,7 +144,8 @@ def _rollback(
                     def refuse_retraction(active: dict[str, Any] | None) -> str | None:
                         retained = self.routing.read_table(self.config_dir) or {}
                         if active is not None or any(
-                            retained.get(slot) != table.get(slot) for slot in ("previous", storage_binding.RETIREMENT_ONLY)
+                            retained.get(slot) != table.get(slot)
+                            for slot in (*storage_binding.STORAGE_SLOTS[1:], storage_binding.KEY)
                         ):
                             return "successor retraction changed before predecessor restoration"
                         return None

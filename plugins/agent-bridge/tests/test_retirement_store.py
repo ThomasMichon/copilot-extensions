@@ -522,10 +522,10 @@ def test_record_is_ineligible_after_operation_store_replacement(tmp_path: Path, 
 
 
 @pytest.mark.parametrize("phase", [
-    "stopping", "deleting", "malformed-attempt", "malformed-exited", "absence-only", "wrong-absence-hash",
-    "unsent", "unsent-exited",
+    "stopping", "stopping-exited", "deleting", "deleting-exited", "malformed-attempt", "malformed-exited",
+    "absence-only", "absence-only-exited", "wrong-absence-hash", "wrong-absence-hash-exited", "unsent", "unsent-exited",
 ])
-def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
+def test_held_live_writer_remains_selected_and_verified_exit_can_recover_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
 ) -> None:
     import time
@@ -556,7 +556,7 @@ def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
             bind_retirement_store(legacy, 40232, operations=successor.owner_store_identity)
             old.end_writer_route = successor.end_writer_route = root
             old.end_writer_port, successor.end_writer_port = owner.port, 40232
-            absence = phase in {"absence-only", "wrong-absence-hash"}
+            absence = phase.startswith(("absence-only", "wrong-absence-hash"))
             record = registry.upsert(
                 session_id=sid, venue_id="local", cwd=str(tmp_path), secret_hex="00" * 32,
                 state=SessionState.STOPPED, launch_id="initial" if absence else None,
@@ -573,10 +573,10 @@ def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
             assert legacy.reserve_worktree_ownership("held-worktree", sid, now=time.time())
             old.acquire(
                 scope=scope, dedup_key=key, kind="end-stop",
-                payload={"launch_id": "unrelated" if phase == "wrong-absence-hash" else "initial"},
+                payload={"launch_id": "unrelated" if phase.startswith("wrong-absence-hash") else "initial"},
             )
             assert old.reserve_end_preparation(scope=scope, alternate=f"unkeyed-end:{sid}", dedup_key=key, owner="old")
-            revision = persist_fence(registry, sid, "deleting" if phase == "deleting" else "stopping", receipt=(scope, key))
+            revision = persist_fence(registry, sid, "deleting" if phase.startswith("deleting") else "stopping", receipt=(scope, key))
             assert legacy.retain_worktree_for_exact_end(sid, revision=revision)
             attempt = {} if phase.startswith("malformed-") else {
                 "session_id": sid, "launch_id": "initial", "remote_port": 51000, "host_pid": 201,
@@ -595,10 +595,13 @@ def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
                     root, bind="127.0.0.1", port=40232, pid=os.getpid(), demote_existing=True, expected_active=owner,
                 )
 
-            if phase in {"deleting", "malformed-attempt", "malformed-exited", "wrong-absence-hash", "unsent"}:
+            if not phase.endswith("-exited") or phase in {"malformed-exited", "wrong-absence-hash-exited"}:
                 with pytest.raises(routing.ActivePublicationRefused, match="Exact retirement"):
                     publish()
                 assert routing.read_active_endpoint(root, verify_listener=False) == owner
+                if not phase.endswith("-exited"):
+                    with old.end_writer_admission():
+                        assert read_fence(registry, sid) == fence
             else:
                 publish()
                 assert (routing.read_table(root, strict=True) or {})["active"]["port"] == 40232

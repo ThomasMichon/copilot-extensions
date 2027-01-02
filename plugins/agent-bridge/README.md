@@ -801,10 +801,9 @@ New prompts can retry while the writer is occupied; existing keys can still
 be replayed or rejected as conflicts without waiting for a write.
 A retired route retains its original storage proof outside the client
 fallback slots. It cannot supply an HTTP or stream endpoint.
-While retirement is unresolved, ordinary selection may move to a successor
-that opened the verified shared stores, leaving the receipt and assignment
-held. An unresolved legacy/Core deletion split still blocks demotion of its
-live writer; a confirmed exit permits recovery against the verified stores.
+While retirement is unresolved, the live writer remains selected so it can
+settle the hold. Confirmed exit permits recovery against the verified shared
+stores, leaving the receipt and assignment held until settlement.
 A previous reader cannot rebuild the held venue or move its assignment.
 Normal startup, Source startup, and ordinary installer deployment check the
 shared assignment store and preparation ledger before publishing over a live

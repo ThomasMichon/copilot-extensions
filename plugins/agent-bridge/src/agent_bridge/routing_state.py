@@ -343,7 +343,9 @@ def _retirement_publication_refusal(
         except (OSError, ValueError):
             return STORE_UNCONFIRMED
         enrolled = same_retirement_store(database, previous, original_exited=exited)
-        if enrolled and (exited or not held()):
+        if not exited and held():
+            return "Exact retirement keeps the current predecessor active" if enrolled else STORE_UNCONFIRMED
+        if enrolled:
             try:
                 if (
                     (exited and not recoverable_retirement_state(database))

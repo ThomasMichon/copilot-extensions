@@ -75,3 +75,29 @@ def test_retired_storage_proof_is_not_a_fallback_route(
     assert routing.read_active_endpoint(tmp_path) is None
     successor = routing.publish_active(tmp_path, bind="127.0.0.1", port=9282, pid=202)
     assert successor.generation > old.generation
+
+
+def test_guarded_rollback_after_clear_rebinds_exact_predecessor_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    old, _ = routing.publish_active_with_previous_guarded(
+        tmp_path, bind="127.0.0.1", port=9281, pid=101, attest_storage=lambda _: "a" * 64,
+    )
+    new, _ = routing.publish_active_with_previous_guarded(
+        tmp_path, bind="127.0.0.1", port=9282, pid=202, expected_active=old,
+        demote_existing=True, attest_storage=lambda _: "b" * 64,
+    )
+    assert routing.clear_if_owner(tmp_path, pid=202)
+    evidence = routing.read_table(tmp_path, strict=True)
+    assert evidence is not None
+    assert storage_binding.predecessor_evidence(evidence) == new.to_dict()
+    assert routing.read_active_endpoint(tmp_path, verify_listener=False) is None
+
+    restored, _ = routing.publish_active_with_previous_guarded(
+        tmp_path, bind=old.bind, port=old.port, pid=old.pid, version=old.version,
+        process_start_time=old.process_start_time, expected_active=None,
+    )
+    table = routing.read_table(tmp_path, strict=True)
+    assert table is not None and restored.generation > new.generation
+    assert storage_binding.storage_boundary(table, restored.to_dict()) == "a" * 64

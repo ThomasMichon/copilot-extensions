@@ -352,7 +352,7 @@ def _atomic_write(path: Path, data: dict[str, Any]) -> None:
 
 
 def _validate_endpoint_rows(table: dict[str, Any] | None) -> None:
-    for key in ("active", "previous", storage_binding.RETIREMENT_ONLY):
+    for key in storage_binding.STORAGE_SLOTS:
         raw = table.get(key) if table is not None else None
         if raw is not None and (
             publication_history._endpoint(raw) is None
@@ -393,7 +393,7 @@ def _next_generation(data: dict[str, Any] | None) -> int:
     if not data:
         return 1
     best = 0
-    for key in ("active", "previous", storage_binding.RETIREMENT_ONLY):
+    for key in storage_binding.STORAGE_SLOTS:
         raw = data.get(key)
         if isinstance(raw, dict):
             try:
