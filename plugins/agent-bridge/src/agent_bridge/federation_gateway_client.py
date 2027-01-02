@@ -247,10 +247,10 @@ def _aiohttp_connector(cfg: FederationGatewayConfig, tls: ssl.SSLContext) -> Any
     aiohttp_mod = importlib.import_module("aiohttp")
 
     if cfg.conduit_file is not None:
-        from ._gateway_client_primitives import GatewayTCPConnector, LoopbackRoute
+        from ._gateway_client_primitives import LoopbackRoute, make_gateway_tcp_connector
 
         host, port = read_conduit_route(cfg.conduit_file, cfg.origin)
-        return GatewayTCPConnector(cfg.origin, LoopbackRoute(host, port), ssl=tls)
+        return make_gateway_tcp_connector(cfg.origin, LoopbackRoute(host, port), ssl=tls)
     return aiohttp_mod.TCPConnector(ssl=tls)
 
 

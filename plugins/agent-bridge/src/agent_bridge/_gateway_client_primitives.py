@@ -11,20 +11,14 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import importlib
 import secrets
 import socket
 import sys
 import time
-from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-import aiohttp
-from aiohttp.abc import ResolveResult
-from aiohttp.tracing import Trace
-from joserfc import jwt as jose_jwt
-from yarl import URL
 
 PROOF_TYPE = "fleet-machine-proof+jwt"
 _AUTH_SCHEME_PREFIX = "Fleet-" + "Machine "
@@ -44,6 +38,7 @@ def make_machine_proof(
     now: int | None = None,
 ) -> str:
     """Sign one exact machine-key-v1 HTTP/WS request proof (ES256 JWS)."""
+    jose_jwt = importlib.import_module("joserfc.jwt")
     encoded = jose_jwt.encode(
         {"alg": "ES256", "typ": PROOF_TYPE, "kid": key.thumbprint()},
         {
@@ -84,24 +79,21 @@ class LoopbackRoute:
             raise ValueError("invalid-gateway-connect-route")
 
 
-class GatewayTCPConnector(aiohttp.TCPConnector):
-    """Route only the exact Gateway (host, port) to a loopback tunnel while preserving TLS SNI."""
-
-    def __init__(self, gateway: str, route: LoopbackRoute, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        uri = URL(gateway)
-        self._gateway_address = (uri.raw_host, uri.port)
-        self._gateway_route = route
+def make_gateway_tcp_connector(gateway: str, route: LoopbackRoute, **kwargs: Any) -> Any:
+    """Build an aiohttp TCPConnector routing only the exact Gateway origin to a loopback tunnel."""
+    aiohttp_mod = importlib.import_module("aiohttp")
+    yarl_url = importlib.import_module("yarl").URL
+    uri = yarl_url(gateway)
+    gateway_address = (uri.raw_host, uri.port)
 
     async def _resolve_host(
-        self,
+        _self: Any,
         host: str,
         port: int,
-        traces: Sequence[Trace] | None = None,
-    ) -> list[ResolveResult]:
-        if (host, port) != self._gateway_address:
+        traces: Any = None,
+    ) -> list[dict[str, Any]]:
+        if (host, port) != gateway_address:
             raise OSError("gateway-connect-route-target-denied")
-        route = self._gateway_route
         return [
             {
                 "hostname": host,
@@ -112,6 +104,13 @@ class GatewayTCPConnector(aiohttp.TCPConnector):
                 "flags": socket.AI_NUMERICHOST,
             }
         ]
+
+    connector_cls = type(
+        "_GatewayTCPConnector",
+        (aiohttp_mod.TCPConnector,),
+        {"_resolve_host": _resolve_host},
+    )
+    return connector_cls(**kwargs)
 
 
 def windows_private(

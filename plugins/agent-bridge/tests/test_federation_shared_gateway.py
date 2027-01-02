@@ -786,6 +786,99 @@ def test_default_runtime_dependencies_include_shared_gateway_client() -> None:
     assert sources.get("fleet-manager") == "standalone:fleet-manager"
 
 
+def test_gateway_client_primitives_work_without_fleet_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proof signing, conduit routing, and private-file reads must not import fleet_manager."""
+    import os
+    import ssl
+    import subprocess
+    import sys
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from agent_bridge.federation_gateway_client import (
+        FederationGatewayConfig,
+        _aiohttp_connector,
+        sign_machine_headers,
+    )
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    key_path = tmp_path / "spoke-key.pem"
+    key_path.write_bytes(pem)
+    if os.name == "nt":
+        user = os.environ.get("USERNAME", "")
+        subprocess.run(
+            ["icacls", str(key_path), "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        os.chmod(key_path, 0o600)
+
+    ca_path = tmp_path / "ca.pem"
+    ca_path.write_text("placeholder", encoding="utf-8")
+    conduit_path = tmp_path / "conduit.json"
+    _write_conduit(
+        conduit_path,
+        origin="https://fleet-gateway:8443",
+        host="127.0.0.1",
+        port=18443,
+        now=time.time(),
+    )
+
+    cfg = FederationGatewayConfig(
+        origin="https://fleet-gateway:8443",
+        slot="bridge",
+        path_prefix="/api/v1/bridge",
+        ca_file=str(ca_path),
+        conduit_file=str(conduit_path),
+        principal="spoke-no-fm",
+        proof_key_file=str(key_path),
+    )
+
+    class _BlockFleetManager:
+        def find_spec(self, fullname: str, *_args: Any, **_kwargs: Any) -> None:
+            if fullname == "fleet_manager" or fullname.startswith("fleet_manager."):
+                raise ModuleNotFoundError("fleet_manager blocked by regression test")
+            return None
+
+    for mod_name in [
+        name for name in list(sys.modules)
+        if name == "fleet_manager" or name.startswith("fleet_manager.")
+    ]:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setattr(sys, "meta_path", [_BlockFleetManager(), *sys.meta_path])
+
+    headers = sign_machine_headers(
+        cfg,
+        method="GET",
+        target_uri="https://fleet-gateway:8443/api/v1/bridge/health",
+        nonce="test-nonce-123",
+    )
+    assert headers["Authorization"] == "Fleet-Machine spoke-no-fm"
+    assert headers["Fleet-Machine-Proof"].count(".") == 2
+
+    async def _check_connector() -> None:
+        connector = _aiohttp_connector(cfg, ssl.create_default_context())
+        try:
+            resolved = await connector._resolve_host("fleet-gateway", 8443)
+            assert resolved[0]["host"] == "127.0.0.1"
+            assert resolved[0]["port"] == 18443
+            with pytest.raises(OSError, match="gateway-connect-route-target-denied"):
+                await connector._resolve_host("other-host", 8443)
+        finally:
+            await connector.close()
+
+    asyncio.run(_check_connector())
+
+
 def test_private_file_reader_enforces_owner_only_acl(tmp_path: Path) -> None:
     import os
     import subprocess
