@@ -1,0 +1,9 @@
+{
+  "comment": "Allow Windows Worktrees binding to return a verified session receipt before Bridge defers acquisition.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
