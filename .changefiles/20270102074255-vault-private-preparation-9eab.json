@@ -1,0 +1,9 @@
+{
+  "comment": "Qualify read-only protected-cache preparation for an unpublished Vault peer",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}

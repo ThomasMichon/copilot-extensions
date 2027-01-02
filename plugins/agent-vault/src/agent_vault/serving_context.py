@@ -16,7 +16,7 @@ from agent_procutil.footprint import APPS_DIRNAME, SUITE_DIRNAME
 
 from . import config
 from .cache import cache_enabled_state, get_cache
-from .cache_protection import inspect
+from .cache_protection import inspect, inspect_scoped_primary
 
 
 class ServingContextError(RuntimeError):
@@ -123,11 +123,7 @@ def _unix_owner() -> None:
         raise ServingContextError("context_mismatch", "Unix Vault socket belongs to another owner or is not a socket")
 
 
-def verify() -> dict[str, str]:
-    """Prove launch custody without unlocking, writing or falling back to a replica."""
-    enabled = cache_enabled_state()
-    if enabled is None:
-        raise ServingContextError("cache_policy_unknown", "Protected cache policy could not be read")
+def _native_context() -> str:
     if config.IS_WINDOWS:
         try:
             interactive = _windows_interactive()
@@ -141,10 +137,17 @@ def verify() -> dict[str, str]:
                 "Windows Vault requires the signed-in user's interactive desktop for protected cache access; "
                 "Session 0, S4U and other noninteractive launches cannot own the Vault",
             )
-        context = "windows-interactive"
-    else:
-        _unix_owner()
-        context = "unix-user"
+        return "windows-interactive"
+    _unix_owner()
+    return "unix-user"
+
+
+def verify() -> dict[str, str]:
+    """Prove launch custody without unlocking, writing or falling back to a replica."""
+    enabled = cache_enabled_state()
+    if enabled is None:
+        raise ServingContextError("cache_policy_unknown", "Protected cache policy could not be read")
+    context = _native_context()
     try:
         primary = inspect(get_cache())["primary"] if enabled else "disabled"
     except (OSError, RuntimeError, ValueError, ImportError):
@@ -156,6 +159,17 @@ def verify() -> dict[str, str]:
             "existing cache data was not changed",
         )
     return {"state": "verified", "context": context, "primary_at_start": primary}
+
+
+def verify_scoped_primary() -> tuple[str, tuple[str, str]]:
+    """Read the selected primary in the current native context and identify its scope."""
+    context = _native_context()
+    scope = inspect_scoped_primary(get_cache())
+    if scope is None:
+        raise ServingContextError(
+            "cache_primary_unreadable", "Vault cannot prove its selected primary protected cache",
+        )
+    return context, scope
 
 
 def _verified_owner(response: Mapping[str, object], contexts: tuple[str, ...]) -> bool:

@@ -34,6 +34,18 @@ if TYPE_CHECKING:
     from .protected_crypto import Fernet
 
 
+def decode_store(plaintext: bytes) -> Store:
+    data = json.loads(plaintext)
+    if (
+        not isinstance(data, dict) or data.get("v") != 1
+        or not isinstance(data.get("entries"), dict)
+    ):
+        from .cache_dpapi import CacheProtectionError
+
+        raise CacheProtectionError("unsupported protected cache schema; not replaced")
+    return data
+
+
 def _truthy(value: str | None) -> bool:
     return value is not None and value.strip().lower() in _TRUTHY
 
@@ -285,16 +297,7 @@ class PersistentCache:
         if f is None or not _path_exists(self._cache_file):
             return {"v": 1, "entries": {}}
         try:
-            plaintext = f.decrypt(self._read_input(self._cache_file))
-            data = json.loads(plaintext)
-            if (
-                not isinstance(data, dict) or data.get("v") != 1
-                or not isinstance(data.get("entries"), dict)
-            ):
-                from .cache_dpapi import CacheProtectionError
-
-                raise CacheProtectionError("unsupported protected cache schema; not replaced")
-            return data
+            return decode_store(f.decrypt(self._read_input(self._cache_file)))
         except Exception as exc:
             from .cache_dpapi import CacheProtectionError
 
