@@ -71,7 +71,11 @@ def respond(
         ):
             return False
         if (
-            serving_context.verify_scoped_primary() != (target.context, target.cache_scope)
+            serving_context.verify_scoped_primary(
+                expected_context=target.context,
+                expected_scope=target.cache_scope,
+            )
+            != (target.context, target.cache_scope)
             or not target._matches_local()
         ):
             return False

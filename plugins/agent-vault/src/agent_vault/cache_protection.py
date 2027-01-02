@@ -9,7 +9,9 @@ from .cache import PersistentCache, _path_exists, cache_enabled_state, decode_st
 from .ssh_key_files import _ordinary
 
 
-def inspect_scoped_primary(cache: PersistentCache) -> tuple[str, str] | None:
+def inspect_scoped_primary(
+    cache: PersistentCache, *, expected_scope: tuple[str, str],
+) -> tuple[str, str] | None:
     """Prove the existing selected primary; do not read replicas or synthesize a store."""
     if cache_enabled_state() is not True:
         return None
@@ -32,6 +34,8 @@ def inspect_scoped_primary(cache: PersistentCache) -> tuple[str, str] | None:
                     cache_recovery.source_key(cache._root_dir),
                     cache_recovery.source_key(cache._base_dir),
                 )
+                if scope != expected_scope:
+                    return None
                 primary = cache._cache_file
                 stamp = cache_machine.file_stamp(_ordinary(primary, directory=False))
                 ciphertext = cache_machine._read(primary, expected=stamp)

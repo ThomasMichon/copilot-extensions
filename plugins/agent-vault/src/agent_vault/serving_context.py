@@ -161,10 +161,14 @@ def verify() -> dict[str, str]:
     return {"state": "verified", "context": context, "primary_at_start": primary}
 
 
-def verify_scoped_primary() -> tuple[str, tuple[str, str]]:
+def verify_scoped_primary(
+    *, expected_context: str, expected_scope: tuple[str, str],
+) -> tuple[str, tuple[str, str]]:
     """Read the selected primary in the current native context and identify its scope."""
     context = _native_context()
-    scope = inspect_scoped_primary(get_cache())
+    if context != expected_context:
+        raise ServingContextError("context_mismatch", "Vault preparation context does not match")
+    scope = inspect_scoped_primary(get_cache(), expected_scope=expected_scope)
     if scope is None:
         raise ServingContextError(
             "cache_primary_unreadable", "Vault cannot prove its selected primary protected cache",

@@ -75,6 +75,7 @@ def native_channel(
         "wrong_installation",
         "wrong_slot",
         "wrong_scope",
+        "wrong_context",
         "no_primary",
         "missing_cipher",
         "unreadable",
@@ -130,7 +131,15 @@ def test_private_preparation_keeps_incumbent_intact(
     )
     monkeypatch.setattr(serving_context, "_native_context", lambda: context)
     reads = []
+    opened = []
     cancelled = Event()
+    original_read = cache_machine._read
+
+    def observe_read(path: Path, *, expected: tuple[int, int, int, int, int]) -> bytes:
+        opened.append(path)
+        return original_read(path, expected=expected)
+
+    monkeypatch.setattr(cache_machine, "_read", observe_read)
 
     class Cipher:
         def decrypt(self, raw: bytes) -> bytes:
@@ -171,6 +180,11 @@ def test_private_preparation_keeps_incumbent_intact(
     if case == "keyless_primary":
         key_file.unlink()
     peer = peer_identity(os.getpid())
+    claimed_context: Literal["windows-interactive", "unix-user"] = context
+    if case == "wrong_context":
+        claimed_context = (
+            "unix-user" if context == "windows-interactive" else "windows-interactive"
+        )
     target = preparation.PreparationTarget(
         PeerIdentity(peer.pid + 1, peer.start_time, peer.principal)
         if case == "foreign_peer"
@@ -178,7 +192,7 @@ def test_private_preparation_keeps_incumbent_intact(
         "foreign" if case == "wrong_installation" else "fixture",
         generation,
         ("bad", "file") if case == "wrong_slot" else path_identity(slot),
-        context,
+        claimed_context,
         (root.name, primary.name),
     )
     incumbent = SingleInstance(root, service="fixture-writer")
@@ -230,8 +244,9 @@ def test_private_preparation_keeps_incumbent_intact(
             "legacy_peer",
         }:
             assert reads == []
-        if case == "wrong_scope":
-            assert reads == [(alternate, b"fixture-encrypted-store")]
+        if case in {"wrong_scope", "wrong_context"}:
+            assert opened == []
+            assert reads == []
         if case == "ready":
             assert reads == [(primary, b"fixture-encrypted-store")]
         assert route.read_bytes() == b'{"fixture":"incumbent"}'
