@@ -381,7 +381,7 @@ async def reconcile_startup_receipts_locked(
     if plan is None or facade._closed or not is_current():
         return False
     interrupted = False
-    if plan.changes:
+    if plan.turns:
         gate = facade._registry.turn_retirement_gate
         if gate.locked() or time.monotonic() >= deadline:
             return False
@@ -396,7 +396,7 @@ async def reconcile_startup_receipts_locked(
         facade.__dict__["_startup_receipt_debt"].pop(sid, None)
     if current and plan.progress is not None:
         facade._progress[sid] = plan.progress
-    unknown = [change for change in plan.changes if change.outcome == "unknown_interrupted"]
+    unknown = [turn for turn in plan.turns if turn.outcome == "unknown_interrupted"]
     if current and unknown and plan.log is not None:
         event_log = facade._event_logs.setdefault(sid, plan.log)
 

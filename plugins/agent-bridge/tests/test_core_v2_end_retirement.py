@@ -5277,9 +5277,11 @@ async def test_startup_receipt_writer_is_nonblocking_and_keeps_custody_after_can
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("initial", ["dispatched", "admitted"])
+@pytest.mark.parametrize("other_pending", [False, True])
 async def test_startup_receipt_recovery_does_not_override_an_outcome_written_after_census(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial: str, other_pending: bool,
 ) -> None:
     from agent_bridge.core_v2 import startup_receipt_io
     from agent_bridge.core_v2.end_startup import mark_startup_receipt_debt, reconcile_startup_receipts
@@ -5289,7 +5291,9 @@ async def test_startup_receipt_recovery_does_not_override_an_outcome_written_aft
     sid = "late-terminal-receipt"
     try:
         await facade.start_session(session_id=sid, cwd=str(tmp_path))
-        index, _ = facade._registry.allocate_turn_index(sid, prompt="sent", initial_status="dispatched")
+        index, _ = facade._registry.allocate_turn_index(sid, prompt="sent", initial_status=initial)
+        if other_pending:
+            facade._registry.allocate_turn_index(sid, prompt="no committed receipt", initial_status="pending_receipt")
         binding = bind_turn(facade._registry, sid, index)
         assert binding is not None
         record = facade._require_record(sid)
@@ -5308,11 +5312,14 @@ async def test_startup_receipt_recovery_does_not_override_an_outcome_written_aft
         with monkeypatch.context() as patch:
             patch.setattr(startup_receipt_io, "_apply_receipts", late_receipt)
             assert not await reconcile()
-        assert facade._registry.list_turns_by_status(sid, "dispatched")
+        prior, = facade._registry.list_turns_by_status(sid, initial)
+        assert prior["turn_index"] == index
+        assert bool(facade._registry.list_pending_receipt_turns(sid)) == other_pending
         assert await reconcile()
         finished, = facade._registry.list_turns_by_status(sid, "completed")
         assert finished["turn_index"] == index
         assert not facade._registry.list_turns_by_status(sid, "unknown_interrupted")
+        assert not facade._registry.list_pending_receipt_turns(sid)
     finally:
         await facade.shutdown_core_v2()
         db.close()

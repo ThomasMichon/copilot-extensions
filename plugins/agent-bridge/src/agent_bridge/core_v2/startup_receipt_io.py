@@ -27,18 +27,19 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class ReceiptChange:
+class ReceiptObservation:
     index: int
     status: str
     created_at: float
     prompt: str
     key: str | None
+    change: bool
     outcome: str | None
 
 
 @dataclass(frozen=True)
 class ReceiptPlan:
-    changes: list[ReceiptChange]
+    turns: list[ReceiptObservation]
     log: EventLog | None
     progress: dict[str, Any] | None
 
@@ -82,18 +83,18 @@ def _read_plan(
     sid, registry, db = record.session_id, facade._registry, facade._legacy_db()
     if time.monotonic() >= deadline or facade._end_assignment_held(sid):
         return None
-    changes: list[ReceiptChange] = []
+    turns: list[ReceiptObservation] = []
     for status in ("dispatched", "admitted", "pending_receipt"):
         for turn in registry.list_turns_by_status(sid, status):
             if time.monotonic() >= deadline:
                 return None
             needs_change, outcome = _outcome(db, record, turn)
-            if needs_change:
-                changes.append(ReceiptChange(
-                    turn["turn_index"], status, turn["created_at"], turn["prompt"], turn["dedup_key"], outcome,
-                ))
+            turns.append(ReceiptObservation(
+                turn["turn_index"], status, turn["created_at"], turn["prompt"], turn["dedup_key"],
+                needs_change, outcome,
+            ))
     log = known_log
-    if log is None and (progress is not None or any(c.outcome == "unknown_interrupted" for c in changes)):
+    if log is None and (progress is not None or any(turn.outcome == "unknown_interrupted" for turn in turns)):
         if db is not None and db.get_session(sid) is not None:
             target = record.metadata.get("target")
             worktree = target.get("worktree_id") if isinstance(target, dict) else None
@@ -113,7 +114,7 @@ def _read_plan(
             if event.event == "agent_message" and event.data.get("history_replay") is not True:
                 if markers := _parse_progress_markers(str(event.data.get("text", ""))):
                     progress.update(markers)
-    return ReceiptPlan(changes, log, progress)
+    return ReceiptPlan(turns, log, progress)
 
 
 def _apply_receipts(
@@ -124,7 +125,7 @@ def _apply_receipts(
     if facade._end_assignment_held(sid):
         return False
     with ExitStack() as stores:
-        if db is not None and any(change.outcome in (None, "admitted", "unknown_interrupted") for change in plan.changes):
+        if db is not None and any(turn.outcome in (None, "admitted", "unknown_interrupted") for turn in plan.turns):
             if verify_open_store(db.owner_database_identity, db.db_path) is None:
                 return False
             # A late legacy receipt must not race a release, replay or unknown result.
@@ -147,19 +148,28 @@ def _apply_receipts(
                     or not admit()
                 ):
                     return False
-                for change in plan.changes:
+                count = writer.execute(
+                    "SELECT COUNT(*) FROM v2_turns WHERE session_id=? "
+                    "AND status IN ('admitted','dispatched','pending_receipt')",
+                    (sid,),
+                ).fetchone()[0]
+                if count != len(plan.turns):
+                    return False
+                for observed in plan.turns:
                     turn = writer.execute(
                         "SELECT status,created_at,prompt,dedup_key FROM v2_turns WHERE session_id=? AND turn_index=?",
-                        (sid, change.index),
+                        (sid, observed.index),
                     ).fetchone()
-                    if turn is None or tuple(turn) != (change.status, change.created_at, change.prompt, change.key):
+                    if turn is None or tuple(turn) != (observed.status, observed.created_at, observed.prompt, observed.key):
                         return False
-                    if _outcome(db, record, {**dict(turn), "turn_index": change.index}) != (True, change.outcome):
+                    if _outcome(db, record, {**dict(turn), "turn_index": observed.index}) != (observed.change, observed.outcome):
                         return False
-                    if change.outcome is None:
-                        release_uncommitted_turn_on(writer, sid, change.index, change.key)
+                    if not observed.change:
+                        continue
+                    if observed.outcome is None:
+                        release_uncommitted_turn_on(writer, sid, observed.index, observed.key)
                     else:
-                        registry._write_turn_status(writer, sid, change.index, change.outcome)
+                        registry._write_turn_status(writer, sid, observed.index, observed.outcome)
                 writer.commit()
                 return True
         finally:
