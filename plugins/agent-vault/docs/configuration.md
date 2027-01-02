@@ -210,6 +210,9 @@ and expiry behavior.
 
 ## Windows scheduling is separate from activation
 
+The PowerShell installer's `-DryRun` option is only for `uninstall`.
+Combining it with `schedule` is refused before any installer action.
+
 The **global native settings file** (selected above) accepts
 `"windows_scheduled_task": "preserve"`, `"enabled"` or `"absent"`. This is
 machine deployment policy, not a portable `.agent-vault.json` preference.

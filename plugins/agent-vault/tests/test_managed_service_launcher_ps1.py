@@ -118,6 +118,10 @@ def windows_service(tmp_path_factory: pytest.TempPathFactory) -> ServiceFixture:
             " 'parent_identity':parent_identity(),\n"
             " 'argv':sys.argv[1:],'cwd':os.getcwd(),'stdin':sys.stdin.read(),\n"
             " 'cache':sys.pycache_prefix,'home':os.environ.get('AGENT_VAULT_HOME'),\n"
+            " 'run':os.environ.get('AGENT_VAULT_RUN_DIR'),\n"
+            " 'core':os.environ.get('AGENT_VAULT_CORE_RUN_DIR'),\n"
+            " 'cache_dir':os.environ.get('AGENT_VAULT_CACHE_DIR'),\n"
+            " 'socket':os.environ.get('AGENT_VAULT_SOCKET'),\n"
             " 'config':os.environ.get('AGENT_VAULT_CONFIG'),\n"
             " 'installation':os.environ.get('AGENT_VAULT_INSTALLATION_ID'),\n"
             " 'port':os.environ.get('AGENT_VAULT_PORT'),\n"
@@ -307,6 +311,8 @@ function Invoke-BootstrapOwnedCapture {
     finally:
         resolver.write_bytes(original)
         capture.write_bytes(original_capture)
+    if selection == "resolver":
+        _assert_redirected_service(fixture, service_shell, tmp_path, launcher)
 
 
 @pytest.mark.parametrize("missing", ("uv", "runtime", "bootstrap-uv.ps1", "bootstrap-capture.exe"))
@@ -356,3 +362,47 @@ def test_windows_vault_publication_is_atomic_and_idempotent(
         assert set(fixture.root.glob(".service.ps1.*")) == set()
     finally:
         held.rename(source)
+
+
+def _assert_redirected_service(
+    fixture: ServiceFixture, service_shell: str, tmp_path: Path, launcher: Path,
+) -> None:
+    stable = fixture.root / "versions/2.0.0"
+    selected = tmp_path / "suite/apps/agent-vault"
+    slot = selected / "versions/2.0.0"
+    slot.parent.mkdir(parents=True)
+    stable.rename(slot)
+    resolver = fixture.root / "bin/resolve-runtime.ps1"
+    original = resolver.read_bytes()
+    runner = tmp_path / "run-redirected.ps1"
+    runner.write_text(f"& {_quote(launcher)}\nexit $LASTEXITCODE\n", encoding="utf-8-sig")
+    environment = dict(
+        fixture.environment, PATH=fixture.environment["PROBE_MANAGER_PATH"],
+        FIXTURE_CACHE_PATH=str(tmp_path / "bytecode"),
+    )
+    try:
+        interpreter = slot / "Scripts/python.exe"
+        resolver.write_text(
+            f"$env:AGENT_RT_ROOT={_quote(selected)}\n$AgentRtPy={_quote(interpreter)}\n",
+            encoding="utf-8-sig",
+        )
+        result = _run(service_shell, runner, environment)
+        assert result.returncode == 23, result.stderr
+        observed = json.loads(result.stdout)
+        assert Path(observed["python"]).samefile(interpreter)
+        assert observed["home"] == str(selected)
+        assert Path(observed["run"]) == selected / "run"
+        assert Path(observed["core"]) == selected / "core"
+        assert Path(observed["cache_dir"]) == selected / "cache"
+        assert Path(observed["socket"]) == selected / "run/agent-vault.sock"
+        assert observed["installation"] is None
+        resolver.write_text(
+            f"$env:AGENT_RT_ROOT={_quote(selected)}\n$AgentRtPy=$null\n", encoding="utf-8-sig",
+        )
+        refused = _run(service_shell, runner, environment)
+        assert refused.returncode != 0
+        assert "Selected Vault runtime is unavailable" in refused.stderr
+        assert not refused.stdout.strip()
+    finally:
+        resolver.write_bytes(original)
+        slot.rename(stable)
