@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -41,12 +42,15 @@ def _bounded_log_text(text: str | None, limit: int) -> str | None:
 
 async def worktree_command(
     args: list[str], project: str | None, *, before_spawn: Callable[[], None] | None = None,
-    timeout: float = 120, owner_prefix: tuple[str, ...] | None = None,
+    timeout: float | None = None, owner_prefix: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     from .acquisition_worktree_writer import require_scope, session_write_args
 
     require_scope(args, project=project)
     args = session_write_args(args)
+    if timeout is None:
+        # Windows binding can still be synchronizing overlays after registering the head.
+        timeout = 300 if sys.platform == "win32" and args[:1] == ["bind-session"] else 120
     return await _run_worktree_command(
         args, project, before_spawn=before_spawn, timeout=timeout, owner_prefix=owner_prefix,
     )
