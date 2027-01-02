@@ -96,6 +96,68 @@ async def test_private_drain_refuses_a_restarted_preparation_without_registry_fe
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="requires renaming open SQLite files")
+@pytest.mark.parametrize("evidence", ["registry", "operation"])
+async def test_private_drain_refuses_empty_store_replaced_while_owner_is_open(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, evidence: str,
+) -> None:
+    from agent_bridge.core_v2.end_retirement import registry_retirement_blocked
+    from agent_bridge.core_v2.operations import OperationStore
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid, key = "retained-on-original-store", "end-key"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        assert not facade.exact_end_cutover_blocked()
+        if evidence == "registry":
+            persist_fence(facade._registry, sid, "stopping")
+            path = tmp_path / "registry.db"
+        else:
+            path = tmp_path / "ops.db"
+            operations = facade.engine._store
+            scope = f"session:{sid}"
+            operations.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={})
+            assert operations.reserve_end_preparation(
+                scope=scope, alternate=f"unkeyed-end:{sid}", dedup_key=key, owner="original",
+            )
+        assert facade.exact_end_cutover_blocked()
+        family = [path.with_name(path.name + suffix) for suffix in ("", "-wal", "-shm")]
+        retained, incoming = tmp_path / "retained", tmp_path / "incoming"
+        retained.mkdir()
+        incoming.mkdir()
+        for file in family:
+            if file.exists():
+                file.rename(retained / file.name)
+        try:
+            if evidence == "registry":
+                registry = SessionRegistryStore(path)
+                try:
+                    assert not registry_retirement_blocked(registry)
+                finally:
+                    registry.close()
+            else:
+                with OperationStore(path) as operations:
+                    assert not operations.has_retirement_witness()
+            control = cast(RuntimeControls, SimpleNamespace(_app=SimpleNamespace(state=SimpleNamespace(session_manager=facade))))
+            with pytest.raises(PrivateIPCError, match=Refusal.CAPACITY.value):
+                RuntimeControls._drain(control)
+            assert not facade._is_draining() and transport.stop_calls == 0
+        finally:
+            for file in family:
+                if file.exists():
+                    file.rename(incoming / file.name)
+                original = retained / file.name
+                if original.exists():
+                    original.rename(file)
+        assert facade.exact_end_cutover_blocked()
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_post_exit_recovery_defers_when_unsent_preparation_remains(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

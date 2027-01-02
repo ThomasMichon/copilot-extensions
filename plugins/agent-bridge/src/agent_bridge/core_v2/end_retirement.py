@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from .end_observer import ObserverBundle
+from .store_identity import owner_read_blocks
 
 if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
@@ -60,14 +61,10 @@ def init_end_retirement_index(conn: sqlite3.Connection) -> None:
 
 def registry_retirement_blocked(store: SessionRegistryStore) -> bool:
     """Check durable retirement without materializing session history on the route lock."""
-    uri = store._db_path.absolute().as_uri() + "?mode=ro"
-    try:
-        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=.05)) as reader:
-            return reader.execute(
-                f"SELECT 1 FROM v2_sessions INDEXED BY idx_v2_end_blocking WHERE {_BLOCKING} LIMIT 1",
-            ).fetchone() is not None
-    except sqlite3.Error:
-        return True
+    return owner_read_blocks(
+        store._conn, store._lock, store._db_path, store.owner_store_identity,
+        f"SELECT 1 FROM v2_sessions INDEXED BY idx_v2_end_blocking WHERE {_BLOCKING} LIMIT 1",
+    )
 
 
 def wake_released_end_drains(facade: CoreV2SessionFacade, sid: str, *, released: bool = False) -> None:

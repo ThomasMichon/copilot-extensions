@@ -17,11 +17,13 @@ import sqlite3
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, TypeVar
+
+from .store_identity import owner_read_blocks
 
 _T = TypeVar("_T")
 
@@ -483,15 +485,11 @@ class OperationStore:
 
     def has_retirement_witness(self) -> bool:
         """Check committed end custody without waiting on the coordinator's writer."""
-        try:
-            uri = self._db_path.absolute().as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True, timeout=.05)) as conn:
-                return conn.execute(
-                    "SELECT 1 FROM v2_operations WHERE kind='end-stop' AND status='pending' "
-                    "AND result_json IS NOT NULL LIMIT 1"
-                ).fetchone() is not None
-        except sqlite3.Error:
-            return True
+        return owner_read_blocks(
+            self._conn, self._lock, self._db_path, self.owner_store_identity,
+            "SELECT 1 FROM v2_operations INDEXED BY idx_v2_end_stop_witness "
+            "WHERE kind='end-stop' AND status='pending' AND result_json IS NOT NULL LIMIT 1",
+        )
 
     def pending_end_preparation_scopes(self, scopes: list[str]) -> set[str]:
         with self._lock:

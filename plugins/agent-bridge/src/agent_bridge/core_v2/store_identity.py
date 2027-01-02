@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import stat
 from pathlib import Path
+from threading import RLock
 
 StoreIdentity = tuple[Path, tuple[int, int]]
 
@@ -39,3 +41,25 @@ def verify_open_store(before: StoreIdentity | None, path: Path) -> StoreIdentity
         return before if before is not None and observe_store(path) == before else None
     except (OSError, ValueError):
         return None
+
+
+def owner_read_blocks(
+    conn: sqlite3.Connection, lock: RLock, path: Path, identity: StoreIdentity | None, sql: str,
+) -> bool:
+    """Prove absence on the owning connection without waiting for a writer."""
+    if not lock.acquire(blocking=False):
+        return True
+    try:
+        if conn.in_transaction or verify_open_store(identity, path) is None:
+            return True
+        busy_timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        conn.execute("PRAGMA busy_timeout=0")
+        try:
+            found = conn.execute(sql).fetchone() is not None
+        finally:
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout}")
+        return found or verify_open_store(identity, path) is None
+    except sqlite3.Error:
+        return True
+    finally:
+        lock.release()
