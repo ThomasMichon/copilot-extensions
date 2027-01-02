@@ -841,16 +841,20 @@ class _FacadeResumeMixin:
             with self._starting_scope(sid, expected_stop_seq=fence_seq):
                 record = facade._require_record(sid)
                 from agent_bridge.placement_admission import PlacementAdmissionError
-                from .end_startup import require_startup_receipts_before_resume
+                from .end_startup import dormant_startup_session, require_startup_receipts_before_resume, startup_receipts_owed
+                from .startup_history import schedule_startup_history
 
                 if await asyncio.to_thread(self._end_assignment_held, sid):
                     raise PlacementAdmissionError(
                         "worktree-retirement-pending", "Finish the exact end before resuming the session",
                         existing_session_id=sid,
                     )
-                await require_startup_receipts_before_resume(facade, record, stop_seq=fence_seq)
-                self._check_resume_stop_fence(sid, fence_seq)
+                project_history = startup_receipts_owed(facade, record) or (
+                    dormant_startup_session(record) and sid not in facade._progress
+                )
                 await facade._check_hosting_policy(record, operation="resume")
+                self._check_resume_stop_fence(sid, fence_seq)
+                await require_startup_receipts_before_resume(facade, record, stop_seq=fence_seq)
                 self._check_resume_stop_fence(sid, fence_seq)
                 if permission_callback is not None:
                     facade._permission_callbacks[sid] = permission_callback
@@ -861,8 +865,6 @@ class _FacadeResumeMixin:
                 actor = await facade._ensure_actor_for_record(record)
                 self._check_resume_stop_fence(sid, fence_seq)
                 facade._sync_transport_permission_posture(sid)
-                if record.state is SessionState.STOPPED and not record.background_recovery_enabled and sid not in facade._progress:
-                    facade._restore_progress_from_events(sid)
                 was_connected = actor.driver is not None
                 with v2_resume_placement_guard(facade, record, actor=actor):
                     await actor.ensure()
@@ -911,7 +913,10 @@ class _FacadeResumeMixin:
             if drain:
                 facade._schedule_pending_drain(sid)
                 facade._schedule_managed_message_drain(sid)
-            return facade._view_from_record(facade._require_record(sid), snapshot=actor.snapshot())
+            resumed = facade._require_record(sid)
+            if project_history:
+                schedule_startup_history(facade, resumed)
+            return facade._view_from_record(resumed, snapshot=actor.snapshot())
         finally:
             facade._active_v2_starts -= 1
 

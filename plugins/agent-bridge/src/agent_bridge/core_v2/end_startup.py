@@ -357,26 +357,27 @@ async def reconcile_startup_receipts_locked(
     is_current: Callable[[], bool],
 ) -> bool:
     """Reconcile the initial receipt debt while reattach and the local turn lock are held."""
-    from agent_bridge.session_host.index_writer import held_wait
-
+    from .startup_history import schedule_startup_history
     from .startup_receipt_io import _read_plan, apply_before_deadline
 
     if timeout <= 0 or facade._closed or not is_current():
         return False
     if not startup_receipts_owed(facade, record):
         try:
-            return not await asyncio.wait_for(facade._engine._coordinator._run_store(
+            eligible = not await asyncio.wait_for(facade._engine._coordinator._run_store(
                 facade._end_assignment_held, record.session_id,
-            ), timeout) and is_current()
-        except (TimeoutError, OSError, sqlite3.Error):
+            ), timeout) and not facade._closed and is_current()
+        except (asyncio.TimeoutError, OSError, sqlite3.Error):
             return False
+        if eligible and restore_progress:
+            schedule_startup_history(facade, record)
+        return eligible
     deadline, sid = time.monotonic() + timeout, record.session_id
     try:
         plan = await asyncio.wait_for(facade._engine._coordinator._run_store(
-            _read_plan, facade, record, deadline, facade._event_logs.get(sid),
-            dict(facade._progress.get(sid, {})) if restore_progress else None,
+            _read_plan, facade, record, deadline,
         ), timeout)
-    except (TimeoutError, OSError, sqlite3.Error):
+    except (asyncio.TimeoutError, OSError, sqlite3.Error):
         return False
     if plan is None or facade._closed or not is_current():
         return False
@@ -394,21 +395,9 @@ async def reconcile_startup_receipts_locked(
     current = not facade._closed and is_current()
     if startup_receipts_owed(facade, record):
         facade.__dict__["_startup_receipt_debt"].pop(sid, None)
-    if current and plan.progress is not None:
-        facade._progress[sid] = plan.progress
-    unknown = [turn for turn in plan.turns if turn.outcome == "unknown_interrupted"]
-    if current and unknown and plan.log is not None:
-        event_log = facade._event_logs.setdefault(sid, plan.log)
-
-        def append_diagnostics() -> None:
-            with facade._engine._store.end_writer_admission():
-                for change in unknown:
-                    event_log.append("turn_recovery_unknown", {"turn_index": change.index, "dedup_key": change.key})
-
-        outcome, cancelled = await held_wait(append_diagnostics)
-        interrupted |= cancelled
-        if not outcome.cancelled() and outcome.exception() is not None:
-            log.warning("Startup receipt diagnostics were not retained for %s", sid, exc_info=outcome.exception())
+    if current:
+        unknown = [(turn.index, turn.key) for turn in plan.turns if turn.outcome == "unknown_interrupted"]
+        schedule_startup_history(facade, record, restore_progress=restore_progress, unknown=unknown)
     if interrupted:
         raise asyncio.CancelledError
     return current
@@ -446,7 +435,7 @@ async def require_startup_receipts_before_resume(
 
     async with reattach_admission(facade, record, timeout=deadline - loop.time()) as allowed:
         if allowed and await reconcile_startup_receipts(
-            facade, record, restore_progress=True, timeout=deadline - loop.time(), is_current=is_current,
+            facade, record, restore_progress=False, timeout=deadline - loop.time(), is_current=is_current,
         ):
             return
     raise TransportUnavailableError("session-startup-receipts-pending")

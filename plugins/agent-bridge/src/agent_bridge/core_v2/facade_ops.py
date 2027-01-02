@@ -195,22 +195,6 @@ class _FacadeOpsMixin:
 
         facade._schedule_meta_flush()
 
-    def _restore_progress_from_events(self, session_id: str) -> None:
-        """Rebuild in-memory progress projection from durable metadata and EventLog."""
-        facade = cast("CoreV2SessionFacade", self)
-        prog = dict(facade._progress.get(session_id, {}))
-        rec = facade._registry.get(session_id)
-        if rec is not None and isinstance(rec.metadata.get("progress"), dict):
-            prog.update(rec.metadata["progress"])
-        for ev in facade._event_log_for(session_id).get_events(0):
-            if ev.event == "agent_message" and ev.data.get("history_replay") is not True:
-                from agent_bridge.session_manager import _parse_progress_markers
-
-                markers = _parse_progress_markers(str(ev.data.get("text", "")))
-                if markers:
-                    prog.update(markers)
-        facade._progress[session_id] = prog
-
     @staticmethod
     def _active_background_tasks(actor: SessionActor | None) -> list[str]:
         if actor is None or actor.driver is None:

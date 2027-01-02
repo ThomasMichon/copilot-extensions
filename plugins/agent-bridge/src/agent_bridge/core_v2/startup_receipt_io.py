@@ -12,8 +12,6 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from agent_bridge.events import EventLog
-
 from .end_retirement import _read_fence, isolated_registry_writer
 from .store_identity import verify_open_store
 from .transports import TransportUnavailableError
@@ -40,8 +38,6 @@ class ReceiptObservation:
 @dataclass(frozen=True)
 class ReceiptPlan:
     turns: list[ReceiptObservation]
-    log: EventLog | None
-    progress: dict[str, Any] | None
 
 
 def pending_receipt_committed(db: Database, sid: str, key: str | None) -> bool:
@@ -74,42 +70,8 @@ def _outcome(
     return False, None
 
 
-def _read_progress(
-    db: Database | None, record: CoreV2SessionRecord, known_log: EventLog | None,
-    progress: dict[str, Any], deadline: float,
-) -> dict[str, Any] | None:
-    from agent_bridge.session_manager import _parse_progress_markers
-
-    from .dormant_progress import _progress_page
-
-    saved = record.metadata.get("progress")
-    if isinstance(saved, dict):
-        progress.update(saved)
-    if known_log is not None:
-        for event in known_log.get_events(0):
-            if time.monotonic() >= deadline:
-                return None
-            if event.event == "agent_message" and event.data.get("history_replay") is not True:
-                progress.update(_parse_progress_markers(str(event.data.get("text", ""))))
-    elif db is not None:
-        if verify_open_store(db.owner_database_identity, db.db_path) is None:
-            return None
-        sid = record.session_id
-        rows = db.execute_read("SELECT MAX(event_id) FROM events WHERE session_id=?", (sid,))
-        head, after = int(rows[0][0] or 0), 0
-        while after < head:
-            if time.monotonic() >= deadline:
-                return None
-            after, page = _progress_page(db, sid, after, head)
-            progress.update(page)
-        if verify_open_store(db.owner_database_identity, db.db_path) is None:
-            return None
-    return progress
-
-
 def _read_plan(
     facade: CoreV2SessionFacade, record: CoreV2SessionRecord, deadline: float,
-    known_log: EventLog | None, progress: dict[str, Any] | None,
 ) -> ReceiptPlan | None:
     sid, registry, db = record.session_id, facade._registry, facade._legacy_db()
     if time.monotonic() >= deadline or facade._end_assignment_held(sid):
@@ -124,23 +86,12 @@ def _read_plan(
                 turn["turn_index"], status, turn["created_at"], turn["prompt"], turn["dedup_key"],
                 needs_change, outcome,
             ))
-    projected = _read_progress(db, record, known_log, progress, deadline) if progress is not None else None
-    log = known_log
-    if log is None and any(turn.outcome == "unknown_interrupted" for turn in turns):
-        if db is not None and db.get_session(sid) is not None:
-            target = record.metadata.get("target")
-            worktree = target.get("worktree_id") if isinstance(target, dict) else None
-            log = EventLog.from_db(
-                db, sid, acp_session_id=record.acp_session_id,
-                worktree_id=worktree if isinstance(worktree, str) else None,
-            )
-        else:
-            log = EventLog()
-    return ReceiptPlan(turns, log, projected)
+    return ReceiptPlan(turns)
 
 
 def _apply_receipts(
-    facade: CoreV2SessionFacade, record: CoreV2SessionRecord, plan: ReceiptPlan, admit: Callable[[], bool],
+    facade: CoreV2SessionFacade, record: CoreV2SessionRecord, plan: ReceiptPlan,
+    can_stage: Callable[[], bool], admit: Callable[[], bool],
 ) -> bool:
     sid, registry = record.session_id, facade._registry
     db = facade._legacy_db()
@@ -158,45 +109,57 @@ def _apply_receipts(
         writer = stores.enter_context(isolated_registry_writer(registry))
         writer.execute("BEGIN IMMEDIATE")
         try:
-            with facade._engine._store.end_writer_admission():
-                current = writer.execute(
-                    "SELECT created_at,venue_id,launch_id FROM v2_sessions WHERE session_id=?", (sid,),
+            current = writer.execute(
+                "SELECT created_at,venue_id,launch_id FROM v2_sessions WHERE session_id=?", (sid,),
+            ).fetchone()
+            if (
+                current is None or tuple(current) != (record.created_at, record.venue_id, record.launch_id)
+                or _read_fence(writer, sid) is not None or not can_stage()
+            ):
+                return False
+            count = writer.execute(
+                "SELECT COUNT(*) FROM v2_turns WHERE session_id=? "
+                "AND status IN ('admitted','dispatched','pending_receipt')",
+                (sid,),
+            ).fetchone()[0]
+            if count != len(plan.turns):
+                return False
+            for observed in plan.turns:
+                if not can_stage():
+                    return False
+                turn = writer.execute(
+                    "SELECT status,created_at,prompt,dedup_key FROM v2_turns WHERE session_id=? AND turn_index=?",
+                    (sid, observed.index),
                 ).fetchone()
-                if (
-                    current is None or tuple(current) != (record.created_at, record.venue_id, record.launch_id)
-                    or _read_fence(writer, sid) is not None
-                    or verify_open_store(registry.owner_store_identity, registry._db_path) is None
-                    or (db is not None and verify_open_store(db.owner_database_identity, db.db_path) is None)
-                    or not admit()
-                ):
+                if turn is None or tuple(turn) != (observed.status, observed.created_at, observed.prompt, observed.key):
                     return False
-                count = writer.execute(
-                    "SELECT COUNT(*) FROM v2_turns WHERE session_id=? "
-                    "AND status IN ('admitted','dispatched','pending_receipt')",
-                    (sid,),
-                ).fetchone()[0]
-                if count != len(plan.turns):
+                if _outcome(db, record, {**dict(turn), "turn_index": observed.index}) != (observed.change, observed.outcome):
                     return False
-                for observed in plan.turns:
-                    turn = writer.execute(
-                        "SELECT status,created_at,prompt,dedup_key FROM v2_turns WHERE session_id=? AND turn_index=?",
-                        (sid, observed.index),
-                    ).fetchone()
-                    if turn is None or tuple(turn) != (observed.status, observed.created_at, observed.prompt, observed.key):
-                        return False
-                    if _outcome(db, record, {**dict(turn), "turn_index": observed.index}) != (observed.change, observed.outcome):
-                        return False
-                    if not observed.change:
-                        continue
-                    if observed.outcome is None:
-                        release_uncommitted_turn_on(writer, sid, observed.index, observed.key)
-                    else:
-                        registry._write_turn_status(writer, sid, observed.index, observed.outcome)
-                writer.commit()
-                return True
+                if not observed.change:
+                    continue
+                if observed.outcome is None:
+                    release_uncommitted_turn_on(writer, sid, observed.index, observed.key)
+                else:
+                    registry._write_turn_status(writer, sid, observed.index, observed.outcome)
+            return _commit_receipt_batch(facade, db, writer, admit)
         finally:
             if writer.in_transaction:
                 writer.rollback()
+
+
+def _commit_receipt_batch(
+    facade: CoreV2SessionFacade, db: Database | None, writer: sqlite3.Connection, admit: Callable[[], bool],
+) -> bool:
+    registry = facade._registry
+    with facade._engine._store.end_writer_admission():
+        if (
+            verify_open_store(registry.owner_store_identity, registry._db_path) is None
+            or (db is not None and verify_open_store(db.owner_database_identity, db.db_path) is None)
+            or not admit()
+        ):
+            return False
+        writer.commit()
+        return True
 
 
 async def apply_before_deadline(
@@ -206,6 +169,10 @@ async def apply_before_deadline(
     gate = threading.Lock()
     admitted = withdrawn = False
 
+    def can_stage() -> bool:
+        with gate:
+            return not withdrawn and time.monotonic() < deadline
+
     def admit() -> bool:
         nonlocal admitted
         with gate:
@@ -214,9 +181,9 @@ async def apply_before_deadline(
 
     loop = asyncio.get_running_loop()
     def work() -> bool:
-        if time.monotonic() >= deadline:
+        if not can_stage():
             return False
-        return _apply_receipts(facade, record, plan, admit)
+        return _apply_receipts(facade, record, plan, can_stage, admit)
 
     job = loop.run_in_executor(None, contextvars.copy_context().run, work)
     interrupted = False

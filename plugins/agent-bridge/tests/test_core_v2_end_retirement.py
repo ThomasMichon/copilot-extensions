@@ -5057,11 +5057,9 @@ async def test_dormant_progress_recovers_on_public_read_or_direct_resume(
         return read_page(*args, **kwargs)
 
     try:
-        restore = Mock(wraps=after._restore_progress_from_events)
-        monkeypatch.setattr(after, "_restore_progress_from_events", restore)
         assert await after.reattach_session_hosts() == 0
         await after.refresh_host_reapable()
-        restore.assert_not_called()
+        assert sid not in after._progress
         request = cast(Any, SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(session_manager=after))))
         if public_read_first:
             monkeypatch.setattr(dormant_progress, "_progress_page", held_page)
@@ -5079,10 +5077,11 @@ async def test_dormant_progress_recovers_on_public_read_or_direct_resume(
                 release.set()
             await asyncio.wait_for(asyncio.gather(*after._drain_tasks), 1)
             assert (await get_session_status(sid, request))["progress"] == {"build": "done"}
-            restore.assert_not_called()
         assert transport.launch_calls == 1 and transport.stop_calls == 0
         await after.resume_session(sid)
         after._reduce_acp_event(sid, "agent_message", {"text": "PROGRESS: tests=ok"})
+        if pending := after.__dict__.get("_startup_history_tasks", {}).get(sid):
+            await asyncio.wait_for(asyncio.shield(pending[1]), 1)
         assert (await get_session_status(sid, request))["progress"] == {"build": "done", "tests": "ok"}
         after._reduce_acp_event(sid, "agent_message", {"text": "PROGRESS: build=verified"})
         expected = {"build": "verified", "tests": "ok"}
@@ -5118,9 +5117,7 @@ async def test_startup_marks_dispatched_turn_unknown_without_resuming_dormant_se
     after, db = reopen_facade(transport)
     try:
         attach = AsyncMock()
-        restore = Mock()
         monkeypatch.setattr(after.engine._reconciler, "_attach_fn", attach)
-        monkeypatch.setattr(after, "_restore_progress_from_events", restore)
         if defer_at == "turn-lock":
             async with after._turn_lock_for(sid):
                 assert await after.reattach_session_hosts() == 0
@@ -5149,7 +5146,7 @@ async def test_startup_marks_dispatched_turn_unknown_without_resuming_dormant_se
         assert interrupted["dedup_key"] == "old"
         assert after._require_record(sid).state is SessionState.STOPPED
         attach.assert_not_awaited()
-        restore.assert_not_called()
+        assert sid not in after._progress
         assert transport.launch_calls == 1 and transport.stop_calls == 0
     finally:
         await after.shutdown_core_v2()
@@ -5209,6 +5206,7 @@ async def test_startup_receipt_writer_is_nonblocking_and_keeps_custody_after_can
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agent_bridge.core_v2 import startup_receipt_io
     from agent_bridge.core_v2.end_startup import mark_startup_receipt_debt, reattach_admission, reconcile_startup_receipts
     from agent_bridge.core_v2.turn_outcomes import TurnOutcome, bind_turn, retain_turn_outcome
 
@@ -5217,13 +5215,20 @@ async def test_startup_receipt_writer_is_nonblocking_and_keeps_custody_after_can
     loop = asyncio.get_running_loop()
     entered, timer = asyncio.Event(), asyncio.Event()
     release = threading.Event()
-    write = facade._registry._write_turn_status
+    commit = startup_receipt_io._commit_receipt_batch
 
-    def hold_write(conn: sqlite3.Connection, session_id: str, index: int, status: str) -> bool:
-        loop.call_soon_threadsafe(entered.set)
-        if not release.wait(3):
-            raise TimeoutError("fixture failed to release the recovery writer")
-        return write(conn, session_id, index, status)
+    def hold_write(
+        owner: CoreV2SessionFacade, db: Database | None, writer: sqlite3.Connection, admit: Callable[[], bool],
+    ) -> bool:
+        def held() -> bool:
+            if not admit():
+                return False
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(3):
+                raise TimeoutError("fixture failed to release the admitted recovery writer")
+            return True
+
+        return commit(owner, db, writer, held)
 
     worker: asyncio.Task[bool] | None = None
     try:
@@ -5251,7 +5256,7 @@ async def test_startup_receipt_writer_is_nonblocking_and_keeps_custody_after_can
             assert facade._registry.list_turns_by_status(sid, "admitted")
             busy.rollback()
 
-        monkeypatch.setattr(facade._registry, "_write_turn_status", hold_write)
+        monkeypatch.setattr(startup_receipt_io, "_commit_receipt_batch", hold_write)
         worker = asyncio.create_task(reconcile())
         await asyncio.wait_for(entered.wait(), 1)
         loop.call_later(.01, timer.set)
@@ -5272,6 +5277,69 @@ async def test_startup_receipt_writer_is_nonblocking_and_keeps_custody_after_can
         release.set()
         if worker is not None:
             await asyncio.gather(worker, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_receipt_staging_does_not_hold_the_routing_lock_or_commit_after_cutover(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from zdd import diagnostics, routing
+
+    from agent_bridge.core_v2.end_startup import mark_startup_receipt_debt, reconcile_startup_receipts
+    from agent_bridge.core_v2.turn_outcomes import TurnOutcome, bind_turn, retain_turn_outcome
+
+    facade, db = reopen_facade(_FakeTransport())
+    sid = "staged-before-route-cutover"
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    write = facade._registry._write_turn_status
+
+    def stage(conn: sqlite3.Connection, session_id: str, index: int, status: str) -> bool:
+        updated = write(conn, session_id, index, status)
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(3):
+            raise TimeoutError("fixture failed to release the staged recovery writer")
+        return updated
+
+    recovery: asyncio.Task[bool] | None = None
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        index, _ = facade._registry.allocate_turn_index(sid, prompt="turn already completed", initial_status="admitted")
+        binding = bind_turn(facade._registry, sid, index)
+        assert binding is not None
+        retain_turn_outcome(db, sid, index, binding, TurnOutcome("completed", "saved", "", "end_turn"))
+        record = facade._require_record(sid)
+        mark_startup_receipt_debt(facade, [record])
+        monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+        route = tmp_path / "synthetic-route"
+        previous = routing.publish_active(route, bind="127.0.0.1", port=9281, pid=os.getpid())
+        facade.engine._store.end_writer_route = route
+        facade.engine._store.end_writer_port = previous.port
+        monkeypatch.setattr(facade._registry, "_write_turn_status", stage)
+        recovery = asyncio.create_task(reconcile_startup_receipts(
+            facade, record, restore_progress=False, timeout=1.5, is_current=lambda: True,
+        ))
+        await asyncio.wait_for(entered.wait(), 1)
+        successor, _ = await asyncio.wait_for(asyncio.to_thread(
+            routing.publish_active_with_previous_guarded, route, bind="127.0.0.1", port=9282, pid=os.getpid(),
+            expected_active=previous, lock_deadline=time.monotonic() + .25,
+        ), 1)
+        assert not recovery.done() and successor.generation > previous.generation
+        release.set()
+        assert not await asyncio.wait_for(recovery, 1)
+        prior, = facade._registry.list_turns_by_status(sid, "admitted")
+        assert prior["turn_index"] == index
+        assert sid in facade.__dict__["_startup_receipt_debt"]
+        assert (db.get_turn(sid, index) or {})["response_text"] == "saved"
+    finally:
+        release.set()
+        if recovery is not None:
+            await asyncio.gather(recovery, return_exceptions=True)
         await facade.shutdown_core_v2()
         db.close()
 
@@ -5326,19 +5394,25 @@ async def test_startup_receipt_recovery_does_not_override_an_outcome_written_aft
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stale", [False, True])
-async def test_retained_progress_pages_stay_off_loop_and_do_not_publish_a_stale_result(
+@pytest.mark.parametrize("mode", ["publish", "stale", "timeout"])
+@pytest.mark.parametrize("cached", [False, True])
+async def test_retained_progress_pages_cannot_delay_authoritative_receipt_settlement(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, cached: bool,
 ) -> None:
-    from agent_bridge.core_v2 import dormant_progress
+    from agent_bridge.core_v2 import dormant_progress, startup_history
     from agent_bridge.core_v2.end_startup import mark_startup_receipt_debt, reconcile_startup_receipts
+    from agent_bridge.core_v2.turn_outcomes import TurnOutcome, bind_turn, retain_turn_outcome
 
     transport = _FakeTransport()
     before, db = reopen_facade(transport)
     sid = "paged-startup-progress"
     try:
         await before.start_session(session_id=sid, cwd=str(tmp_path))
+        index, _ = before._registry.allocate_turn_index(sid, prompt="already complete", initial_status="admitted")
+        binding = bind_turn(before._registry, sid, index)
+        assert binding is not None
+        retain_turn_outcome(db, sid, index, binding, TurnOutcome("completed", "saved", "", "end_turn"))
         for event_id in range(1000, 1130):
             db.append_event(sid, event_id, "agent_message", {"text": "PROGRESS: build=working"}, time.time())
         db.append_event(sid, 1130, "agent_message", {"text": "PROGRESS: build=done"}, time.time())
@@ -5351,37 +5425,64 @@ async def test_retained_progress_pages_stay_off_loop_and_do_not_publish_a_stale_
     release = threading.Event()
     page = dormant_progress._progress_page
     cursors: list[int] = []
-    current = True
 
-    def delayed_page(db: Database, sid: str, cursor: int, head: int) -> tuple[int, dict[str, str]]:
+    def wait_on_first_page(cursor: int) -> None:
         cursors.append(cursor)
         if len(cursors) == 1:
             loop.call_soon_threadsafe(entered.set)
             if not release.wait(3):
                 raise TimeoutError("fixture failed to release retained history")
+
+    def delayed_page(db: Database, sid: str, cursor: int, head: int) -> tuple[int, dict[str, str]]:
+        wait_on_first_page(cursor)
         return page(db, sid, cursor, head)
 
-    recovery: asyncio.Task[bool] | None = None
+    projection: asyncio.Task[None] | None = None
     try:
-        monkeypatch.setattr(dormant_progress, "_progress_page", delayed_page)
+        if mode == "timeout":
+            monkeypatch.setattr(startup_history, "_PAGE_TIMEOUT", .1)
+        if cached:
+            log = after._event_log_for(sid)
+            snapshot = log.snapshot_window_with_floor
+
+            def delayed_window(*, after: int, limit: int, durable: bool = False) -> Any:
+                if limit > 0:
+                    assert limit <= 128
+                    wait_on_first_page(after)
+                return snapshot(after=after, limit=limit, durable=durable)
+
+            monkeypatch.setattr(log, "snapshot_window_with_floor", delayed_window)
+            monkeypatch.setattr(log, "get_events", lambda *_a: pytest.fail("unbounded cached history copy"))
+        else:
+            monkeypatch.setattr(startup_history, "_progress_page", delayed_page)
         record = after._require_record(sid)
         mark_startup_receipt_debt(after, [record])
-        recovery = asyncio.create_task(reconcile_startup_receipts(
-            after, record, restore_progress=True, timeout=1, is_current=lambda: current,
-        ))
+        assert await asyncio.wait_for(reconcile_startup_receipts(
+            after, record, restore_progress=True, timeout=.5, is_current=lambda: True,
+        ), 1)
+        projection = after.__dict__["_startup_history_tasks"][sid][1]
         await asyncio.wait_for(entered.wait(), 1)
         loop.call_later(.01, timer.set)
         await asyncio.wait_for(timer.wait(), .25)
-        assert sid not in after._progress and not recovery.done()
-        current = not stale
-        release.set()
-        assert await asyncio.wait_for(recovery, 1) is (not stale)
-        assert len(cursors) >= 2
-        assert after._progress.get(sid) == (None if stale else {"build": "done"})
+        completed, = after._registry.list_turns_by_status(sid, "completed")
+        assert completed["turn_index"] == index and not after._turn_lock_for(sid).locked()
+        assert sid not in after.__dict__["_startup_receipt_debt"] and sid not in after._progress
+        if mode == "stale":
+            after._stop_seqs()[sid] = after._stop_seqs().get(sid, 0) + 1
+        if mode == "publish":
+            after._progress[sid] = {"new": "live"}
+        if mode != "timeout":
+            release.set()
+        await asyncio.wait_for(asyncio.shield(projection), 1)
+        if mode == "publish":
+            assert len(cursors) >= 2
+            assert after._progress[sid] == {"build": "done", "new": "live"}
+        else:
+            assert sid not in after._progress
     finally:
         release.set()
-        if recovery is not None:
-            await asyncio.gather(recovery, return_exceptions=True)
+        if projection is not None:
+            await asyncio.gather(projection, return_exceptions=True)
         await after.shutdown_core_v2()
         db.close()
 
