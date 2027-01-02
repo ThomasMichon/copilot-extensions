@@ -4315,9 +4315,48 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
                 retire(binding, cleanup_receipt, deadline=deadline)
         finally:
             copied_cleanup.replace(cleanup_receipt)
+        publication = runtime._runtime_component("versioned_runtime_publication")
+        original_state = publication.state_path
+
+        def replace_after_preflight(path: Path, **kwargs: Any) -> object:
+            state = original_state(path, **kwargs)
+            if path.name == cleanup_receipt.name:
+                path.rename(copied_cleanup)
+                shutil.copy2(copied_cleanup, path)
+            return state
+
+        with monkeypatch.context() as racing:
+            racing.setattr(publication, "state_path", replace_after_preflight)
+            try:
+                with pytest.raises(ValueError, match="original issued receipt"):
+                    retire(binding, cleanup_receipt, deadline=deadline)
+                assert (slot / "runtime-source.json").is_file()
+            finally:
+                copied_cleanup.replace(cleanup_receipt)
+
+        def interrupt_settlement(path: Path, *args: Any, **kwargs: Any) -> None:
+            if path.name == retire_owner.retirement_record.name:
+                raise PermissionError("fixture settlement interrupted")
+            original_unlink(path, *args, **kwargs)
+
+        with monkeypatch.context() as settling:
+            settling.setattr(Path, "unlink", interrupt_settlement)
+            with pytest.raises(PermissionError, match="fixture settlement interrupted"):
+                retire(binding, cleanup_receipt, deadline=deadline)
+        assert not slot.exists()
+        with pytest.raises(ValueError, match="settlement of its prior retirement"):
+            source.install_application(snapshot, "demo-app", selected.payload, root, short_stage=True, **options)
         retire(binding, cleanup_receipt, deadline=deadline)
         assert cleanup_receipt.read_bytes() == original_cleanup
     assert not slot.exists() and cleanup_receipt.is_file()
+    assert source.install_application(snapshot, "demo-app", selected.payload, root, short_stage=True, **options) == result
+    with pytest.raises(ValueError, match="receipt was not issued"):
+        retire(binding, cleanup_receipt, deadline=deadline)
+    assert receipt.is_file()
+    fresh_cleanup = tmp_path / "fresh-short-cleanup.json"
+    retire(binding, fresh_cleanup, deadline=deadline)
+    assert not slot.exists() and fresh_cleanup.is_file()
+    assert cleanup_receipt.read_bytes() == original_cleanup
     assert unrelated.read_bytes() == b"retirement must not inspect or remove this\n"
     assert all(path.read_bytes() == b"0.9\n" for path in selectors)
     assert old_python.read_bytes() == b"incumbent"

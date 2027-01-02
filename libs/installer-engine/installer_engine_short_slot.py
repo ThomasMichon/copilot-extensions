@@ -20,7 +20,7 @@ import versioned_runtime as runtime
 if TYPE_CHECKING:
     from installer_wheel_snapshot import WheelInstallInputs, WheelReuseInputs
 
-_ARTIFACT_OWNER_SHA256 = "2a240478176ffd2c07909b9ba726739282dd2dfdf05565a3d889577590c071ab"
+_ARTIFACT_OWNER_SHA256 = "5dfaf5c4f0967d3dacc0c19079f2df347bb23ca361ae1113515a59f73fc7f740"
 
 
 def guardian_identity(api: ModuleType, candidate: Path | None) -> dict[str, Any]:
@@ -109,6 +109,7 @@ class ShortApplicationSlot:
         self.reader = runtime._runtime_component("_short_runtime_slot")
         name: str = self.reader.short_runtime_name(version)
         self.path = runtime.versions_root(root) / name
+        self.retirement_record = root / f".retirement-{name}.json"
         self.native: Callable[[Path], Path] = runtime._runtime_component("versioned_runtime_construction").native_path
         self.created: tuple[int, int] | None = None
         if os.name == "nt":
@@ -181,6 +182,8 @@ class ShortApplicationSlot:
     def create(self) -> Path:
         with runtime._publication_lease(self.root):
             self._guard()
+            if self._stat(self.retirement_record) is not None:
+                raise ValueError("Short staging requires settlement of its prior retirement.")
             mkdir = runtime._runtime_component("versioned_runtime_identity").mkdir_private
             mkdir(self.path.parent, exist_ok=True)
             self._ordinary(self.path.parent)

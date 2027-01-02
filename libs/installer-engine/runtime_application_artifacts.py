@@ -1,12 +1,12 @@
-"""Original ordinary-application artifacts and finite, receipted reclamation.
+"""Receipted application artifact reclamation.
 
-The application installer owns admission, quiescence and runtime/publication
-custody. These callbacks neither acquire that authority nor stop any process.
+The installer owns admission, quiescence and publication custody.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, astuple
 import hashlib
 import json
 import math
@@ -31,6 +31,7 @@ _MAX_ENTRIES = 65536
 _MAX_RECORD_BYTES = 32 << 20
 _MAX_FILE_BYTES = 512 << 20
 _MAX_TREE_BYTES = 4 << 30
+_READ_FLAGS = os.O_RDONLY | sum(getattr(os, flag, 0) for flag in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"))
 
 
 def _deadline(deadline: float) -> None:
@@ -42,15 +43,16 @@ def _native(path: Path) -> Path:
     return Path(native_retained_path(path))
 
 
+def _indirect(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
 def _plain(path: Path) -> None:
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("application artifact paths must be absolute and ordinary")
     for parent in reversed((path, *path.parents)):
         info = _native(parent).lstat()
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & 0x400
-        ):
+        if not stat.S_ISDIR(info.st_mode) or _indirect(info):
             raise ValueError("application artifact ancestry is indirect or not a directory")
 
 
@@ -66,25 +68,36 @@ def _slot(slot: Path, logical_version: str | None) -> None:
 
 
 def _binding(binding: dict[str, str]) -> None:
-    if (
-        set(binding) != {"component", "payload_hash", "profile_lock_id"}
-        or not isinstance(binding["component"], str)
-        or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", binding["component"]) is None
-        or not isinstance(binding["payload_hash"], str)
-        or re.fullmatch(r"[a-f0-9]{64}", binding["payload_hash"]) is None
-        or not isinstance(binding["profile_lock_id"], str)
-        or re.fullmatch(r"sha256:[a-f0-9]{64}", binding["profile_lock_id"]) is None
+    rules = {
+        "component": r"[a-z0-9]+(?:-[a-z0-9]+)*",
+        "payload_hash": r"[a-f0-9]{64}",
+        "profile_lock_id": r"sha256:[a-f0-9]{64}",
+    }
+    if binding.keys() != rules.keys() or any(
+        not isinstance(value, str) or not re.fullmatch(rules[key], value)
+        for key, value in binding.items()
     ):
         raise ValueError("application artifact Source/profile binding is invalid")
 
 
-def _state(path: Path, deadline: float, *, _parent_verified: bool = False) -> dict[str, Any]:
+def _identity(st: os.stat_result) -> tuple[int, ...]:
+    return st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink
+
+
+def _state(
+    path: Path, deadline: float, *, _parent_verified: bool = False,
+    capture: bytearray | None = None, physical: Any = None,
+) -> dict[str, Any]:
     _deadline(deadline)
     if not _parent_verified:
         _plain(path.parent)
     native = _native(path)
     before = native.lstat()
-    indirect = stat.S_ISLNK(before.st_mode) or getattr(before, "st_file_attributes", 0) & 0x400
+    identity = _identity(before)
+    indirect = _indirect(before)
+    regular = stat.S_ISREG(before.st_mode)
+    if capture is not None and (indirect or not regular or before.st_nlink != 1):
+        raise ValueError("artifact record requires a single-link ordinary file")
     digest = ""
     if indirect:
         if (
@@ -95,34 +108,40 @@ def _state(path: Path, deadline: float, *, _parent_verified: bool = False) -> di
         kind, digest = "link", hashlib.sha256(b"lib").hexdigest()
     elif stat.S_ISDIR(before.st_mode):
         kind = "directory"
-    elif stat.S_ISREG(before.st_mode) and before.st_size <= _MAX_FILE_BYTES:
+    elif regular:
         kind = "file"
+        limit = _MAX_FILE_BYTES if capture is None else _MAX_RECORD_BYTES
+        size = before.st_size
+        if size > limit:
+            raise ValueError("artifact exceeds its byte bound")
         hasher = hashlib.sha256()
-        with native.open("rb") as stream:
-            opened = os.fstat(stream.fileno())
-            if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+        with os.fdopen(os.open(native, _READ_FLAGS), "rb") as stream:
+            fd = stream.fileno()
+            if _identity(os.fstat(fd)) != identity:
                 raise RuntimeError("application artifact changed before reading")
             count = 0
-            while block := stream.read(1 << 20):
+            while block := stream.read(min(1 << 20, size - count + 1)):
                 _deadline(deadline)
                 count += len(block)
-                if count > _MAX_FILE_BYTES:
-                    raise ValueError("application artifact exceeds its file bound")
+                if count > size:
+                    raise RuntimeError("artifact grew while reading")
                 hasher.update(block)
+                if capture is not None:
+                    capture.extend(block)
+            if count != size or _identity(os.fstat(fd)) != identity:
+                raise RuntimeError("artifact changed while reading")
         digest = hasher.hexdigest()
     else:
-        raise ValueError("application artifact is unsupported or exceeds its file bound")
-    after = native.lstat()
-    if any(
-        getattr(before, field) != getattr(after, field)
-        for field in ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns")
-    ):
+        raise ValueError("application artifact type is unsupported")
+    if _identity(native.lstat()) != identity:
         raise RuntimeError("application artifact changed during inspection")
+    if physical is not None and astuple(physical) != (*identity[:5], digest):
+        raise ValueError("Short retirement requires its original issued receipt.")
     _deadline(deadline)
     return {
-        "kind": kind, "device": after.st_dev, "inode": after.st_ino,
-        "mode": after.st_mode, "digest": digest,
-        "size": after.st_size if kind == "file" else 0,
+        "kind": kind, "device": before.st_dev, "inode": before.st_ino,
+        "mode": before.st_mode, "digest": digest,
+        "size": before.st_size if kind == "file" else 0,
     }
 
 
@@ -175,21 +194,25 @@ def _tree(slot: Path, deadline: float, *, include_controls: bool = False) -> dic
         st = _native(dpath).lstat()
         if (
             not stat.S_ISDIR(st.st_mode)
-            or getattr(st, "st_file_attributes", 0) & 0x400
+            or _indirect(st)
             or (st.st_dev, st.st_ino) != expected_id
         ):
             raise RuntimeError("application artifact directory changed during inspection")
     return entries
 
 
-def _write_once(path: Path, record: dict[str, Any], deadline: float) -> None:
+def _write_once(
+    path: Path, record: dict[str, Any], deadline: float, *, create: Callable[[Path], int] | None = None,
+) -> None:
     _deadline(deadline)
     _plain(path.parent)
     content = json.dumps(record, sort_keys=True, separators=(",", ":")).encode() + b"\n"
     if len(content) > _MAX_RECORD_BYTES:
         raise ValueError("application artifact record exceeds its byte bound")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    with os.fdopen(os.open(_native(path), flags, 0o600), "wb") as stream:
+    native = _native(path)
+    fd = create(native) if create else os.open(native, flags, 0o600)
+    with os.fdopen(fd, "wb") as stream:
         stream.write(content)
         stream.flush()
         os.fsync(stream.fileno())
@@ -205,19 +228,9 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _record(path: Path, deadline: float, *, digest: str | None = None) -> dict[str, Any]:
-    before = _state(path, deadline)
-    if (
-        before["kind"] != "file" or before["size"] > _MAX_RECORD_BYTES
-        or _native(path).lstat().st_nlink != 1
-    ):
-        raise ValueError("application artifact record is not a bounded ordinary file")
-    if digest is not None and before["digest"] != digest:
-        raise RuntimeError("Issued short retirement record changed")
-    with _native(path).open("rb") as stream:
-        content = stream.read(_MAX_RECORD_BYTES + 1)
-    if len(content) > _MAX_RECORD_BYTES or _state(path, deadline) != before:
-        raise RuntimeError("application artifact record changed while reading")
+def _record(path: Path, deadline: float, *, physical: Any = None) -> dict[str, Any]:
+    content = bytearray()
+    _state(path, deadline, capture=content, physical=physical)
     result = json.loads(content, object_pairs_hook=_unique)
     if not isinstance(result, dict):
         raise ValueError("application artifact record must be an object")
@@ -225,11 +238,12 @@ def _record(path: Path, deadline: float, *, digest: str | None = None) -> dict[s
 
 
 def _base(
-    slot: Path, binding: dict[str, str], deadline: float, logical_version: str | None,
+    slot: Path, binding: dict[str, str], deadline: float, logical_version: str | None, kind: str,
 ) -> dict[str, Any]:
     _slot(slot, logical_version)
     _binding(binding)
     return {
+        "schema": f"installer-engine.application-{kind}",
         "version": 1, "slot": str(slot), "binding": binding,
         **({"logical_version": logical_version} if logical_version is not None else {}),
         "parents": [
@@ -241,15 +255,12 @@ def _base(
 def seal_inventory(
     slot: Path, binding: dict[str, str], *, deadline: float, logical_version: str | None = None,
 ) -> None:
-    """Seal only unfinished construction, while its installer holds construction custody."""
-    record = _base(slot, binding, deadline, logical_version)
+    """Seal unfinished construction under the installer lease."""
+    record = _base(slot, binding, deadline, logical_version, "artifacts")
     _plain(slot)
     if any(os.path.lexists(_native(slot / name)) for name in _CONTROLS):
         raise RuntimeError("application inventory requires unfinished, unsealed construction")
-    record.update({
-        "schema": "installer-engine.application-artifacts",
-        "directory": _state(slot, deadline), "entries": _tree(slot, deadline),
-    })
+    record.update(directory=_state(slot, deadline), entries=_tree(slot, deadline))
     _write_once(slot / INVENTORY, record, deadline)
 
 
@@ -257,16 +268,15 @@ def _pending(slot: Path, paths: tuple[Path, ...], deadline: float) -> dict[str, 
     if len(paths) > 128 or len(set(paths)) != len(paths):
         raise ValueError("application pending artifacts must be finite and distinct")
     pending = {}
+    parent = _native(slot)
     for path in paths:
-        if (
-            not path.is_absolute() or ".." in path.parts or _native(path) == _native(slot)
-            or not _native(path).is_relative_to(_native(slot))
-        ):
+        native = _native(path)
+        if not path.is_absolute() or ".." in path.parts or native == parent or not native.is_relative_to(parent):
             raise ValueError("application pending artifact must be inside its original slot")
         state = _state(path, deadline)
         if state["kind"] != "file":
             raise ValueError("application pending artifact must be an ordinary file")
-        name = _native(path).relative_to(_native(slot)).as_posix()
+        name = native.relative_to(parent).as_posix()
         if name in pending:
             raise ValueError("application pending artifacts must be physically distinct")
         pending[name] = state
@@ -277,18 +287,13 @@ def prepare_cleanup(
     slot: Path, binding: dict[str, str], receipt: Path, *, deadline: float,
     pending_artifacts: tuple[Path, ...] = (), logical_version: str | None = None,
 ) -> None:
-    """Persist original physical objects before deletion, never adopting pending artifacts.
-
-    The application owner must independently settle its explicitly named transient
-    files. They are excluded from this receipt, so cleanup refuses while any remain.
-    """
-    expected = _base(slot, binding, deadline, logical_version)
+    """Receipt original objects; their owner must settle excluded transient files."""
+    expected = _base(slot, binding, deadline, logical_version, "artifacts")
     _plain(slot)
     inventory = _record(slot / INVENTORY, deadline)
     pending = _pending(slot, pending_artifacts, deadline)
     if (
-        set(inventory) != {*expected, "schema", "directory", "entries"}
-        or inventory.get("schema") != "installer-engine.application-artifacts"
+        set(inventory) != {*expected, "directory", "entries"}
         or any(inventory.get(key) != value for key, value in expected.items())
         or inventory.get("directory") != _state(slot, deadline)
         or not isinstance(inventory.get("entries"), dict)
@@ -299,14 +304,14 @@ def prepare_cleanup(
     entries = dict(inventory["entries"])
     for name in _CONTROLS:
         path = slot / name
-        if os.path.lexists(_native(path)):
-            if name == "install-success.json" and logical_version is not None:
+        if not os.path.lexists(_native(path)):
+            continue
+        if name == "install-success.json":
+            if logical_version is not None:
                 raise RuntimeError("Published short application requires its publication owner")
-            if name == "install-success.json" and _record(path, deadline) != {
-                "state": "installed", "version": slot.name,
-            }:
+            if _record(path, deadline) != {"state": "installed", "version": slot.name}:
                 raise RuntimeError("application install-success publication changed")
-            entries[name] = _state(path, deadline)
+        entries[name] = _state(path, deadline)
     if not receipt.is_absolute() or ".." in receipt.parts or receipt.is_relative_to(slot):
         raise ValueError("application cleanup receipt must be outside its candidate")
     receipt.parent.mkdir(parents=True, exist_ok=True)
@@ -319,18 +324,17 @@ def prepare_cleanup(
 
 def remove_from_receipt(
     slot: Path, binding: dict[str, str], receipt: Path, *, deadline: float,
-    logical_version: str | None = None, _digest: str | None = None,
+    logical_version: str | None = None, _physical: Any = None,
 ) -> None:
-    """Finite cleanup callback under canonical custody; missing originals permit partial retry."""
+    """Under canonical custody, remove originals; tolerate missing originals on retry."""
     if any(Path(value).resolve().is_relative_to(slot.resolve()) for value in (
         __file__, sys.executable, sys.prefix, receipt,
     )):
         raise ValueError("application cleanup owner and receipt must be outside its candidate")
-    expected = _base(slot, binding, deadline, logical_version)
-    record = _record(receipt, deadline, digest=_digest)
+    expected = _base(slot, binding, deadline, logical_version, "cleanup")
+    record = _record(receipt, deadline, physical=_physical)
     if (
-        set(record) != {*expected, "schema", "directory", "entries"}
-        or record.get("schema") != "installer-engine.application-cleanup"
+        set(record) != {*expected, "directory", "entries"}
         or any(record.get(key) != value for key, value in expected.items())
         or not isinstance(record.get("entries"), dict)
         or len(record["entries"]) > _MAX_ENTRIES + len(_CONTROLS)
@@ -376,7 +380,7 @@ def retire_unpublished(
         if info.st_uid != getattr(os, "geteuid")() or info.st_mode & 0o022:
             raise PermissionError("Short retirement requires an owner-controlled installation root.")
     publication = runtime._runtime_component("versioned_runtime_publication")
-    issued = root / f".retirement-{slot.name}.json"
+    issued = candidate.retirement_record
 
     def check() -> None:
         _deadline(deadline)
@@ -424,14 +428,14 @@ def retire_unpublished(
             raise ValueError("Issued short retirement receipt is missing.")
         evidence = {"receipt": str(receipt), "state": asdict(receipt_state)}
         if issued_state is None:
-            with os.fdopen(publication._created_file(_native(issued)), "w", encoding="utf-8") as stream:
-                json.dump(evidence, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
+            _write_once(issued, evidence, deadline, create=publication._created_file)
             issued_state = state(issued, 4096)
-        if issued_state is None or _record(issued, deadline) != evidence or state(issued, 4096) != issued_state:
+        if issued_state is None or _record(issued, deadline, physical=issued_state) != evidence:
             raise ValueError("Short retirement requires its original issued receipt.")
         unselected()
         remove_from_receipt(
-            slot, binding, receipt, deadline=deadline, logical_version=version, _digest=receipt_state.digest,
+            slot, binding, receipt, deadline=deadline, logical_version=version, _physical=receipt_state,
         )
+        if state(issued, 4096) != issued_state or os.path.lexists(_native(slot)):
+            raise RuntimeError("Short retirement changed before settlement.")
+        _native(issued).unlink()

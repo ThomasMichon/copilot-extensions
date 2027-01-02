@@ -211,7 +211,11 @@ publisher's interpreter. Existing unsealed, selected, live or published slots
 remain ineligible. The publication owner handles launcher withdrawal separately.
 Retry uses the same external cleanup receipt: its exact identity must match
 the issuance record published in the owner-controlled installation root under
-the generation lease.
+the generation lease. Retirement verifies the parsed bytes and physical
+identity from the same bounded read. After removal, it clears the active
+issuance record but preserves the external receipt. If settlement is
+interrupted, the original receipt must finish it before staging can rebuild
+that logical generation.
 
 The optional [protected installation-owner entry](protected-installation.md)
 composes the existing prepared-application constructor through an independently
