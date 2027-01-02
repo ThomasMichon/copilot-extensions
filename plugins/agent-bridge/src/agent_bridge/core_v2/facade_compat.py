@@ -293,7 +293,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         facade = cast("CoreV2SessionFacade", self)
         record = facade._resolve_v2_record(session_id)
         if record is not None:
-            facade._subscriber_state_for(record.session_id).subscriber_count += 1
+            facade._subscriber_state_for(record.session_id).subscribe()
             return
         add_fn = getattr(facade._legacy, "add_subscriber", None)
         if callable(add_fn):
@@ -304,10 +304,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         facade = cast("CoreV2SessionFacade", self)
         record = facade._resolve_v2_record(session_id)
         if record is not None:
-            state = facade._subscriber_state_for(record.session_id)
-            state.subscriber_count = max(0, state.subscriber_count - 1)
-            if state.subscriber_count == 0:
-                state.touch()
+            facade._subscriber_state_for(record.session_id).unsubscribe()
             return
         rem_fn = getattr(facade._legacy, "remove_subscriber", None)
         if callable(rem_fn):
@@ -439,6 +436,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
 
     def _reconcile_pending_receipt_turns(self, session_id: str, *, schedule_drain: bool = True) -> None:
         """Promote ``pending_receipt`` reservations whose receipt committed; release uncommitted ones."""
+        from .startup_receipt_io import pending_receipt_committed
+
         facade = cast("CoreV2SessionFacade", self)
         db = facade._legacy_db()
         if db is None or facade._end_assignment_held(session_id):
@@ -447,30 +446,13 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         promoted = False
         for item in pending:
             turn_index = int(item["turn_index"])
-            dedup_key = item.get("dedup_key")
-            committed = False
-            if isinstance(dedup_key, str) and dedup_key.startswith("managed-msg:"):
-                raw_qid = dedup_key.partition(":")[2]
-                if raw_qid.isdigit():
-                    rows = db.execute_read(
-                        "SELECT state FROM managed_message_receipts "
-                        "WHERE session_id = ? AND queue_id = ?",
-                        (session_id, int(raw_qid)),
-                    )
-                    committed = bool(rows and rows[0]["state"] == "handoff_committed")
-            elif isinstance(dedup_key, str) and dedup_key:
-                rows = db.execute_read(
-                    "SELECT 1 FROM turns WHERE session_id = ? AND acquisition_delivery_id = ?",
-                    (session_id, dedup_key),
-                )
-                committed = bool(rows)
-            if committed:
+            raw_key = item.get("dedup_key")
+            dedup_key = raw_key if isinstance(raw_key, str) else None
+            if pending_receipt_committed(db, session_id, dedup_key):
                 facade._registry.update_turn_status(session_id, turn_index, "admitted")
                 promoted = True
             else:
-                facade._registry.release_uncommitted_turn(
-                    session_id, turn_index, dedup_key if isinstance(dedup_key, str) else None
-                )
+                facade._registry.release_uncommitted_turn(session_id, turn_index, dedup_key)
         if promoted and schedule_drain:
             facade._schedule_pending_drain(session_id)
 

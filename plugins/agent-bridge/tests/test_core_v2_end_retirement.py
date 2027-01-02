@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, closing
 from dataclasses import replace
 from pathlib import Path
@@ -889,6 +889,96 @@ async def test_native_final_delete_rechecks_admission_after_sqlite_contention(
         assert facade._registry.is_ended(sid) and transport.stop_calls == 1
     finally:
         try_writer.set()
+        if ending is not None:
+            await asyncio.gather(ending, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_idle_retirement_seals_both_watch_routes_until_deletion_or_rollback(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rollback: bool,
+) -> None:
+    from fastapi import FastAPI, Request
+
+    from agent_bridge.routes.session_observations import observations
+    from agent_bridge.routes.sessions import _sse_event_stream
+    from agent_bridge.session_observation_contract import ReadRequest, Selection
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    loop = asyncio.get_running_loop()
+    admitted, release = asyncio.Event(), threading.Event()
+    delete = db.delete_session
+    sid = "watch-admission-during-idle-retirement"
+
+    def hold_commit(session_id: str, **kwargs: Any) -> None:
+        prepare = kwargs.pop("prepare_retirement")
+
+        def held(conn: sqlite3.Connection) -> bool:
+            assert prepare(conn)
+            loop.call_soon_threadsafe(admitted.set)
+            if not release.wait(3):
+                raise TimeoutError("fixture failed to release retirement")
+            if rollback:
+                raise RuntimeError("fixture rollback before deletion")
+            return True
+
+        delete(session_id, prepare_retirement=held, **kwargs)
+
+    async def raw_frame(session: Any) -> str:
+        stream = cast(AsyncGenerator[str, None], _sse_event_stream(
+            session, 0, server=None, is_disconnected=None, mgr=facade,
+        ))
+        try:
+            return await asyncio.wait_for(anext(stream), 1)
+        finally:
+            await stream.aclose()
+
+    ending: asyncio.Task[Any] | None = None
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        view = facade.get_session(sid)
+        assert view is not None
+        app = FastAPI()
+        app.state.session_manager = facade
+        app.state.db = db
+        monkeypatch.setattr(facade, "_generation_id", "fixture", raising=False)
+        request = Request({"type": "http", "app": app})
+        monkeypatch.setattr(request, "is_disconnected", AsyncMock(return_value=False))
+        read = ReadRequest(Selection(sid, view.target.project, view.target.worktree_id, None), False, True, None, 10, False, False)
+
+        async def observation_frame() -> bytes:
+            stream = observations(request, read)
+            try:
+                return await asyncio.wait_for(anext(stream), 1)
+            finally:
+                await stream.aclose()
+
+        async with AsyncExitStack() as incumbent:
+            await _bind_running_incumbent(facade, sid, incumbent)
+            monkeypatch.setattr(db, "delete_session", hold_commit)
+            ending = asyncio.create_task(facade.end_session_exact_v2(sid, f"acp-{sid}", if_idle=True))
+            await asyncio.wait_for(admitted.wait(), 2)
+            assert "the session is being retired" in await raw_frame(view)
+            assert b"the session is being retired" in await observation_frame()
+            assert view.subscriber_count == 0
+            release.set()
+            if rollback:
+                with pytest.raises(RuntimeError, match="native_end_unconfirmed") as refused:
+                    await asyncio.wait_for(ending, 2)
+                assert str(refused.value.__cause__) == "fixture rollback before deletion"
+                assert db.get_session(sid) is not None and not facade._registry.is_ended(sid)
+                assert "the session is being retired" not in await raw_frame(view)
+                assert b"the session is being retired" not in await observation_frame()
+            else:
+                await asyncio.wait_for(ending, 2)
+                assert db.get_session(sid) is None and facade._registry.is_ended(sid)
+                assert "the session is being retired" in await raw_frame(view)
+    finally:
+        release.set()
         if ending is not None:
             await asyncio.gather(ending, return_exceptions=True)
         await facade.shutdown_core_v2()
@@ -5063,6 +5153,168 @@ async def test_startup_marks_dispatched_turn_unknown_without_resuming_dormant_se
         assert transport.launch_calls == 1 and transport.stop_calls == 0
     finally:
         await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume_first", [False, True])
+async def test_dormant_admitted_turn_recovers_saved_terminal_receipt_without_dispatch(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume_first: bool,
+) -> None:
+    from agent_bridge.core_v2.turn_outcomes import TurnOutcome, bind_turn, retain_turn_outcome
+
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid = "dormant-admitted-terminal-receipt"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        before._registry.update_runtime(
+            sid, state=SessionState.STOPPED, launch_id=None, last_acked=0, background_recovery_enabled=False,
+        )
+        index, _ = before._registry.allocate_turn_index(sid, prompt="never replay", initial_status="admitted")
+        binding = bind_turn(before._registry, sid, index)
+        assert binding is not None
+        retain_turn_outcome(db, sid, index, binding, TurnOutcome("interrupted", "saved outcome", "", "cancelled"))
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+
+    after, db = reopen_facade(transport)
+    sent = AsyncMock(side_effect=AssertionError("terminal turn dispatched again"))
+    monkeypatch.setattr(_FakeDriver, "run_turn", sent)
+    try:
+        if resume_first:
+            async with after._turn_lock_for(sid):
+                assert await after.reattach_session_hosts() == 0
+                assert after._registry.list_turns_by_status(sid, "admitted")
+            await after.resume_session(sid)
+            await asyncio.sleep(0)
+        else:
+            assert await after.reattach_session_hosts() == 0
+            assert after._require_record(sid).state is SessionState.STOPPED
+            assert transport.launch_calls == 1
+        finished, = after._registry.list_turns_by_status(sid, "interrupted")
+        assert finished["turn_index"] == index
+        assert not after._registry.list_turns_by_status(sid, "admitted")
+        assert (db.get_turn(sid, index) or {})["response_text"] == "saved outcome"
+        sent.assert_not_awaited()
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_receipt_writer_is_nonblocking_and_keeps_custody_after_cancellation(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2.end_startup import mark_startup_receipt_debt, reattach_admission, reconcile_startup_receipts
+    from agent_bridge.core_v2.turn_outcomes import TurnOutcome, bind_turn, retain_turn_outcome
+
+    facade, db = reopen_facade(_FakeTransport())
+    sid, other = "startup-recovery-writer", "unrelated-reader"
+    loop = asyncio.get_running_loop()
+    entered, timer = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    write = facade._registry._write_turn_status
+
+    def hold_write(conn: sqlite3.Connection, session_id: str, index: int, status: str) -> bool:
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(3):
+            raise TimeoutError("fixture failed to release the recovery writer")
+        return write(conn, session_id, index, status)
+
+    worker: asyncio.Task[bool] | None = None
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        other_dir = tmp_path / "other"
+        other_dir.mkdir()
+        await facade.start_session(session_id=other, cwd=str(other_dir))
+        index, _ = facade._registry.allocate_turn_index(sid, prompt="already final", initial_status="admitted")
+        binding = bind_turn(facade._registry, sid, index)
+        assert binding is not None
+        retain_turn_outcome(db, sid, index, binding, TurnOutcome("completed", "saved", "", "end_turn"))
+        record = facade._require_record(sid)
+        mark_startup_receipt_debt(facade, [record])
+
+        async def reconcile() -> bool:
+            async with reattach_admission(facade, record, timeout=1) as allowed:
+                assert allowed
+                return await reconcile_startup_receipts(
+                    facade, record, restore_progress=False, timeout=.5, is_current=lambda: True,
+                )
+
+        with closing(sqlite3.connect(facade._registry._db_path, isolation_level=None, timeout=0)) as busy:
+            busy.execute("BEGIN IMMEDIATE")
+            assert not await asyncio.wait_for(reconcile(), 1)
+            assert facade._registry.list_turns_by_status(sid, "admitted")
+            busy.rollback()
+
+        monkeypatch.setattr(facade._registry, "_write_turn_status", hold_write)
+        worker = asyncio.create_task(reconcile())
+        await asyncio.wait_for(entered.wait(), 1)
+        loop.call_later(.01, timer.set)
+        await asyncio.wait_for(timer.wait(), .25)
+        assert facade.get_session(other) is not None
+        worker.cancel()
+        await asyncio.sleep(0)
+        assert not worker.done() and facade._turn_lock_for(sid).locked()
+        assert facade.engine._store.read_reattach_admission(f"session:{sid}") is not None
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(worker, 2)
+        assert not facade._turn_lock_for(sid).locked()
+        assert facade.engine._store.read_reattach_admission(f"session:{sid}") is None
+        completed, = facade._registry.list_turns_by_status(sid, "completed")
+        assert completed["turn_index"] == index
+    finally:
+        release.set()
+        if worker is not None:
+            await asyncio.gather(worker, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_receipt_recovery_does_not_override_an_outcome_written_after_census(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import startup_receipt_io
+    from agent_bridge.core_v2.end_startup import mark_startup_receipt_debt, reconcile_startup_receipts
+    from agent_bridge.core_v2.turn_outcomes import TurnOutcome, bind_turn, retain_turn_outcome
+
+    facade, db = reopen_facade(_FakeTransport())
+    sid = "late-terminal-receipt"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        index, _ = facade._registry.allocate_turn_index(sid, prompt="sent", initial_status="dispatched")
+        binding = bind_turn(facade._registry, sid, index)
+        assert binding is not None
+        record = facade._require_record(sid)
+        mark_startup_receipt_debt(facade, [record])
+        apply = startup_receipt_io._apply_receipts
+
+        def late_receipt(*args: Any, **kwargs: Any) -> bool:
+            retain_turn_outcome(db, sid, index, binding, TurnOutcome("completed", "late proof", "", "end_turn"))
+            return apply(*args, **kwargs)
+
+        async def reconcile() -> bool:
+            return await reconcile_startup_receipts(
+                facade, record, restore_progress=False, timeout=1, is_current=lambda: True,
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(startup_receipt_io, "_apply_receipts", late_receipt)
+            assert not await reconcile()
+        assert facade._registry.list_turns_by_status(sid, "dispatched")
+        assert await reconcile()
+        finished, = facade._registry.list_turns_by_status(sid, "completed")
+        assert finished["turn_index"] == index
+        assert not facade._registry.list_turns_by_status(sid, "unknown_interrupted")
+    finally:
+        await facade.shutdown_core_v2()
         db.close()
 
 

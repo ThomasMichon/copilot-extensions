@@ -657,6 +657,7 @@ class _SessionsMixin:
         write_guard: EndRecoveryWriteGuard | None = None,
         prepare_retirement: Callable[[sqlite3.Connection], bool] | None = None,
         retirement_deadline: float | None = None,
+        retirement_committed: Callable[[], None] | None = None,
     ) -> None:
         from .db_end_retirement import release_or_transfer_worktree_ownership_in_tx, remove_retirement_hold_for_deletion
 
@@ -709,6 +710,8 @@ class _SessionsMixin:
                     release_or_transfer_worktree_ownership_in_tx(conn, session_id=session_id)
                 conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
                 conn.commit()
+                if retirement_committed is not None:
+                    retirement_committed()
             except BaseException:
                 conn.rollback()
                 raise

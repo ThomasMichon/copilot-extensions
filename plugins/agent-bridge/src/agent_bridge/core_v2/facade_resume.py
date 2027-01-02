@@ -841,12 +841,15 @@ class _FacadeResumeMixin:
             with self._starting_scope(sid, expected_stop_seq=fence_seq):
                 record = facade._require_record(sid)
                 from agent_bridge.placement_admission import PlacementAdmissionError
+                from .end_startup import require_startup_receipts_before_resume
 
                 if await asyncio.to_thread(self._end_assignment_held, sid):
                     raise PlacementAdmissionError(
                         "worktree-retirement-pending", "Finish the exact end before resuming the session",
                         existing_session_id=sid,
                     )
+                await require_startup_receipts_before_resume(facade, record, stop_seq=fence_seq)
+                self._check_resume_stop_fence(sid, fence_seq)
                 await facade._check_hosting_policy(record, operation="resume")
                 self._check_resume_stop_fence(sid, fence_seq)
                 if permission_callback is not None:

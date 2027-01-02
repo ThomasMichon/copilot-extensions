@@ -214,6 +214,31 @@ def test_legacy_forward_is_dialed_without_a_tcp_probe(cfg_dir: Path, monkeypatch
     assert client._base == client._forwarded_endpoint == "http://127.0.0.1:9290"
 
 
+def test_forward_without_serving_identity_refuses_guarded_delete(
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.protocol import CONDITIONAL_IDLE_END_PROTOCOL_VERSION
+
+    routing.routing_table_path(cfg_dir).write_text(
+        '{"active":{"bind":"127.0.0.1","port":9290,"forwarded":true}}', encoding="utf-8",
+    )
+    client = BridgeClient.from_config()
+    methods: list[str] = []
+
+    def observe(request: Any, **_kwargs: Any) -> Any:
+        methods.append(request.method)
+        assert request.full_url == "http://127.0.0.1:9290/health"
+        return _Response(json.dumps({
+            "protocol_version": CONDITIONAL_IDLE_END_PROTOCOL_VERSION, "min_protocol_version": 1,
+        }).encode())
+
+    monkeypatch.setattr("agent_bridge.client_read_budget.open_response", observe)
+    with pytest.raises(BridgeClientError, match="does not bind the serving daemon incarnation"):
+        client.end_session("example", if_idle=True)
+    assert client.health()["protocol_version"] == CONDITIONAL_IDLE_END_PROTOCOL_VERSION
+    assert methods == ["GET", "GET"]
+
+
 def test_restart_gap_retries_route_only_for_unpinned_requests(
     cfg_dir: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

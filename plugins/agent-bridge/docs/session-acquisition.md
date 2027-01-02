@@ -585,6 +585,9 @@ Existing unbound/explicit-fresh `create` and legacy resume behavior are
 unchanged except respecting an in-flight acquisition launch fence.
 Unsupported modes, providers, or strict-continuation capability must refuse,
 never switch mode or bypass bridge.
+An anonymous forwarded route can still serve reads, but it does not prove that
+the same daemon will receive a capability-gated mutation after its health check.
+The client refuses that mutation rather than sending it on an unbound forward.
 Pre-request protocol refusal is typed as `unsupported_acquisition_protocol`
 with `effect=not_started`; it is not an ambiguous launch result.
 

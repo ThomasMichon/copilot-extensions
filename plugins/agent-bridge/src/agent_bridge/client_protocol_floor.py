@@ -213,6 +213,11 @@ def _request_with_floor(
                     "the request was not sent"
                     f"{_format_426_remediation(endpoint, health=health, forwarded=forwarded)}",
                 )
+        if route is not None and route.forwarded and method not in ("GET", "HEAD"):
+            raise BridgeClientError(
+                426, "the selected Bridge forward does not bind the serving daemon incarnation; "
+                "the request was not sent",
+            )
         if last_error is not None and time.monotonic() >= deadline:
             raise last_error
         remaining()

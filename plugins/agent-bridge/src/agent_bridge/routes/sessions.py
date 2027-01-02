@@ -247,8 +247,7 @@ async def _sse_event_stream(  # noqa: ANN001
     the (up to 30s) event wait against a fine poll of uvicorn's
     ``server.should_exit`` -- without this a long-lived stream pins
     graceful shutdown open until systemd's TimeoutStopSec SIGKILL (#1789).
-    While live it counts as an active **subscriber** (#1826) via
-    ``mgr.add_subscriber``/``remove_subscriber`` so the idle reaper never
+    While live it counts as an active **subscriber** (#1826) so the idle reaper never
     reaps a session someone is watching. The decrement is in a ``finally``.
     """
     cursor = start
@@ -274,9 +273,11 @@ async def _sse_event_stream(  # noqa: ANN001
         )
         return
 
-    if mgr is not None:
-        # Count on this exact object: the registry may already hold a replacement.
-        session.subscriber_count += 1
+    from ..session_subscribers import begin_watch, end_watch
+
+    if mgr is not None and not begin_watch(session):
+        yield _control_sse("source_unavailable", "the session is being retired")
+        return
     reported_status = getattr(getattr(session, "status", None), "value", None)
     seen_refresh = getattr(session, "refreshed_status", None)
 
@@ -415,9 +416,7 @@ async def _sse_event_stream(  # noqa: ANN001
                 yield ": heartbeat\n\n"
     finally:
         if mgr is not None:
-            session.subscriber_count = max(0, session.subscriber_count - 1)
-            if session.subscriber_count == 0:
-                session.touch()
+            end_watch(session)
 
 
 def _session_info(s: Session, manager: SessionManager | None = None) -> SessionInfo:

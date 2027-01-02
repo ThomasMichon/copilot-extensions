@@ -406,6 +406,7 @@ def withdraw_end_worktree(facade: CoreV2SessionFacade, sid: str, revision: int) 
 def commit_end_retirement(
     facade: CoreV2SessionFacade, record: CoreV2SessionRecord, *,
     deadline: float | None = None, admit: Callable[[], None] | None = None,
+    deleted: Callable[[], None] | None = None,
 ) -> None:
     """Commit only the durable retirement; the loop owner retires its live objects."""
     from agent_bridge.db_end_retirement import _HOLD_PATH, retirement_held_sql
@@ -445,6 +446,8 @@ def commit_end_retirement(
         if routed:
             raise TransportUnavailableError("session-end-retirement-store-unconfirmed")
         remove_registry(prior_fence=False)
+        if deleted is not None:
+            deleted()
         return
 
     @contextlib.contextmanager
@@ -473,6 +476,8 @@ def commit_end_retirement(
                 "AND NOT EXISTS (SELECT 1 FROM v2_sessions WHERE session_id=?)", (sid, sid),
             ).fetchone() is not None:
                 settled = True
+                if deleted is not None:
+                    deleted()
                 return False
 
             def authorize() -> None:
@@ -489,7 +494,7 @@ def commit_end_retirement(
 
     db.delete_session(
         sid, release_ownership=True, write_guard=write_guard, prepare_retirement=prepare,
-        retirement_deadline=deadline,
+        retirement_deadline=deadline, retirement_committed=deleted,
     )
     if settled:
         return

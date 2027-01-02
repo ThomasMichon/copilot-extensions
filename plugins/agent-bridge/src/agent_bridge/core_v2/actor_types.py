@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
@@ -47,6 +48,33 @@ class SessionSubscriberState:
 
     subscriber_count: int = 0
     last_activity_at: float = 0.0
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    _sealed: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def subscribe(self) -> bool:
+        with self._lock:
+            if self._sealed:
+                return False
+            self.subscriber_count += 1
+            return True
+
+    def unsubscribe(self) -> float | None:
+        with self._lock:
+            self.subscriber_count = max(0, self.subscriber_count - 1)
+            return self.touch() if self.subscriber_count == 0 else None
+
+    def seal_if_unwatched(self) -> bool | None:
+        """None if watched; otherwise report whether this attempt acquired the seal."""
+        with self._lock:
+            if self.subscriber_count:
+                return None
+            acquired = not self._sealed
+            self._sealed = True
+            return acquired
+
+    def unseal(self) -> None:
+        with self._lock:
+            self._sealed = False
 
     def touch(self, now: float | None = None) -> float:
         ts = time.time() if now is None else float(now)

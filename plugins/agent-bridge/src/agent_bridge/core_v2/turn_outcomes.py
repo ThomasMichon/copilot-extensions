@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -99,3 +100,20 @@ def retained_turn_status(
         ),
     )
     return str(matches[0]["status"]) if matches else None
+
+
+def release_uncommitted_turn_on(
+    conn: sqlite3.Connection, session_id: str, turn_index: int, dedup_key: str | None,
+) -> None:
+    """Release only a pending receipt reservation inside the caller's registry transaction."""
+    removed = conn.execute(
+        "DELETE FROM v2_turns WHERE session_id=? AND turn_index=? AND status='pending_receipt'",
+        (session_id, turn_index),
+    )
+    if removed.rowcount:
+        if dedup_key is not None:
+            conn.execute("DELETE FROM v2_turn_keys WHERE session_id=? AND dedup_key=?", (session_id, dedup_key))
+        conn.execute(
+            "UPDATE v2_sessions SET turn_count=turn_count-1 WHERE session_id=? AND turn_count=?",
+            (session_id, turn_index + 1),
+        )

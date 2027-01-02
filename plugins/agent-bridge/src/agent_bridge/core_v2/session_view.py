@@ -122,6 +122,13 @@ class CoreV2SessionView:
     def subscriber_count(self, value: int) -> None:
         self._subscriber_state.subscriber_count = max(0, int(value))
 
+    def subscribe(self) -> bool:
+        return self._subscriber_state.subscribe()
+
+    def unsubscribe(self) -> None:
+        if (at := self._subscriber_state.unsubscribe()) is not None:
+            self.updated_at = at
+
     @property
     def active_background_tasks(self) -> list[str]:
         tasks = getattr(self.client, "active_background_tasks", None) if self.client is not None else None
@@ -545,17 +552,12 @@ class SessionRegistryStore:
 
     def release_uncommitted_turn(self, session_id: str, turn_index: int, dedup_key: str | None) -> None:
         """Delete a non-executable ``pending_receipt`` turn reservation and its key."""
+        from .turn_outcomes import release_uncommitted_turn_on
+
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                cur = self._conn.execute(
-                    "DELETE FROM v2_turns WHERE session_id = ? AND turn_index = ? AND status = 'pending_receipt'",
-                    (session_id, int(turn_index)),
-                )
-                if cur.rowcount > 0:
-                    if dedup_key is not None:
-                        self._conn.execute("DELETE FROM v2_turn_keys WHERE session_id = ? AND dedup_key = ?", (session_id, dedup_key))
-                    self._conn.execute("UPDATE v2_sessions SET turn_count = turn_count - 1 WHERE session_id = ? AND turn_count = ?", (session_id, int(turn_index) + 1))
+                release_uncommitted_turn_on(self._conn, session_id, turn_index, dedup_key)
                 self._conn.execute("COMMIT")
             except BaseException:
                 if self._conn.in_transaction:

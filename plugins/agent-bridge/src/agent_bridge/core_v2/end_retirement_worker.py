@@ -27,28 +27,41 @@ async def _retire_in_worker(
     gate = threading.Lock()
     withdrawn = threading.Event()
     admitted = False
+    seal_acquired = False
+    deleted = False
 
     def admit() -> None:
-        nonlocal admitted
+        nonlocal admitted, seal_acquired
         with gate:
             if withdrawn.is_set() or time.monotonic() >= deadline:
                 raise TimeoutError("session-end-cleanup-deadline")
-            if subscribers is not None and subscribers.subscriber_count:
-                raise SessionBusyError(record.session_id, ["subscriber"])
+            if subscribers is not None:
+                seal = subscribers.seal_if_unwatched()
+                if seal is None:
+                    raise SessionBusyError(record.session_id, ["subscriber"])
+                seal_acquired = seal_acquired or seal
             admitted = True
 
+    def mark_deleted() -> None:
+        nonlocal deleted
+        deleted = True
+
     def write() -> None:
-        while not withdrawn.is_set() and (remaining := deadline - time.monotonic()) > 0:
-            try:
-                commit_end_retirement(facade, record, deadline=deadline, admit=admit)
-                return
-            except Exception as exc:
-                if not store_writer_busy(exc):
-                    raise
-                if admitted:
-                    raise TransportUnavailableError("session-end-retirement-writer-busy") from exc
-            withdrawn.wait(min(.01, remaining))
-        raise TimeoutError("session-end-cleanup-deadline")
+        try:
+            while not withdrawn.is_set() and (remaining := deadline - time.monotonic()) > 0:
+                try:
+                    commit_end_retirement(facade, record, deadline=deadline, admit=admit, deleted=mark_deleted)
+                    return
+                except Exception as exc:
+                    if not store_writer_busy(exc):
+                        raise
+                    if admitted:
+                        raise TransportUnavailableError("session-end-retirement-writer-busy") from exc
+                withdrawn.wait(min(.01, remaining))
+            raise TimeoutError("session-end-cleanup-deadline")
+        finally:
+            if subscribers is not None and seal_acquired and not deleted:
+                subscribers.unseal()
 
     turn_gate = facade._registry.turn_retirement_gate
     acquiring = asyncio.create_task(turn_gate.acquire())

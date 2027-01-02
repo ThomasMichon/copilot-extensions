@@ -409,8 +409,8 @@ async def inspect_adopted_hosts_due(
                     fresh is not None and fresh.created_at == rec.created_at
                     and fresh.launch_id == rec.launch_id and fresh.venue_id == rec.venue_id
                     and retry_is_current(sid, stop_seq)
-                    and reconcile_startup_receipts_locked(
-                        facade, fresh, restore_progress=True,
+                    and await reconcile_startup_receipts_locked(
+                        facade, fresh, restore_progress=True, timeout=deadline - loop.time(),
                         is_current=lambda: loop.time() < deadline and retry_is_current(sid, stop_seq),
                     )
                 ):
