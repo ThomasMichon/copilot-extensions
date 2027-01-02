@@ -413,22 +413,34 @@ def normalize_post_command(
 _ANSI_SIMPLE = {"a": b"\a", "b": b"\b", "e": b"\x1b", "E": b"\x1b", "f": b"\f", "n": b"\n", "r": b"\r", "t": b"\t", "v": b"\v", "\\": b"\\", "'": b"'", '"': b'"', "?": b"?"}
 
 
+def _ansi_char_bytes(ch: str) -> bytes:
+    code = ord(ch)
+    return bytes([code - 0xDC00]) if 0xDC80 <= code <= 0xDCFF else ch.encode("utf-8", "surrogatepass")
+
+
+def _decode_ansi_bytes(raw: bytes) -> str:
+    return os.fsdecode(raw) if os.name != "nt" else raw.decode("utf-8", "surrogateescape")
+
+
 def _decode_ansi_escape(seg: str, index: int) -> tuple[bytes, int]:
     """Decode one Bash ANSI-C escape starting at ``seg[index] == '\\\\'`` to raw bytes."""
     esc = seg[index + 1]
-    if esc in _ANSI_SIMPLE:
-        return _ANSI_SIMPLE[esc], index + 2
+    if esc in _ANSI_SIMPLE: return _ANSI_SIMPLE[esc], index + 2
     if esc == "x" and (m := re.match(r"[0-9A-Fa-f]{1,2}", seg[index + 2:])):
         return bytes([int(m.group(0), 16)]), index + 2 + len(m.group(0))
     if esc in {"u", "U"} and (m := re.match(rf"[0-9A-Fa-f]{{1,{4 if esc == 'u' else 8}}}", seg[index + 2:])):
         code = int(m.group(0), 16)
-        ch = chr(code) if 0 <= code <= 0x10FFFF else ""
-        return ch.encode("utf-8", "surrogatepass"), index + 2 + len(m.group(0))
+        raw = chr(code).encode("utf-8") if 0 <= code <= 0x10FFFF and not (0xD800 <= code <= 0xDFFF) else ("\\" + esc + m.group(0)).encode("utf-8")
+        return raw, index + 2 + len(m.group(0))
     if "0" <= esc <= "7" and (m := re.match(r"[0-7]{1,3}", seg[index + 1:])):
         return bytes([int(m.group(0), 8) & 0xFF]), index + 1 + len(m.group(0))
-    if esc == "c" and index + 2 < len(seg):
-        return bytes([ord(seg[index + 2].upper()) ^ 0x40]), index + 3
-    return ("\\" + esc).encode("utf-8"), index + 2
+    if esc == "c" and index + 2 < len(seg) and seg[index + 2] != "'":
+        nxt = seg[index + 2]
+        if nxt == "\\" and index + 3 < len(seg) and seg[index + 3] in {"\\", "'"}:
+            return (b"\x1c" if seg[index + 3] == "\\" else b"\x1c'"), index + 4
+        raw = _ansi_char_bytes(nxt)
+        return bytes([0x7F if raw[0] == 0x3F else (raw[0] & 0x1F)]) + raw[1:], index + 3
+    return b"\\" + _ansi_char_bytes(esc), index + 2
 
 
 def git_tokens(
@@ -454,13 +466,11 @@ def git_tokens(
         nonlocal current, token_started, token_quoted, token_expandable
         if not token_started: return
         if ansi_buf:
-            raw = bytes(ansi_buf)
-            current.append(os.fsdecode(raw) if os.name != "nt" else raw.decode("utf-8", "surrogateescape"))
+            current.append(_decode_ansi_bytes(bytes(ansi_buf)))
             ansi_buf.clear()
         word = "".join(current)
         if any(0xDC80 <= ord(c) <= 0xDCFF for c in word):
-            raw = b"".join(bytes([ord(c) - 0xDC00]) if 0xDC80 <= ord(c) <= 0xDCFF else c.encode("utf-8", "surrogatepass") for c in word)
-            word = os.fsdecode(raw) if os.name != "nt" else raw.decode("utf-8", "surrogateescape")
+            word = _decode_ansi_bytes(b"".join(_ansi_char_bytes(c) for c in word))
         idx = len(tokens)
         tokens.append(word)
         if token_quoted: quoted_indices.add(idx)
@@ -473,19 +483,21 @@ def git_tokens(
         if quote == "ansi":
             if char == "'":
                 if ansi_buf:
-                    raw = bytes(ansi_buf)
-                    current.append(os.fsdecode(raw) if os.name != "nt" else raw.decode("utf-8", "surrogateescape"))
+                    current.append(_decode_ansi_bytes(bytes(ansi_buf)))
                     ansi_buf.clear()
                 quote = None
             elif char == "\\" and index + 1 < len(seg):
                 decoded, index = _decode_ansi_escape(seg, index)
-                if decoded == b"\x00":
+                if b"\x00" in decoded:
+                    if not ansi_truncated: ansi_buf.extend(decoded.split(b"\x00", 1)[0])
                     ansi_truncated = True
                 elif not ansi_truncated:
                     ansi_buf.extend(decoded)
                 continue
+            elif char == "\x00":
+                ansi_truncated = True
             elif not ansi_truncated:
-                ansi_buf.extend(char.encode("utf-8", "surrogatepass"))
+                ansi_buf.extend(_ansi_char_bytes(char))
         elif quote:
             if powershell_escapes and quote == "'" and char == "'" and index + 1 < len(seg) and seg[index + 1] == "'":
                 current.append("'")
@@ -956,44 +968,30 @@ def shell_command_substitutions(
                 continue
             if seg.startswith("$(", index):
                 substitution_prefix = "$("
-            elif (
-                lower_tool in {"powershell", "pwsh"}
-                and quote is None
-                and seg.startswith("@(", index)
-            ):
+            elif lower_tool in {"powershell", "pwsh"} and quote is None and seg.startswith("@(", index):
                 substitution_prefix = "@("
             elif lower_tool in {"powershell", "pwsh"} and quote is None and char == "(":
                 substitution_prefix = "("
-            elif (
-                lower_tool in {"bash", "sh"}
-                and (
-                    seg.startswith("<(", index)
-                    or seg.startswith(">(", index)
-                )
-            ):
+            elif lower_tool in {"bash", "sh"} and seg.startswith(("<(", ">("), index):
                 substitution_prefix = seg[index:index + 2]
         if substitution_prefix:
             start = index + len(substitution_prefix)
             end = _shell_expression_end(seg, index, substitution_prefix, tool, scan_budget=scan_budget)
             if end is None:
-                if scan_budget is not None:
-                    raise ValueError("unterminated shell substitution")
+                if scan_budget is not None: raise ValueError("unterminated shell substitution")
                 return substitutions
             substitutions.append(seg[start:end - 1])
-            if spans is not None:
-                spans.append((index, end))
+            if spans is not None: spans.append((index, end))
             index = end
             continue
         if quote not in {"'", "ansi"} and lower_tool in {"bash", "sh"} and char == "`":
             start = index + 1
             end = _shell_expression_end(seg, index, "`", tool, scan_budget=scan_budget)
             if end is None:
-                if scan_budget is not None:
-                    raise ValueError("unterminated shell substitution")
+                if scan_budget is not None: raise ValueError("unterminated shell substitution")
                 return substitutions
             substitutions.append(seg[start:end - 1])
-            if spans is not None:
-                spans.append((index, end))
+            if spans is not None: spans.append((index, end))
             index = end
             continue
         index += 1

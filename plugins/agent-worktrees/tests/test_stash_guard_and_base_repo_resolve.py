@@ -131,13 +131,32 @@ def test_shell_git_stash_list_ansi_c_nul_truncation_denies(
     for cmd in (
         f"git stash list > $'{target}{nul}suffix'",
         f"git stash list > $'{target}{nul}\\uD800'",
+        f"git stash list > $'{target}{nul}\\c\u00df'",
+        f"git stash list > $'{target}{nul}\\c\u4e2d'",
+        f"git stash list > $'{target}\\c\u0800ignored'",
+        f"git stash list > $'{target}\\c@ignored'",
+        f"git stash list > $'{target}{nul}\\c'suffix",
         f"git stash list > $'{prefix}/notes\\uD800'",
+        f"git stash list > $'{prefix}/notes\\c\u00df'",
+        f"git stash list > $'{prefix}/notes\\c\u4e2d'",
         f"git stash list > $'{prefix}{nul}ignored'/notes.txt",
     ):
         result = guard.decide({
             "toolName": "bash",
             "cwd": str(tmp_path),
             "toolArgs": {"command": cmd},
+        }, env={}, home=tmp_path, guarded_roots=[row])
+        assert result is not None and result["permissionDecision"] == "deny"
+    # Relative redirect inside the guarded root with multi-byte \c escapes must also deny.
+    for rel_cmd in (
+        "git stash list > $'notes\\c\u00df'",
+        "git stash list > $'notes\\c\u4e2d'",
+        f"git stash list > $'notes.txt{nul}\\c\u00df'",
+    ):
+        result = guard.decide({
+            "toolName": "bash",
+            "cwd": str(root),
+            "toolArgs": {"command": rel_cmd},
         }, env={}, home=tmp_path, guarded_roots=[row])
         assert result is not None and result["permissionDecision"] == "deny"
 
