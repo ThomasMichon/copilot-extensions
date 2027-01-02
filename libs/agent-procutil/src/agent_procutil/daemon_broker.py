@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from time import monotonic
 from typing import Any, Callable, TypeVar, cast
 
 _windows_ctypes: Any = ctypes
@@ -27,6 +28,7 @@ _BACKLOG = 32
 _SYNCHRONIZE = 0x00100000
 _PROCESS_ACCESS = _SYNCHRONIZE | 0x0001 | 0x0800 | 0x1000
 _WAIT_TIMEOUT = 0x102
+_ERROR_ACCESS_DENIED = 5
 _CREATE_SUSPENDED = 0x00000004
 _PROCESS_DUP_HANDLE = 0x0040
 _DUPLICATE_SAME_ACCESS = 0x00000002
@@ -143,10 +145,20 @@ class WindowsDaemonProcess:
             raise OSError("daemon wait did not observe process exit")
         return code
 
-    def terminate(self) -> None:
+    def terminate(self, *, exit_race_timeout: float | None = None) -> None:
+        deadline = monotonic() + exit_race_timeout if exit_race_timeout is not None else None
         if self.poll() is None and not _kernel32().TerminateProcess(self._handle, 1):
+            error = _windows_ctypes.get_last_error()
             if self.poll() is None:
-                raise _windows_ctypes.WinError(_windows_ctypes.get_last_error())
+                # An already exiting process can refuse termination before its handle signals.
+                if error == _ERROR_ACCESS_DENIED and deadline is not None:
+                    try:
+                        self.wait(timeout=max(0.0, deadline - monotonic()))
+                    except subprocess.TimeoutExpired:
+                        pass
+                    else:
+                        return
+                raise _windows_ctypes.WinError(error)
 
     kill = terminate
 

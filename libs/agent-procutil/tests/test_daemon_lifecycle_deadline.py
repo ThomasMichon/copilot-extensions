@@ -9,12 +9,81 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from agent_procutil import _daemon_instance_store as store
 from agent_procutil import _daemon_instance_clock as lease_clock
+from agent_procutil import _daemon_instance_identity as identity
+from agent_procutil import daemon_broker as broker
 from agent_procutil.daemon_instances import DaemonInstanceReceipt, InstanceCleanupResult, TEST_CONTEXT_ENV
+
+
+@pytest.mark.parametrize(("same_birth", "error_code", "signals", "poll_fails"), [
+    pytest.param(True, 5, True, False, id="access-denied-then-exit"),
+    pytest.param(True, 5, False, False, id="access-denied-unconfirmed"),
+    pytest.param(True, 1314, False, False, id="different-permission-error"),
+    pytest.param(True, 5, False, True, id="access-denied-while-polling"),
+    pytest.param(False, 5, False, False, id="reused-pid"),
+])
+def test_windows_daemon_stop_settles_only_with_exit_on_the_pinned_handle(
+    monkeypatch: pytest.MonkeyPatch, same_birth: bool, error_code: int, signals: bool, poll_fails: bool,
+) -> None:
+    pid, handle = 731, 42
+    last_error = 0
+    exited = False
+    waits: list[tuple[int, int]] = []
+    failure = PermissionError("native terminate failed")
+    setattr(failure, "winerror", error_code)
+
+    def terminate(native_handle: int, _exit_code: int) -> bool:
+        nonlocal last_error
+        assert native_handle == handle
+        last_error = error_code
+        return False
+
+    def wait(native_handle: int, milliseconds: int) -> int:
+        nonlocal exited, last_error
+        waits.append((native_handle, milliseconds))
+        if poll_fails and len(waits) == 2:
+            last_error = error_code
+            return 0xFFFFFFFF  # WAIT_FAILED
+        last_error = 0
+        exited |= bool(milliseconds and signals)
+        return 0 if exited else broker._WAIT_TIMEOUT
+
+    def win_error(code: int) -> OSError:
+        return failure if code == error_code else OSError(f"unexpected native error {code}")
+
+    kernel = Mock(OpenProcess=Mock(return_value=handle), CloseHandle=Mock(return_value=True),
+                  TerminateProcess=Mock(side_effect=terminate), WaitForSingleObject=wait)
+    monkeypatch.setattr(broker, "_kernel32", lambda: kernel)
+    monkeypatch.setattr(broker, "_windows_ctypes", SimpleNamespace(
+        WinError=win_error, get_last_error=lambda: last_error,
+    ))
+    monkeypatch.setattr(identity, "os", SimpleNamespace(name="nt", getpid=lambda: 1))
+    monkeypatch.setattr(identity, "_windows_birth", lambda _: "expected" if same_birth else "other")
+    monkeypatch.setattr(broker, "monotonic", Mock(side_effect=[10.0, 11.0]), raising=False)
+
+    if not same_birth:
+        assert identity.stop_identity(pid, "expected", timeout=3) is False
+    elif signals:
+        assert identity.stop_identity(pid, "expected", timeout=3) is True
+    else:
+        with pytest.raises(PermissionError) as exc:
+            identity.stop_identity(pid, "expected", timeout=3)
+        assert exc.value is failure
+
+    assert all(native_handle == handle for native_handle, _ in waits)
+    issued_stop = same_birth and not poll_fails
+    assert [ms for _, ms in waits if ms] == ([2000] if issued_stop and error_code == 5 else [])
+    if issued_stop:
+        kernel.TerminateProcess.assert_called_once_with(handle, 1)
+    else:
+        kernel.TerminateProcess.assert_not_called()
+    kernel.OpenProcess.assert_called_once_with(broker._PROCESS_ACCESS, False, pid)
+    kernel.CloseHandle.assert_called_once_with(handle)
 
 
 def test_public_exact_cleanup_preserves_original_deadline_and_runtime_scope(

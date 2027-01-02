@@ -269,7 +269,7 @@ def stop_identity(pid: int, birth: str, timeout: float = 5, *, graceful: bool = 
                 return True
             if _windows_birth(process._handle) != birth:
                 return False
-            process.terminate()
+            process.terminate(exit_race_timeout=timeout)
             process.wait(timeout=timeout)
             return True
         finally:
