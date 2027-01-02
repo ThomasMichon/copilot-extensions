@@ -254,7 +254,7 @@ class _EventsMixin:
         rows = self.execute_read(
             "SELECT turn_index, response_text, stop_reason, started_at, completed_at "
             "FROM turns WHERE session_id=? AND completed_at IS NOT NULL "
-            "ORDER BY turn_index DESC LIMIT 1",
+            "ORDER BY completed_at DESC, turn_index DESC LIMIT 1",
             (session_id,),
         )
         return dict(rows[0]) if rows else None

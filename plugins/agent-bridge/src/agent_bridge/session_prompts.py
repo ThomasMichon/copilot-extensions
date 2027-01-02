@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import inspect
 import json
 import time
 from typing import TYPE_CHECKING, Any, TypedDict, cast
@@ -209,6 +208,17 @@ class _SessionPromptMixin:
         if native_admission is not None:
             from .native_keyed_admission import validate_holder
             validate_holder(self, session_id, session, native_admission)
+        # Flush/cancel any pending out-of-turn content bracket (#2835) synchronously
+        # BEFORE allocating this new turn's index, so a superseded untracked run gets
+        # a strictly lower turn_index and cannot shadow the new explicit turn's result
+        # or inject a spurious `idle` into the new turn.
+        from .acp_turn_continuity import flush_superseded_out_of_turn
+
+        count_before_flush = session.turn_count
+        flush_superseded_out_of_turn(session)
+        if native_admission is not None and session.turn_count != count_before_flush:
+            from .native_keyed_admission import validate_holder
+            validate_holder(self, session_id, session, native_admission)
         turn_index = session.turn_count
         now = time.time()
         native_attempt = native_owner.attempt(turn_index, prompt) if native_owner is not None else None
@@ -246,20 +256,6 @@ class _SessionPromptMixin:
                 "queue_id": pending_prompt_id,
                 "caller_id": pending_prompt_caller_id,
             })
-
-        # Cancel any pending out-of-turn content bracket (#2835) synchronously,
-        # BEFORE this new turn's `running` is written and the prompt task is
-        # created. A due settle timer would otherwise fire between here and the
-        # background task starting, injecting a spurious `idle` into the new
-        # turn. Doing it here (on the loop, with no await before the task is
-        # scheduled) guarantees the cancel wins that race.
-        cancel_ooo = getattr(session.client, "_cancel_out_of_turn", None)
-        if callable(cancel_ooo):
-            # Real clients expose a sync canceller; tolerate a test double that
-            # returns a coroutine by closing it (never a coroutine in prod).
-            _maybe = cancel_ooo()
-            if inspect.iscoroutine(_maybe):
-                _maybe.close()
 
         # Update status
         publish(session, status=SessionStatus.RUNNING)

@@ -38,6 +38,7 @@ _KINDS = {
     "subagent_failed": "contribution-reported",
     "session_handoff": "reported-lifecycle",
     "turn_complete": "reported-lifecycle",
+    "untracked_activity": "reported-lifecycle",
     "session_state_changed": "reported-lifecycle",
     "tool_call_start": "reported-lifecycle",
     "tool_call_update": "reported-lifecycle",

@@ -232,6 +232,7 @@ def _latest_result(
                 "cancel",
                 "max_tokens",
                 "max_turn_requests",
+                "unknown",
             )
         )
     )

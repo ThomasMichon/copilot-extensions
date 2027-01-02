@@ -41,6 +41,7 @@ CHECK_IDENTITY = "commit-check-suites-latest/v1"
 PREFIX_REFUSAL_PROTOCOL = "agent-worktrees.pr-snapshot-batch-refusal/v1"
 # A query admitted with less time than this cannot settle, leaving an unresolved fence.
 MINIMUM_QUERY_SECONDS = 25
+_NATIVE_RESULT_MARGIN = 2
 _LOG = logging.getLogger(__name__)
 _UNRESOLVED_REASONS = frozenset({
     "credential-or-transport-unavailable", "invalid-provider-evidence",
@@ -209,7 +210,7 @@ def acquire_outcome(
 ) -> tuple[dict[int, PRSnapshot | None], Document | None, bool, bool]:
     budget = OwnedExecutionBudget(deadline - 1, 2)
     remaining = min(60, math.floor(budget.execution_deadline - time.monotonic()))
-    if remaining < MINIMUM_QUERY_SECONDS:
+    if remaining < MINIMUM_QUERY_SECONDS + _NATIVE_RESULT_MARGIN:
         raise NativeCommandNotStarted("snapshot batch below minimum launch budget")
     if binding.snapshot_batch != PROTOCOL or not 1 <= len(numbers) <= 10 or (
         len(set(numbers)) != len(numbers)
@@ -217,16 +218,26 @@ def acquire_outcome(
     ):
         raise ValueError("invalid selected snapshot batch")
     prefix = list(binding.prefix or (binding.command,))
+    argv = [
+        *prefix, "pr-watch", "snapshot-batch", binding.repo, *(str(number) for number in numbers),
+        "--config", str(binding.inventory_config),
+        "--credential-command", json.dumps(binding.credential_command),
+        *(["--read-admission"] if binding.read_allowance is not None else []),
+        "--max-credential-requests", "64",
+    ]
+
+    def admit() -> None:
+        on_admitted(budget.execution_deadline - MINIMUM_QUERY_SECONDS - _NATIVE_RESULT_MARGIN)
+        # The child starts its relative clock after native startup and still has to publish JSON.
+        seconds = min(remaining, math.floor(budget.execution_deadline - time.monotonic())) - _NATIVE_RESULT_MARGIN
+        if seconds < MINIMUM_QUERY_SECONDS:
+            raise NativeCommandNotStarted("snapshot batch below minimum launch budget after admission")
+        argv.extend(("--seconds", str(seconds), "--json"))
+
     try:
-        result = _invoke([
-            *prefix, "pr-watch", "snapshot-batch", binding.repo, *(str(number) for number in numbers),
-            "--config", str(binding.inventory_config),
-            "--credential-command", json.dumps(binding.credential_command),
-            *(["--read-admission"] if binding.read_allowance is not None else []),
-            "--max-credential-requests", "64", "--seconds", str(remaining), "--json",
-        ], timeout=remaining, checkpoint=checkpoint, qualified=True,
-            budget=budget,
-            on_admitted=lambda: on_admitted(budget.execution_deadline - MINIMUM_QUERY_SECONDS))
+        result = _invoke(
+            argv, timeout=remaining, checkpoint=checkpoint, qualified=True, budget=budget, on_admitted=admit,
+        )
     except RepositoryNativeUnavailable as error:
         _LOG.warning("GitHub snapshot batch: stage=native-process reason=%s", error.failure)
         raise
