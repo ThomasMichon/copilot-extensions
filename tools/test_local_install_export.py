@@ -249,6 +249,26 @@ def test_rename_with_retry_recovers_from_transient_windows_winerror_5(
     assert (dst / "mod.py").read_text(encoding="utf-8") == "X = 1\n"
 
 
+def test_large_metadata_inventory_keeps_the_application_archive_scoped(
+    repository: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, commit = repository
+    files = preparation._git(repo, "ls-tree", "-r", "--name-only", commit).splitlines()
+    expected = {p for p in files if export._is_meta(p)}
+    monkeypatch.setattr(export, "_PATHSPEC_LIMIT", sum(len(p) + 1 for p in expected) - 1)
+    selectors = export._metadata_pathspecs(tuple(expected), set())
+    assert selectors
+    archive = tmp_path / "metadata.tar"
+    preparation._archive(repo, commit, archive, paths=selectors)
+    with tarfile.open(archive) as stream:
+        assert {m.name for m in stream if m.isfile()} == expected
+    paths = export.scoped_archive_paths(
+        repo, commit, project_paths=("apps/demo",), work_parent=tmp_path, deadline=time.monotonic() + 30,
+    )
+    assert paths and "libs/second" in paths and "unrelated/large.txt" not in paths
+    assert export._metadata_pathspecs(tuple(expected), {"nested/pyproject.toml"}) is None
+
+
 def test_scoped_archive_excludes_unrelated_paths_and_falls_back_when_incomplete(
     repository: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
