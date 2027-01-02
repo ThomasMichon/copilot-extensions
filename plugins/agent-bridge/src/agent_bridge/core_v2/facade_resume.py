@@ -870,6 +870,8 @@ class _FacadeResumeMixin:
                 actor = await facade._ensure_actor_for_record(record)
                 self._check_resume_stop_fence(sid, fence_seq)
                 facade._sync_transport_permission_posture(sid)
+                if record.state is SessionState.STOPPED and not record.background_recovery_enabled and sid not in facade._progress:
+                    facade._restore_progress_from_events(sid)
                 was_connected = actor.driver is not None
                 with v2_resume_placement_guard(facade, record, actor=actor):
                     await actor.ensure()

@@ -15,7 +15,7 @@ from .db_end_retirement import _HOLD_PATH, exact_end_operation_db, retirement_he
 
 
 def recoverable_retirement_state(
-    database: Path, *, allow_deleting: bool = True, timeout: float = .15,
+    database: Path, *, predecessor_exited: bool = True, timeout: float = .15,
 ) -> bool:
     """Validate the retained state without rewriting, resolving, or replaying it."""
     deadline = time.monotonic() + timeout
@@ -52,7 +52,7 @@ def recoverable_retirement_state(
                 _, fence = _decode(metadata)
                 if (
                     fence is None or expired() or held.get(sid, fence.revision) != fence.revision
-                    or (not allow_deleting and fence.phase == "deleting")
+                    or (not predecessor_exited and fence.phase == "deleting")
                 ):
                     return False
                 if sid in held:
@@ -88,7 +88,7 @@ def recoverable_retirement_state(
                     recorded_stop_registration(evidence, sid, launch_id)
                     if payload_hash({"launch_id": launch_id}) != target:
                         return False
-                elif type(preparer := payload.get("preparing")) is not str or not preparer:
+                elif not predecessor_exited or type(preparer := payload.get("preparing")) is not str or not preparer:
                     return False
             return matched == held.keys() and not expired()
         except (OSError, sqlite3.Error, TypeError, ValueError, TransportUnavailableError):

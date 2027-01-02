@@ -4180,9 +4180,10 @@ async def test_absent_startup_reattach_rolls_back_unbound_local_placement(
 
 
 @pytest.mark.asyncio
-async def test_status_recovers_dormant_progress_only_on_first_public_read(
+@pytest.mark.parametrize("public_read_first", [False, True])
+async def test_dormant_progress_recovers_on_public_read_or_direct_resume(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, public_read_first: bool,
 ) -> None:
     from agent_bridge.routes.sessions import get_session_status
 
@@ -4207,13 +4208,15 @@ async def test_status_recovers_dormant_progress_only_on_first_public_read(
         await after.refresh_host_reapable()
         restore.assert_not_called()
         request = cast(Any, SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(session_manager=after))))
-        assert (await get_session_status(sid, request))["progress"] == {"build": "done"}
-        assert (await get_session_status(sid, request))["progress"] == {"build": "done"}
-        restore.assert_called_once_with(sid)
+        if public_read_first:
+            assert (await get_session_status(sid, request))["progress"] == {"build": "done"}
+            assert (await get_session_status(sid, request))["progress"] == {"build": "done"}
+            restore.assert_called_once_with(sid)
         assert transport.launch_calls == 1 and transport.stop_calls == 0
         await after.resume_session(sid)
-        after._reduce_acp_event(sid, "agent_message", {"text": "PROGRESS: build=verified"})
         after._reduce_acp_event(sid, "agent_message", {"text": "PROGRESS: tests=ok"})
+        assert (await get_session_status(sid, request))["progress"] == {"build": "done", "tests": "ok"}
+        after._reduce_acp_event(sid, "agent_message", {"text": "PROGRESS: build=verified"})
         expected = {"build": "verified", "tests": "ok"}
         assert (await get_session_status(sid, request))["progress"] == expected
         after._flush_meta_patches_sync()

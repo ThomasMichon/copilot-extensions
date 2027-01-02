@@ -323,7 +323,7 @@ def _retirement_publication_refusal(
     try:
         if boundary is not None and storage_boundary(root, database) == boundary:
             if (
-                recoverable_retirement_state(database, allow_deleting=exited)
+                recoverable_retirement_state(database, predecessor_exited=exited)
                 and storage_boundary(root, database) == boundary
             ):
                 selection.required_boundary = boundary

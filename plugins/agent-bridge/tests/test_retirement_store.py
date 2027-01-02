@@ -448,7 +448,7 @@ def test_record_is_ineligible_after_operation_store_replacement(tmp_path: Path, 
         db.close()
 
 
-@pytest.mark.parametrize("phase", ["stopping", "deleting", "malformed-attempt", "absence-only"])
+@pytest.mark.parametrize("phase", ["stopping", "deleting", "malformed-attempt", "absence-only", "unsent", "unsent-exited"])
 def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
 ) -> None:
@@ -470,7 +470,7 @@ def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
     try:
         monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
         monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
-        monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_: False)
+        monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, _: phase == "unsent-exited" and pid == os.getpid())
         with OperationStore(core_path) as old, OperationStore(core_path) as successor:
             owner, _ = routing.publish_active_with_previous_guarded(
                 root, bind="127.0.0.1", port=40231, pid=os.getpid(),
@@ -497,7 +497,7 @@ def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
                 assert old.mark_end_local_teardown(
                     scope=scope, dedup_key=key, owner="old", marker={"local_teardown": None},
                 )
-            else:
+            elif phase not in {"unsent", "unsent-exited"}:
                 old.set_end_stop_attempted(scope=scope, dedup_key=key, registration=attempt, owner="old")
             receipt = old.get(scope=scope, dedup_key=key)
             fence = read_fence(registry, sid)
@@ -507,7 +507,7 @@ def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
                     root, bind="127.0.0.1", port=40232, pid=os.getpid(), demote_existing=True, expected_active=owner,
                 )
 
-            if phase in {"deleting", "malformed-attempt"}:
+            if phase in {"deleting", "malformed-attempt", "unsent"}:
                 with pytest.raises(routing.ActivePublicationRefused, match="Exact retirement"):
                     publish()
                 assert routing.read_active_endpoint(root, verify_listener=False) == owner
