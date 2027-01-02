@@ -116,12 +116,7 @@ def fingerprint_source(
     _os_module: ModuleType = os,
     parallel_reads: bool = False,
 ) -> str:
-    """Return a stable sha256 fingerprint over a frozen set of source paths.
-
-    Walks directories with 8-byte length framing over relative label, kind,
-    and bytes; fails closed on missing/unreadable/unsupported entries,
-    declared symlink roots, or nested symlinks escaping declared roots.
-    """
+    """Return a stable sha256 fingerprint over a frozen set of source paths."""
     import os as _os
     os = _os_module
 
@@ -146,12 +141,8 @@ def fingerprint_source(
             raw = Path.cwd() / raw
         parent = raw.parent
         if parent not in resolved_parents:
-            resolved_parents[parent] = Path(_normalize_windows_extended_path(str(
-                _native_path(parent).resolve(),
-            )))
-        root = resolved_parents[parent] / raw.name
-        if os.name == "nt" and raw.name == "..":
-            root = resolved_parents[parent].parent
+            resolved_parents[parent] = Path(_normalize_windows_extended_path(str(_native_path(parent).resolve())))
+        root = resolved_parents[parent].parent if os.name == "nt" and raw.name == ".." else resolved_parents[parent] / raw.name
         spelling = _native_path(root) if os.name == "nt" and value.startswith("\\\\?\\") else root
         reported_roots.setdefault(root, spelling)
         return root
@@ -162,82 +153,70 @@ def fingerprint_source(
         try:
             root_modes[root_path] = _lstat_mode(root_path, "declared root")
         except FileNotFoundError:
-            raise FileNotFoundError(
-                f"fingerprint_source: declared input path does not exist: {root_path}"
-            )
+            raise FileNotFoundError(f"fingerprint_source: declared input path does not exist: {root_path}")
     ordered_roots = sorted(roots, key=lambda r: len(r.parts), reverse=True)
     common_root = Path(_os.path.commonpath([str(r) for r in roots]))
 
     def _root_label(root_path: Path) -> str:
-        if root_path == common_root:
-            return "."
-        return root_path.relative_to(common_root).as_posix()
+        return "." if root_path == common_root else root_path.relative_to(common_root).as_posix()
 
     def _require_target_within_declared_roots(candidate: Path) -> None:
         try:
-            target_resolved = Path(_normalize_windows_extended_path(str(
-                _native_path(candidate).resolve(strict=True),
-            )))
+            target = Path(_normalize_windows_extended_path(str(_native_path(candidate).resolve(strict=True))))
         except FileNotFoundError:
             return
         except OSError as exc:
-            raise OSError(
-                f"fingerprint_source: could not resolve symlink target "
-                f"for {candidate}: {exc}"
-            ) from exc
-        if any(
-            target_resolved == r or target_resolved.is_relative_to(r)
-            for r in roots
-        ):
+            raise OSError(f"fingerprint_source: could not resolve symlink target for {candidate}: {exc}") from exc
+        if any(target == r or target.is_relative_to(r) for r in roots):
             return
         raise ValueError(
-            f"fingerprint_source: symlink {candidate} points outside "
-            f"every declared root (to {target_resolved}) -- its content "
-            f"is not otherwise covered by this fingerprint; declare the "
-            f"target directly as an additional root, or avoid this "
-            f"undeclared external symlink"
+            f"fingerprint_source: symlink {candidate} points outside every declared root (to {target}) -- "
+            "declare the target directly as an additional root, or avoid this undeclared external symlink"
         )
 
     def _unsupported(path: Path, *, declared: bool = False) -> ValueError:
         loc = f"declared root {path}" if declared else str(path)
         return ValueError(
-            f"fingerprint_source: unsupported filesystem object type at {loc} "
-            f"(not a regular file, directory, or symlink)"
+            f"fingerprint_source: unsupported filesystem object type at {loc} (not a regular file, directory, or symlink)"
         )
 
     entries: dict[Path, str] = {}
+
+    def _classify(candidate: Path, cm: int) -> bool:
+        if stat.S_ISLNK(cm):
+            _require_target_within_declared_roots(candidate)
+            entries[candidate] = "symlink"
+        elif stat.S_ISDIR(cm):
+            return True
+        elif stat.S_ISREG(cm):
+            entries[candidate] = "file"
+        else:
+            raise _unsupported(candidate)
+        return False
+
     for root_path in roots:
         mode = root_modes[root_path]
         if stat.S_ISLNK(mode):
             raise ValueError(
-                f"fingerprint_source: declared root is a symlink, not a "
-                f"resolved content path: {root_path} -> "
-                f"{_os.readlink(_native_path(root_path))!r} -- declare the real target "
-                f"path so its actual content is covered"
+                f"fingerprint_source: declared root is a symlink, not a resolved content path: {root_path} -> "
+                f"{_os.readlink(_native_path(root_path))!r} -- declare the real target path so its actual content is covered"
             )
         elif stat.S_ISDIR(mode):
             stack = [root_path]
             while stack:
                 current = stack.pop()
+                if current != root_path and not _classify(current, _lstat_mode(current, "nested directory")):
+                    continue
                 try:
                     with _os.scandir(_native_path(current)) as scanned:
                         for entry in scanned:
                             candidate = current / entry.name
                             try:
-                                cmode = entry.stat(follow_symlinks=False).st_mode
+                                cm = entry.stat(follow_symlinks=False).st_mode
                             except OSError as exc:
-                                raise OSError(
-                                    f"fingerprint_source: could not stat {candidate} (nested entry)"
-                                ) from exc
-                            if stat.S_ISLNK(cmode):
-                                _require_target_within_declared_roots(candidate)
-                                entries[candidate] = "symlink"
-                            elif stat.S_ISDIR(cmode):
+                                raise OSError(f"fingerprint_source: could not stat {candidate} (nested entry)") from exc
+                            if _classify(candidate, cm):
                                 stack.append(candidate)
-                            elif stat.S_ISREG(cmode):
-                                entries[candidate] = "file"
-                            else:
-                                raise _unsupported(candidate)
                 except OSError as exc:
                     if str(exc).startswith("fingerprint_source:"):
                         raise

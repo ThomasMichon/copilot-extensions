@@ -98,18 +98,26 @@ def assembly_files(
     on_progress: Callable[[], None] | None = None,
 ) -> list[Path]:
     reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    link_err = "Materialized runtime inputs must not be linked"
+    empty_err = "Materialized runtime payload is empty"
 
     def linked(info: os.stat_result) -> bool:
         return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & reparse)
     root_info = payload.lstat()
     if linked(root_info):
-        raise SourceIdentityError("Materialized runtime inputs must not be linked")
+        raise SourceIdentityError(link_err)
     if not stat.S_ISDIR(root_info.st_mode):
-        raise SourceIdentityError("Materialized runtime payload is empty")
+        raise SourceIdentityError(empty_err)
     files: list[Path] = []
     stack: list[tuple[Path, bool]] = [(native_root, True)]
     while stack:
         directory, is_root = stack.pop()
+        if not is_root:
+            di = directory.lstat()
+            if linked(di):
+                raise SourceIdentityError(link_err)
+            if not stat.S_ISDIR(di.st_mode):
+                raise SourceIdentityError("Materialized runtime inputs must be ordinary directories")
         with os.scandir(directory) as scanned:
             stats: list[tuple[os.DirEntry[str], os.stat_result]] = []
             for e in scanned:
@@ -121,10 +129,7 @@ def assembly_files(
                     except FileNotFoundError:
                         continue
                 stats.append((e, e.stat(follow_symlinks=False)))
-        pr = any(
-            os.path.normcase(e.name) == "pyproject.toml" and not linked(i) and stat.S_ISREG(i.st_mode)
-            for e, i in stats
-        )
+        pr = any(os.path.normcase(e.name) == "pyproject.toml" and not linked(i) and stat.S_ISREG(i.st_mode) for e, i in stats)
         subdirs: list[tuple[Path, bool]] = []
         for entry, info in stats:
             n = entry.name
@@ -136,7 +141,7 @@ def assembly_files(
                     ldir = False
                 if ldir and skip:
                     continue
-                raise SourceIdentityError("Materialized runtime inputs must not be linked")
+                raise SourceIdentityError(link_err)
             if stat.S_ISDIR(info.st_mode):
                 if not skip:
                     subdirs.append((Path(entry.path), False))
@@ -146,7 +151,7 @@ def assembly_files(
                     on_progress()
         stack.extend(reversed(subdirs))
     if not files:
-        raise SourceIdentityError("Materialized runtime payload is empty")
+        raise SourceIdentityError(empty_err)
     return files
 
 

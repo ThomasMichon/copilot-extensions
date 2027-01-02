@@ -528,4 +528,135 @@ def test_assembly_files_uses_platform_case_for_root_sidecars(tmp_path: Path) -> 
         assert rels == ["RUNTIME-SOURCE.JSON", "SNAPSHOT-PROVENANCE.JSON", "mod.py"]
 
 
+def _can_symlink(tmp_path: Path, target: Path) -> bool:
+    probe = tmp_path / ".symlink-probe"
+    try:
+        probe.symlink_to(target, target_is_directory=True)
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def test_fingerprint_source_reclassifies_directory_swapped_to_symlink_before_descent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import shutil
+    import stat
+
+    root = tmp_path / "root"
+    nested = root / "sub"
+    nested.mkdir(parents=True)
+    (nested / "inner.py").write_text("X = 1\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text("SECRET = 1\n", encoding="utf-8")
+
+    real_symlinks = _can_symlink(tmp_path, outside)
+    real_scandir = os.scandir
+    real_lstat = os.lstat
+    real_resolve = Path.resolve
+    swapped = False
+
+    class _FakeLinkStat:
+        def __init__(self, base: os.stat_result) -> None:
+            self.st_mode = stat.S_IFLNK | 0o777
+            self.st_file_attributes = getattr(base, "st_file_attributes", 0) | 0x400
+
+    class _SwapOnExit:
+        def __init__(self, path: Any) -> None:
+            self._path = Path(fingerprint.normalize_windows_extended_path(str(path)))
+            self._ctx = real_scandir(path)
+
+        def __enter__(self) -> Any:
+            return self._ctx.__enter__()
+
+        def __exit__(self, *exc: object) -> None:
+            nonlocal swapped
+            self._ctx.__exit__(*exc)
+            if not swapped and self._path == root:
+                swapped = True
+                if real_symlinks:
+                    shutil.rmtree(nested)
+                    nested.symlink_to(outside, target_is_directory=True)
+
+    if not real_symlinks:
+        def _fake_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            norm = Path(fingerprint.normalize_windows_extended_path(str(path)))
+            if swapped and norm == nested:
+                return _FakeLinkStat(real_lstat(path, *args, **kwargs))
+            return real_lstat(path, *args, **kwargs)
+
+        def _fake_resolve(self: Path, strict: bool = False) -> Path:
+            norm = Path(fingerprint.normalize_windows_extended_path(str(self)))
+            if swapped and norm == nested:
+                return outside
+            return real_resolve(self, strict=strict)
+
+        monkeypatch.setattr(os, "lstat", _fake_lstat)
+        monkeypatch.setattr(Path, "resolve", _fake_resolve)
+
+    monkeypatch.setattr(os, "scandir", lambda path: _SwapOnExit(path))
+    with pytest.raises(ValueError, match="points outside every declared root"):
+        fingerprint.fingerprint_source([root])
+
+
+def test_assembly_files_rejects_directory_swapped_to_symlink_before_descent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import shutil
+    import stat
+    import versioned_runtime_identity as vri
+
+    root = tmp_path / "pkg"
+    nested = root / "sub"
+    nested.mkdir(parents=True)
+    (nested / "inner.py").write_text("X = 1\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text("SECRET = 1\n", encoding="utf-8")
+
+    real_symlinks = _can_symlink(tmp_path, outside)
+    real_scandir = os.scandir
+    real_path_lstat = Path.lstat
+    swapped = False
+
+    class _FakeLinkStat:
+        def __init__(self, base: os.stat_result) -> None:
+            self.st_mode = stat.S_IFLNK | 0o777
+            self.st_file_attributes = getattr(base, "st_file_attributes", 0) | 0x400
+
+    class _SwapOnExit:
+        def __init__(self, path: Any) -> None:
+            self._path = Path(fingerprint.normalize_windows_extended_path(str(path)))
+            self._ctx = real_scandir(path)
+
+        def __enter__(self) -> Any:
+            return self._ctx.__enter__()
+
+        def __exit__(self, *exc: object) -> None:
+            nonlocal swapped
+            self._ctx.__exit__(*exc)
+            if not swapped and self._path == root:
+                swapped = True
+                if real_symlinks:
+                    shutil.rmtree(nested)
+                    nested.symlink_to(outside, target_is_directory=True)
+
+    if not real_symlinks:
+        def _fake_path_lstat(self: Path) -> Any:
+            norm = Path(fingerprint.normalize_windows_extended_path(str(self)))
+            if swapped and norm == nested:
+                return _FakeLinkStat(real_path_lstat(self))
+            return real_path_lstat(self)
+
+        monkeypatch.setattr(Path, "lstat", _fake_path_lstat)
+
+    monkeypatch.setattr(os, "scandir", lambda path: _SwapOnExit(path))
+    with pytest.raises(vri.SourceIdentityError, match="must not be linked"):
+        vri.assembly_files(root, native_root=fingerprint.native_path(root))
+
+
 
