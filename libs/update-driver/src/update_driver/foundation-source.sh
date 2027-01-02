@@ -153,12 +153,14 @@ freeze_native_foundation_source() (
             exec {__foundation_fd}<&-; return 1
         fi
         exec {__foundation_fd}<&-
-        sync -f -- "$target" || return 1
+        sync -- "$target" || return 1
     done
     assert_native_operation_lock "$root/execution.lock" || return 1
     [[ "$(native_foundation_source_digest "$destination/update-driver")" == "$expected" &&
         "$(native_foundation_source_digest "$plugin")" == "$expected" ]] ||
         { _native_foundation_error 'source changed during native freeze'; return 1; }
-    sync -f -- "$destination" || return 1
+    # Each file was synced above; sync the directories that hold their entries. A
+    # filesystem-wide sync -f here flushed every dirty page on the volume.
+    find "$destination" -type d -exec sync -- {} + || return 1
     printf '%s\n' "$destination/update-driver"
 )
