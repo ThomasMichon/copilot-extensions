@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from .session_view import CoreV2SessionRecord
 
 log = logging.getLogger("agent-bridge.core-v2.resume")
+_StartupIncarnation = tuple[float, str, str | None]
 
 
 def dormant_startup_session(record: CoreV2SessionRecord) -> bool:
@@ -44,6 +46,11 @@ async def reattach_startup_v2(
 
     records = facade._registry.list_all()
     mark_startup_receipt_debt(facade, records)
+    dormant_ends: dict[str, _StartupIncarnation] = facade.__dict__.setdefault("_dormant_startup_ends", {})
+    dormant_ends.update({
+        record.session_id: _receipt_incarnation(record) for record in records
+        if dormant_startup_session(record) and record.exact_end_phase == "stopping"
+    })
     if not records:
         return 0
     stop_seqs = {record.session_id: facade._stop_seqs().get(record.session_id, 0) for record in records}
@@ -59,6 +66,10 @@ async def reattach_startup_v2(
     if preparations is None:
         record_v2_reattach_outcomes(facade, {}, [(record.session_id, False) for record in records])
         return 0
+    dormant_ends.update({
+        record.session_id: _receipt_incarnation(record) for record in records
+        if dormant_startup_session(record) and record.session_id in preparations
+    })
     eligible_states: dict[str, SessionState] = {}
 
     dormant = dormant_startup_session
@@ -310,7 +321,7 @@ async def reattach_admission(
             await asyncio.wait({worker}, timeout=max(0.0, deadline - loop.time()))
 
 
-def _receipt_incarnation(record: CoreV2SessionRecord) -> tuple[float, str, str | None]:
+def _receipt_incarnation(record: CoreV2SessionRecord) -> _StartupIncarnation:
     return record.created_at, record.venue_id, record.launch_id
 
 
@@ -415,6 +426,7 @@ async def retry_dormant_startup_receipts(facade: CoreV2SessionFacade, *, timeout
 async def wait_startup_end_record(
     facade: CoreV2SessionFacade, record: CoreV2SessionRecord, *, timeout: float,
     write_guard: EndRecoveryWriteGuard | None = None,
+    expected_dormant: _StartupIncarnation | None = None,
 ) -> CoreV2SessionRecord | None:
     if facade._closed or timeout <= 0:
         raise TransportUnavailableError("session-end-startup-recovery-deferred")
@@ -424,7 +436,7 @@ async def wait_startup_end_record(
     workers = facade.__dict__.setdefault("_startup_end_workers", {})
     entry = workers.get(sid)
     if entry is None:
-        worker = asyncio.create_task(_prepare(facade, sid, write_guard=write_guard))
+        worker = asyncio.create_task(_prepare(facade, sid, write_guard=write_guard, expected_dormant=expected_dormant))
         workers[sid] = (write_guard, worker)
         worker.add_done_callback(lambda _: workers.pop(sid, None))
     else:
@@ -435,6 +447,44 @@ async def wait_startup_end_record(
     if outcome is None:
         raise TransportUnavailableError("session-end-startup-recovery-deferred")
     return outcome[0]
+
+
+async def retry_dormant_startup_ends(facade: CoreV2SessionFacade, write_guard: EndRecoveryWriteGuard) -> None:
+    """Retry one deferred startup preparation without scanning or attaching retained sessions."""
+    pending: dict[str, _StartupIncarnation] = facade.__dict__.get("_dormant_startup_ends", {})
+    if not pending or facade._closed:
+        return
+    loop = asyncio.get_running_loop()
+    due, delay = facade.__dict__.get("_dormant_startup_end_backoff", (0.0, 0.0))
+    if loop.time() < due:
+        return
+    sid = next(iter(pending))
+    expected = pending.pop(sid)
+    pending[sid] = expected
+    delay = min(30.0, max(1.0, delay * 2))
+    facade.__dict__["_dormant_startup_end_backoff"] = (loop.time() + delay, delay)
+    try:
+        current = facade._registry.get(sid)
+    except (OSError, sqlite3.Error):
+        return
+    if (
+        current is None or _receipt_incarnation(current) != expected
+        or not dormant_startup_session(current) or current.exact_end_phase not in (None, "stopping")
+    ):
+        pending.pop(sid, None)
+        return
+    if facade._turn_lock_for(sid).locked():
+        return
+    try:
+        outcome = await wait_startup_end_record(
+            facade, current, timeout=.25, write_guard=write_guard, expected_dormant=expected,
+        )
+    except (TimeoutError, TransportUnavailableError):
+        return
+    if outcome is None or outcome.exact_end_phase != "stopping":
+        if await startup_end_candidates(facade, [current], timeout=.25) == set():
+            pending.pop(sid, None)
+            facade.__dict__.pop("_dormant_startup_end_backoff", None)
 
 
 async def drain_startup_end_workers(facade: CoreV2SessionFacade) -> None:
@@ -632,14 +682,23 @@ def _claim_dead_preparation(
 
 async def _prepare(
     facade: CoreV2SessionFacade, sid: str, *, write_guard: EndRecoveryWriteGuard | None = None,
+    expected_dormant: _StartupIncarnation | None = None,
 ) -> tuple[CoreV2SessionRecord | None] | None:
     db = facade._legacy_db()
     coordinator = facade._engine._coordinator
 
+    def eligible(record: CoreV2SessionRecord) -> bool:
+        return expected_dormant is None or (
+            dormant_startup_session(record) and _receipt_incarnation(record) == expected_dormant
+            and record.exact_end_phase in (None, "stopping")
+        )
+
     def reopen_if_undispatched() -> CoreV2SessionRecord | None:
         fence = read_fence(facade._registry, sid)
         current = facade._registry.get(sid)
-        if current is None:
+        if current is None or not eligible(current) or (
+            expected_dormant is not None and fence is not None and fence.phase != "stopping"
+        ):
             return None
         scope, alternate = end_stop_scope(sid, internal=False), end_stop_scope(sid, internal=True)
         if fence is None:
@@ -661,6 +720,10 @@ async def _prepare(
                     op is not None and op.kind == "end-stop"
                     and op.status is OperationStatus.PENDING
                 ):
+                    if expected_dormant is not None and (
+                        op.result is None or "attempted" in op.result or "local_teardown" in op.result
+                    ):
+                        return None
                     if op.result is None:
                         if not current.venue_id.startswith("local"):
                             return current
@@ -687,7 +750,7 @@ async def _prepare(
             if facade._closed:
                 return (None,)
             current = facade._registry.get(sid)
-            if current is None:
+            if current is None or not eligible(current):
                 return (None,)
             if current.exact_end_phase == "unqualified":
                 log.warning("Unqualified exact end retirement for %s", sid)

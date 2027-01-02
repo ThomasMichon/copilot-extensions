@@ -2442,6 +2442,50 @@ async def test_local_launch_withdraws_only_proven_unsent_origin(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("listing", ["empty", "unavailable", "changed"])
+async def test_exact_end_after_refused_first_launch_requires_current_absence(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, listing: str,
+) -> None:
+    from agent_bridge.core_v2.session_lineage import last_launch, unresolved_launch_origin
+    from agent_bridge.core_v2.transports import LaunchNotStarted
+
+    sid = "unstarted-first-launch"
+
+    class RefusedLaunch(_FakeTransport):
+        async def launch(self, **kwargs: Any) -> HostRegistration:
+            raise LaunchNotStarted("fixture: launch refused before creating Host")
+
+        async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+            assert session_id == sid
+            if listing == "unavailable":
+                raise TransportUnavailableError("fixture: incomplete listing")
+            if listing == "changed":
+                facade._registry.update_runtime(sid, state=SessionState.DISCONNECTED, launch_id="new", last_acked=0)
+            return []
+
+    transport = RefusedLaunch()
+    facade, db = reopen_facade(transport)
+    try:
+        with pytest.raises(LaunchNotStarted):
+            await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        record = facade._require_record(sid)
+        assert record.state is SessionState.DISCONNECTED and record.launch_id is None
+        assert last_launch(facade._registry, sid) is None and unresolved_launch_origin(facade._registry, sid) is None
+        if listing == "empty":
+            await facade.end_session(sid, force=True, dedup_key="after-launch-refusal")
+            assert facade._registry.is_ended(sid)
+        else:
+            with pytest.raises(TransportUnavailableError, match="incomplete listing|session-end-launch-changed"):
+                await facade.end_session(sid, force=True, dedup_key="after-launch-refusal")
+            assert facade._registry.get(sid) is not None
+        assert transport.stop_calls == 0
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("proof", ["confirmed", "live", "unreadable"])
 @pytest.mark.parametrize("stage", ["launch", "attach"])
 async def test_stop_racing_launch_retires_only_a_proven_absent_origin(
@@ -3256,6 +3300,88 @@ async def test_absence_only_preparation_without_an_assignment_is_reclaimable(
 
 
 @pytest.mark.asyncio
+async def test_no_predecessor_heartbeat_retries_dormant_unsent_end_with_backoff(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from zdd import diagnostics, routing
+    from agent_bridge import app_supersession, cold_outages
+    from agent_bridge.core_v2 import stop_forward_custody
+
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid, key = "dormant-unsent-end", "key"
+    scope = f"session:{sid}"
+    prior_birth: dict[str, object] = {"fixture": "prior-preparer"}
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        before._registry.update_runtime(
+            sid, state=SessionState.STOPPED, launch_id=None, last_acked=0, background_recovery_enabled=False,
+        )
+        store = before.engine._store
+        store.acquire(scope=scope, dedup_key=key, kind="end-stop")
+        assert store.reserve_end_preparation(
+            scope=scope, alternate=f"unkeyed-end:{sid}", dedup_key=key, owner="old", birth=prior_birth,
+        )
+        assert before._retain_end_worktree(sid, receipt=(scope, key))
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+
+    after, db = reopen_facade(transport)
+    try:
+        monkeypatch.setattr(stop_forward_custody, "stop_preparer_absent", lambda item: item == prior_birth)
+        monkeypatch.setattr(stop_forward_custody, "capture_stop_preparer", lambda: {"fixture": "current"})
+        withdraw = db.withdraw_exact_end_worktree_hold
+        attempts = 0
+
+        def sometimes_busy(*args: Any, **kwargs: Any) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 2:
+                raise sqlite3.OperationalError("fixture: withdrawal temporarily deferred")
+            withdraw(*args, **kwargs)
+
+        monkeypatch.setattr(db, "withdraw_exact_end_worktree_hold", sometimes_busy)
+        assert await after.reattach_session_hosts() == 0
+        assert attempts == 1 and db.exact_end_worktree_held(sid)
+        monkeypatch.setattr(after._registry, "list_all", Mock(side_effect=AssertionError("heartbeat scanned retained rows")))
+        route = tmp_path / "routing"
+        route.mkdir()
+        monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(route))
+        monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+        owner = routing.publish_active(route, bind="127.0.0.1", port=31000, pid=300, process_start_time="300")
+        monkeypatch.setattr(cold_outages, "recover", AsyncMock(return_value=0))
+        app = FastAPI()
+        app.state.ready = app.state.cold_recovery_ready = True
+        app.state.session_manager = after
+
+        with monkeypatch.context() as transient:
+            transient.setattr(after._registry, "get", Mock(side_effect=sqlite3.OperationalError("fixture: registry busy")))
+            await app_supersession.recover_owned_cold(app, owner)
+        assert attempts == 1 and db.exact_end_worktree_held(sid)
+        _, delay = after.__dict__["_dormant_startup_end_backoff"]
+        after.__dict__["_dormant_startup_end_backoff"] = (0, delay)
+        await app_supersession.recover_owned_cold(app, owner)
+        assert attempts == 2 and db.exact_end_worktree_held(sid)
+        await app_supersession.recover_owned_cold(app, owner)
+        assert attempts == 2 and db.exact_end_worktree_held(sid)
+        due, delay = after.__dict__["_dormant_startup_end_backoff"]
+        assert due > 0 and delay > 0
+        after.__dict__["_dormant_startup_end_backoff"] = (0, delay)
+        await app_supersession.recover_owned_cold(app, owner)
+        assert attempts == 3 and not db.exact_end_worktree_held(sid)
+        receipt = after.engine._store.get(scope=scope, dedup_key=key)
+        assert receipt is not None and receipt.result is None
+        assert after._require_record(sid).state is SessionState.STOPPED
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("defer_first", [False, True])
 @pytest.mark.parametrize("has_predecessor", [False, True])
 @pytest.mark.parametrize("independent_source", [False, True])
@@ -3803,6 +3929,43 @@ async def test_absent_startup_reattach_rolls_back_unbound_local_placement(
         assert row is not None and row["status"] == "stopped"
     finally:
         await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_status_recovers_dormant_progress_only_on_first_public_read(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.routes.sessions import get_session_status
+
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid = "dormant-progress-after-restart"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        before._registry.update_runtime(
+            sid, state=SessionState.STOPPED, launch_id=None, last_acked=0, background_recovery_enabled=False,
+        )
+        before._registry.merge_metadata(sid, {"progress": {"build": "stale"}})
+        before._event_log_for(sid).append("agent_message", {"text": "PROGRESS: build=done"})
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        restore = Mock(wraps=after._restore_progress_from_events)
+        monkeypatch.setattr(after, "_restore_progress_from_events", restore)
+        assert await after.reattach_session_hosts() == 0
+        await after.refresh_host_reapable()
+        restore.assert_not_called()
+        request = cast(Any, SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(session_manager=after))))
+        assert (await get_session_status(sid, request))["progress"] == {"build": "done"}
+        assert (await get_session_status(sid, request))["progress"] == {"build": "done"}
+        restore.assert_called_once_with(sid)
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
         db.close()
 
 

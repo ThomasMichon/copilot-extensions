@@ -889,13 +889,14 @@ async def get_session_status(
     import time as _time
     from datetime import datetime, timezone
 
+    from ..core_v2.facade_ops import session_for_status
+    from ..session_inspection import inspect_session
+    from ..session_activity import evaluate_session_quiescence
+
     mgr: SessionManager = request.app.state.session_manager
-    session = mgr.get_session(session_id)
+    session = session_for_status(mgr, session_id)
     if not session:
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
-
-    from ..session_inspection import inspect_session
-
     inspection = await inspect_session(session)
     status, at_rest, _liveness = session.public_state()
     active = session.event_log.active_tool_call() if session.event_log else None
@@ -904,8 +905,6 @@ async def get_session_status(
 
     head_id = mgr.db.get_max_event_id(session_id)
     last_acked = mgr.db.get_cursor(_cursor_key(caller_id), session_id)
-
-    from ..session_activity import evaluate_session_quiescence
 
     q = evaluate_session_quiescence(session, mgr)
     is_stopping = bool(getattr(session, "stopping", False) or session.status == SessionStatus.STOPPING or getattr(session, "_stop_settling", False) or getattr(session, "_stopping_count", 0) > 0)

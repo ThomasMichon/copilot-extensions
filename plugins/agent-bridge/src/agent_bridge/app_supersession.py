@@ -255,7 +255,9 @@ def cold_resume_owner_check(app: FastAPI, manager: SessionManager, owner: Endpoi
     return check
 
 
-def _cold_end_write_guard(app: FastAPI, manager: SessionManager, owner: Endpoint) -> EndRecoveryWriteGuard:
+def _cold_end_write_guard(
+    app: FastAPI, manager: SessionManager, owner: Endpoint, *, no_previous: bool = False,
+) -> EndRecoveryWriteGuard:
     from .config import config_dir
     from .core_v2.transports import TransportUnavailableError
     from zdd import routing
@@ -265,7 +267,10 @@ def _cold_end_write_guard(app: FastAPI, manager: SessionManager, owner: Endpoint
     @contextmanager
     def guard() -> Iterator[None]:
         with routing.routing_lock(root, deadline=time.monotonic() + 1):
-            if not _cold_owner_current(app, manager, owner, routing.read_table(root, strict=True)):
+            table = routing.read_table(root, strict=True)
+            if not _cold_owner_current(app, manager, owner, table) or (
+                no_previous and table is not None and table.get("previous") is not None
+            ):
                 raise TransportUnavailableError("session-end-recovery-writer-demoted")
             yield
 
@@ -284,7 +289,7 @@ def exact_end_reattach_options(
 
 async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, owner: Endpoint) -> bool | None:
     """Revisit retirement recovery after proving the active owner and predecessor state."""
-    from .core_v2.end_startup import recover_startup_end_fences
+    from .core_v2.end_startup import recover_startup_end_fences, retry_dormant_startup_ends
     from .core_v2.facade import CoreV2SessionFacade
 
     full_pass = bool(getattr(app.state, "cold_recovery_ready", False))
@@ -313,6 +318,10 @@ async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, 
                 await recover_startup_end_fences(
                     manager, split_only=True, still_owner=cold_resume_owner_check(app, manager, owner),
                     write_guard=write_guard,
+                )
+            if expected is None and previous is None:
+                await retry_dormant_startup_ends(
+                    manager, _cold_end_write_guard(app, manager, owner, no_previous=True),
                 )
             return full_pass
         if getattr(app.state, "exact_end_exit_recovery", None) == expected:

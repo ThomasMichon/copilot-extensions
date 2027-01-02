@@ -22,6 +22,17 @@ log = logging.getLogger("agent-bridge.core-v2.facade")
 _monotonic = time.monotonic
 
 
+def session_for_status(manager: Any, session_id: str) -> Any:
+    from .end_startup import dormant_startup_session
+    from .facade import CoreV2SessionFacade
+
+    if isinstance(manager, CoreV2SessionFacade) and (record := manager._resolve_v2_record(session_id)) is not None:
+        if record.session_id not in manager._progress and dormant_startup_session(record):
+            manager._restore_progress_from_events(record.session_id)
+        return manager._view_from_record(record)
+    return manager.get_session(session_id)
+
+
 class _FacadeOpsMixin:
     """ACP event reduction, background/adopted busy checks, and interactive/resync/handoff ops."""
 
@@ -103,7 +114,7 @@ class _FacadeOpsMixin:
 
             markers = _parse_progress_markers(str(data.get("text", "")))
             if markers:
-                prog = facade._progress.setdefault(session_id, {})
+                prog = dict(facade._progress.get(session_id, {}))
                 prog.update(markers)
                 meta_patch["progress"] = dict(prog)
 
@@ -200,6 +211,7 @@ class _FacadeOpsMixin:
                 markers = _parse_progress_markers(str(ev.data.get("text", "")))
                 if markers:
                     prog.update(markers)
+        facade._progress[session_id] = prog
 
     @staticmethod
     def _active_background_tasks(actor: SessionActor | None) -> list[str]:

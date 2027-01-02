@@ -13,6 +13,7 @@ from .end_observer import ObserverBundle
 from .store_identity import owner_read_blocks
 
 if TYPE_CHECKING:
+    from .actor import SessionActor
     from .facade import CoreV2SessionFacade
     from .session_view import CoreV2SessionRecord, SessionRegistryStore
 
@@ -45,6 +46,37 @@ class UnqualifiedEndFence(ValueError):
 
 def end_stop_scope(session_id: str, *, internal: bool) -> str:
     return f"unkeyed-end:{session_id}" if internal else f"session:{session_id}"
+
+
+async def verify_end_replay_absence(
+    facade: CoreV2SessionFacade, record: CoreV2SessionRecord, actor: SessionActor, *,
+    lineage: str | None, stop_sequence: int, never_launched: bool,
+) -> None:
+    from .actor_types import SessionState
+    from .session_lineage import last_launch, require_resolved_launch_origin, retained_launch_birth
+    from .transports import TransportUnavailableError
+
+    registry = facade._registry
+    sid = record.session_id
+    original = None
+    if lineage is not None:
+        original = await facade._engine._coordinator._run_store(retained_launch_birth, registry, record, lineage)
+        if original is None:
+            raise TransportUnavailableError("session-end-retained-process-unconfirmed")
+    await actor._verify_unbound_end_absence(remember=False, original=original, never_launched=never_launched)
+    with registry._lock:
+        latest = facade._require_record(sid)
+        require_resolved_launch_origin(registry, sid)
+        latest_lineage = last_launch(registry, sid)
+        if (
+            latest_lineage != lineage or facade._engine.get_actor(sid) is not actor or facade._is_starting(sid, actor=actor)
+            or facade._stop_seqs().get(sid, 0) != stop_sequence or latest.launch_id is not None
+            or latest.created_at != record.created_at or latest.venue_id != record.venue_id
+            or (never_launched and latest.state is not SessionState.DISCONNECTED)
+        ):
+            raise TransportUnavailableError("session-end-launch-changed")
+        if never_launched:
+            actor._last_reattach_absent = True
 
 
 def deleting_records(store: SessionRegistryStore) -> list[CoreV2SessionRecord]:
