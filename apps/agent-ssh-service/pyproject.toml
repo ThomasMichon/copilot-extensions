@@ -16,7 +16,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-ssh-service"
-version = "0.5.18-dev1"
+version = "0.5.18-dev2"
 description = "Gateway-registered SSH enrollment and public-directory service."
 readme = "README.md"
 license = "MIT"

@@ -196,6 +196,34 @@ packet, but they are never adopted into construction cleanup authority. The
 callback refuses until their actual owner has settled them; unknown additions,
 original construction objects and unsafe paths cannot use this exception.
 
+Explicit short application staging seals the original inventory before
+completion too. The Installer Engine owner opens a short slot with
+`open_short_slot(runtime, root, version, owner)` and calls
+`slot.retire_unpublished(binding, receipt, deadline=...)` from outside the
+installation. Use an admitted prepared application, the original
+Source/profile binding and an external cleanup path in an existing directory.
+The helper owns the opt-in implementation. The Source installer carries a
+trusted companion and executes only that companion after matching the
+prepared application's helper bytes. Generic installers and the slot being
+retired are not sources of that authority.
+Retirement checks logical selection, live
+processes and the physical slot under the existing construction, retention and publication
+leases. It does not inspect or change public launchers, or require the original
+publisher's interpreter. Existing unsealed, selected, live or published slots
+remain ineligible. The publication owner handles launcher withdrawal separately.
+Retry uses the same external cleanup receipt: its exact identity must match
+the issuance record published in the owner-controlled installation root under
+the generation lease. The original receipt and issuer are published atomically
+without replacing an existing name, and their directory entries are synced
+before removal. If interrupted before the issuer appears, the slot is untouched;
+leave any unissued external receipt intact and use a fresh receipt path. Once
+issued, retirement verifies the bytes and physical identity from one bounded
+read. It syncs slot removal before clearing the active issuer and keeps the
+external receipt. If settlement is interrupted, the original receipt must
+finish it before staging can rebuild the same logical generation.
+Windows short staging remains available, but retirement refuses before creating
+evidence or removing anything until native directory durability is qualified.
+
 The optional [protected installation-owner entry](protected-installation.md)
 composes the existing prepared-application constructor through an independently
 installed Linux root-owned bootstrap and policy. It adds no elevation,

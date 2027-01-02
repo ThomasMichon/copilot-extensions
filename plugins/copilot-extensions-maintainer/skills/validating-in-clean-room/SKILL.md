@@ -1,6 +1,6 @@
 ---
 name: validating-in-clean-room
-description: 'Run, judge (via clean-room-judge), or author disposable clean-room validation scenarios under tools/clean-room/ for plugins and harnesses.'
+description: 'Create, run or judge clean-room plugin and harness scenarios.'
 ---
 
 # Validating in the clean room

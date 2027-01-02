@@ -1444,10 +1444,15 @@ runtime activation still refuse it without publishing. The second uses the
 canonical selector writer and failed-start rollback with synthetic slots and
 executes the generated launchers. It checks logical selection, preserved
 last-known-good, stale-attempt refusal, and rollback to the incumbent.
+The source fixture also exercises retirement of its unselected, sealed
+candidate, with no public launcher changes, a different external bootstrap
+path, and original-receipt retry after interrupted cleanup. Its controls
+refuse selected, retained, live, unsealed, published or modified candidates.
 The ordinary full-name installation and launcher cases remain controls.
 For Windows acceptance the isolated runner must execute the CMD and PowerShell
 variants; a POSIX result or a skipped shell does not establish that evidence.
-This packet does not admit production activation or qualify retirement.
+This packet does not admit production activation or qualify removal of
+published launchers.
 
 The manual `windows-coverage-rotation.yml` selector `post_tool_fallback=true`
 runs only Worktrees' post-tool shell, status/bind reminder, late-guidance and

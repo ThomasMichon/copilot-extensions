@@ -1,6 +1,6 @@
 ---
 name: driving-effort-agendas
-description: 'Follow an explicitly opted-in effort agenda companion: pick next action, maintain tail/subqueues, and park blocked branches. Not for ordinary efforts.'
+description: 'Drive opted-in effort agendas and subqueues. Not ordinary efforts.'
 ---
 
 # Driving Effort Agendas

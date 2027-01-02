@@ -68,7 +68,7 @@ from installer_engine_health import (
     verify_installed_inputs as verify_installed_inputs,
     verify_application_wheels as verify_application_wheels,
 )
-from installer_engine_short_slot import CandidatePaths, ShortApplicationSlot, guardian_identity
+from installer_engine_short_slot import CandidatePaths, guardian_identity, open_short_slot
 
 _ProgressOptions = TypedDict("_ProgressOptions", {"on_progress": Callable[[], None]}, total=False)
 _SourceFileOptions = TypedDict(
@@ -729,8 +729,10 @@ def _candidate(
         raise ValueError("Application construction requires immutable inspected wheel inputs")
     if short_application_slot and (application is None or reuse_generations):
         raise ValueError("Short staging requires an exact immutable application generation.")
-    short = ShortApplicationSlot(root, version) if short_application_slot else None
     _assert_source_pin(plugin, expected_source_identity)
+    short = None
+    if short_application_slot and application is not None:
+        short = open_short_slot(runtime, root, version, application)
     extras = _selected_extras(plugin, extras)
     def installed_python(slot: Path) -> Path | None:
         python = runtime._slot_python_at(slot) if short is not None else runtime.slot_python(root, slot.name)
@@ -959,7 +961,7 @@ def _candidate(
                         _assert_source_pin(plugin, expected_source_identity)
                         if dev_owner is not None:
                             _check_dev_owner(root, dev_owner)
-                        paths.complete(inputs.payload_hash, dev_owner)
+                        paths.complete(inputs.payload_hash, dev_owner, inputs.wheel_inputs)
                         completed = True
                         report("runtime-complete")
                     except BaseException:

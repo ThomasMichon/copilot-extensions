@@ -1,0 +1,11 @@
+schema_version: 1
+id: scheduler
+roles:
+  ledger: queue
+  worker: executor
+bindings:
+  - {consumer: worker, family: queue, version: 2, provider: ledger}
+exports:
+  - {role: worker, family: execute, version: 1}
+ports:
+  - {role: ledger, port: launch, mock: launch-simulator/v1}
