@@ -5326,6 +5326,67 @@ async def test_startup_receipt_recovery_does_not_override_an_outcome_written_aft
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stale", [False, True])
+async def test_retained_progress_pages_stay_off_loop_and_do_not_publish_a_stale_result(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: bool,
+) -> None:
+    from agent_bridge.core_v2 import dormant_progress
+    from agent_bridge.core_v2.end_startup import mark_startup_receipt_debt, reconcile_startup_receipts
+
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid = "paged-startup-progress"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        for event_id in range(1000, 1130):
+            db.append_event(sid, event_id, "agent_message", {"text": "PROGRESS: build=working"}, time.time())
+        db.append_event(sid, 1130, "agent_message", {"text": "PROGRESS: build=done"}, time.time())
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    loop = asyncio.get_running_loop()
+    entered, timer = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    page = dormant_progress._progress_page
+    cursors: list[int] = []
+    current = True
+
+    def delayed_page(db: Database, sid: str, cursor: int, head: int) -> tuple[int, dict[str, str]]:
+        cursors.append(cursor)
+        if len(cursors) == 1:
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(3):
+                raise TimeoutError("fixture failed to release retained history")
+        return page(db, sid, cursor, head)
+
+    recovery: asyncio.Task[bool] | None = None
+    try:
+        monkeypatch.setattr(dormant_progress, "_progress_page", delayed_page)
+        record = after._require_record(sid)
+        mark_startup_receipt_debt(after, [record])
+        recovery = asyncio.create_task(reconcile_startup_receipts(
+            after, record, restore_progress=True, timeout=1, is_current=lambda: current,
+        ))
+        await asyncio.wait_for(entered.wait(), 1)
+        loop.call_later(.01, timer.set)
+        await asyncio.wait_for(timer.wait(), .25)
+        assert sid not in after._progress and not recovery.done()
+        current = not stale
+        release.set()
+        assert await asyncio.wait_for(recovery, 1) is (not stale)
+        assert len(cursors) >= 2
+        assert after._progress.get(sid) == (None if stale else {"build": "done"})
+    finally:
+        release.set()
+        if recovery is not None:
+            await asyncio.gather(recovery, return_exceptions=True)
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("local_turn_busy", [False, True])
 async def test_startup_reconciles_pending_receipts_only_before_retirement_can_take_admission(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],

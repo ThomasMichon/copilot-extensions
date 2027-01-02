@@ -7,7 +7,10 @@ import sys
 import time
 import urllib.parse
 from functools import partial
-from typing import Any, Callable, cast
+from typing import TYPE_CHECKING, Any, Callable, cast
+
+if TYPE_CHECKING:
+    from .sessions_loading import LoadingRetry
 
 _Request = Callable[..., dict[str, Any] | None]
 
@@ -102,32 +105,33 @@ def connection_refused(exc: BaseException) -> bool:
 
 
 def protocol_floored_request(
-    client: Any, floor: int, *, capabilities: dict[str, int] | None = None,
+    client: Any, floor: int, *, capabilities: dict[str, int] | None = None, bind_serving: bool = False,
 ) -> _Request:
     """Compose with an existing floor without hiding lower-floor retry loops."""
     request = client._request
     required = dict(capabilities or {})
     if isinstance(request, partial) and request.func is _request_with_floor:
         floor = max(floor, request.keywords["floor"])
+        bind_serving = bind_serving or request.keywords["bind_serving"]
         for name, version in request.keywords["capabilities"].items():
             required[name] = max(version, required.get(name, 0))
         request = request.keywords["request"]
     return partial(
         _request_with_floor, client=client, floor=floor, request=request,
-        capabilities=required,
+        capabilities=required, bind_serving=bind_serving,
     )
 
 
-def request_after_protocol_check(client: Any, floor: int) -> _Request:
+def request_after_protocol_check(client: Any, floor: int, *, bind_serving: bool = False) -> _Request:
     """Recheck a feature floor per attempt when discovery can change the target."""
     if getattr(client, "_reresolve", None) is not None:
-        return protocol_floored_request(client, floor)
+        return protocol_floored_request(client, floor, bind_serving=bind_serving)
     return cast(_Request, client._request)
 
 
 def _request_with_floor(
     method: str, path: str, *args: Any,
-    client: Any, floor: int, request: _Request, capabilities: dict[str, int],
+    client: Any, floor: int, request: _Request, capabilities: dict[str, int], bind_serving: bool,
     _on_request: Callable[[], None] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any] | None:
@@ -145,8 +149,23 @@ def _request_with_floor(
         revalidate = revalidate_client_endpoint
         route_changes = (BridgeRouteChanged,)
     pin = kwargs.get("_endpoint")
-    deadline = time.monotonic() + getattr(client, "_connect_grace", 0.0)
+    grace = getattr(client, "_connect_grace", 0.0)
+    deadline = time.monotonic() + grace
     allow_retry = kwargs.get("allow_retry", True) and pin is None
+    loading: LoadingRetry | None = None
+
+    def recover_loading(exc: BridgeClientError) -> float | None:
+        nonlocal loading, deadline
+        if not allow_retry or exc.status != 503 or not getattr(exc, "sessions_loading", False):
+            return None
+        if loading is None:
+            from .sessions_loading import LoadingRetry
+
+            loading = LoadingRetry(grace)
+        delay = loading.next_delay({"Retry-After": getattr(exc, "retry_after", None)})
+        if delay is not None and loading.deadline is not None:
+            deadline = max(deadline, loading.deadline)
+        return delay
 
     def attempt(*a: Any, **k: Any) -> dict[str, Any] | None:
         # Native retries cannot bypass the fresh protocol check between attempts.
@@ -156,13 +175,14 @@ def _request_with_floor(
             k["_route"] = route
         return request(*a, **k)
 
-    retrying = False
+    retry_delay: float | None = None
     last_error: Exception | None = None
     while True:
         remaining()
         client._daemon_proto = None
-        if retrying:
-            pause(0.5)
+        if retry_delay is not None:
+            pause(retry_delay)
+            retry_delay = None
             base = resolve() if resolve and revalidate is None else None
             if base:
                 client._base = base.rstrip("/")
@@ -184,7 +204,12 @@ def _request_with_floor(
             )
             if not allow_retry or time.monotonic() >= deadline:
                 raise unanswered from None
-            retrying, last_error = True, last_error or unanswered
+            retry_delay, last_error = 0.5, last_error or unanswered
+            continue
+        except BridgeClientError as exc:
+            if (retry_delay := recover_loading(exc)) is None:
+                raise
+            last_error = exc
             continue
         forwarded = (
             bool(endpoint)
@@ -219,7 +244,7 @@ def _request_with_floor(
                     "the request was not sent"
                     f"{_format_426_remediation(endpoint, health=health, forwarded=forwarded)}",
                 )
-        if route is not None and route.forwarded and method not in ("GET", "HEAD"):
+        if route is not None and route.forwarded and (bind_serving or method not in ("GET", "HEAD")):
             raise BridgeClientError(
                 426, "the selected Bridge forward does not bind the serving daemon incarnation; "
                 "the request was not sent",
@@ -238,8 +263,13 @@ def _request_with_floor(
                 and not connection_refused(exc)
             ):
                 raise
-            retrying, last_error = True, exc
+            retry_delay, last_error = 0.5, exc
         except BridgeClientError as exc:
+            if exc.status == 503 and getattr(exc, "sessions_loading", False):
+                if (retry_delay := recover_loading(exc)) is None:
+                    raise
+                last_error = exc
+                continue
             detail = str(exc.detail).lower()
             retryable = (
                 "drain" in detail or "initializing" in detail
@@ -248,4 +278,4 @@ def _request_with_floor(
             if not allow_retry or exc.status != 503 or not retryable \
                     or time.monotonic() >= deadline:
                 raise
-            retrying, last_error = True, exc
+            retry_delay, last_error = 0.5, exc

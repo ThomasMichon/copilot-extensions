@@ -49,12 +49,16 @@ class CliModeClientMixin(_Base):
     def resolve_live_session(self, handle: str, *, qualified_peer: bool = False) -> dict[str, Any]:
         """Resolve an exact session, legacy local worktree, or qualified peer address."""
         from .client import BridgeClientError
+        from .client_protocol_floor import request_after_protocol_check
         from .protocol import QUALIFIED_LIVE_PEER_PROTOCOL_VERSION
 
         if qualified_peer and not self.daemon_supports(QUALIFIED_LIVE_PEER_PROTOCOL_VERSION):
             raise BridgeClientError(426, f"qualified peer addressing requires HTTP protocol {QUALIFIED_LIVE_PEER_PROTOCOL_VERSION}")
+        request = request_after_protocol_check(
+            self, QUALIFIED_LIVE_PEER_PROTOCOL_VERSION, bind_serving=True,
+        ) if qualified_peer else self._request
         try:
-            return self._request(
+            return request(
                 "GET", "/api/v1/live-sessions/resolve",
                 params={"handle": handle, **({"qualified_peer": True} if qualified_peer else {})},
             ) or {}
@@ -86,6 +90,7 @@ class CliModeClientMixin(_Base):
     ) -> dict[str, Any]:
         """Resolve an exact session or an explicitly qualified peer on its host."""
         from .client import BridgeClientError
+        from .client_protocol_floor import request_after_protocol_check
         from .protocol import QUALIFIED_LIVE_PEER_PROTOCOL_VERSION
 
         self._require_remote_operations()
@@ -93,7 +98,9 @@ class CliModeClientMixin(_Base):
             raise BridgeClientError(426, f"remote qualified peer resolution requires HTTP protocol {QUALIFIED_LIVE_PEER_PROTOCOL_VERSION}")
         path = self._remote_path(host, "/live-sessions/" + urllib.parse.quote(target, safe=""))
         if qualified_peer:
-            return self._request("GET", path, params={"qualified_peer": True}) or {}
+            return request_after_protocol_check(
+                self, QUALIFIED_LIVE_PEER_PROTOCOL_VERSION, bind_serving=True,
+            )("GET", path, params={"qualified_peer": True}) or {}
         return self._request("GET", path) or {}
 
     def get_cli_mode_reservation(self, worktree_id: str) -> dict[str, Any]:

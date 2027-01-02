@@ -74,12 +74,43 @@ def _outcome(
     return False, None
 
 
+def _read_progress(
+    db: Database | None, record: CoreV2SessionRecord, known_log: EventLog | None,
+    progress: dict[str, Any], deadline: float,
+) -> dict[str, Any] | None:
+    from agent_bridge.session_manager import _parse_progress_markers
+
+    from .dormant_progress import _progress_page
+
+    saved = record.metadata.get("progress")
+    if isinstance(saved, dict):
+        progress.update(saved)
+    if known_log is not None:
+        for event in known_log.get_events(0):
+            if time.monotonic() >= deadline:
+                return None
+            if event.event == "agent_message" and event.data.get("history_replay") is not True:
+                progress.update(_parse_progress_markers(str(event.data.get("text", ""))))
+    elif db is not None:
+        if verify_open_store(db.owner_database_identity, db.db_path) is None:
+            return None
+        sid = record.session_id
+        rows = db.execute_read("SELECT MAX(event_id) FROM events WHERE session_id=?", (sid,))
+        head, after = int(rows[0][0] or 0), 0
+        while after < head:
+            if time.monotonic() >= deadline:
+                return None
+            after, page = _progress_page(db, sid, after, head)
+            progress.update(page)
+        if verify_open_store(db.owner_database_identity, db.db_path) is None:
+            return None
+    return progress
+
+
 def _read_plan(
     facade: CoreV2SessionFacade, record: CoreV2SessionRecord, deadline: float,
     known_log: EventLog | None, progress: dict[str, Any] | None,
 ) -> ReceiptPlan | None:
-    from agent_bridge.session_manager import _parse_progress_markers
-
     sid, registry, db = record.session_id, facade._registry, facade._legacy_db()
     if time.monotonic() >= deadline or facade._end_assignment_held(sid):
         return None
@@ -93,8 +124,9 @@ def _read_plan(
                 turn["turn_index"], status, turn["created_at"], turn["prompt"], turn["dedup_key"],
                 needs_change, outcome,
             ))
+    projected = _read_progress(db, record, known_log, progress, deadline) if progress is not None else None
     log = known_log
-    if log is None and (progress is not None or any(turn.outcome == "unknown_interrupted" for turn in turns)):
+    if log is None and any(turn.outcome == "unknown_interrupted" for turn in turns):
         if db is not None and db.get_session(sid) is not None:
             target = record.metadata.get("target")
             worktree = target.get("worktree_id") if isinstance(target, dict) else None
@@ -104,17 +136,7 @@ def _read_plan(
             )
         else:
             log = EventLog()
-    if progress is not None and log is not None:
-        saved = record.metadata.get("progress")
-        if isinstance(saved, dict):
-            progress.update(saved)
-        for event in log.get_events(0):
-            if time.monotonic() >= deadline:
-                return None
-            if event.event == "agent_message" and event.data.get("history_replay") is not True:
-                if markers := _parse_progress_markers(str(event.data.get("text", ""))):
-                    progress.update(markers)
-    return ReceiptPlan(turns, log, progress)
+    return ReceiptPlan(turns, log, projected)
 
 
 def _apply_receipts(

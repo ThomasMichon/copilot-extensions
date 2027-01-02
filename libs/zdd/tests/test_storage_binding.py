@@ -101,3 +101,22 @@ def test_guarded_rollback_after_clear_rebinds_exact_predecessor_storage(
     table = routing.read_table(tmp_path, strict=True)
     assert table is not None and restored.generation > new.generation
     assert storage_binding.storage_boundary(table, restored.to_dict()) == "a" * 64
+
+
+def test_rollback_of_first_publication_keeps_nonroutable_storage_proof(tmp_path: Path) -> None:
+    old, _ = routing.publish_active_with_previous_guarded(
+        tmp_path, bind="127.0.0.1", port=9281, pid=101, attest_storage=lambda _: "a" * 64,
+    )
+    assert routing.clear_if_owner(tmp_path, pid=101)
+    failed, previous = routing.publish_active_with_previous_guarded(
+        tmp_path, bind="127.0.0.1", port=9282, pid=202, expected_active=None,
+        demote_existing=True, attest_storage=lambda _: "a" * 64,
+    )
+    assert previous is None
+    assert routing.restore_previous_if_owner(tmp_path, pid=202, generation=failed.generation)
+    table = routing.read_table(tmp_path, strict=True)
+    assert table is not None and "active" not in table and "previous" not in table
+    assert routing.read_active_endpoint(tmp_path, verify_listener=False) is None
+    assert storage_binding.predecessor_evidence(table) == failed.to_dict()
+    assert storage_binding.storage_boundary(table, failed.to_dict()) == "a" * 64
+    assert not routing.restore_previous_if_owner(tmp_path, pid=101, generation=old.generation)

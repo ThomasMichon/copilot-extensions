@@ -39,9 +39,12 @@ DEFAULT_SESSION_SETTLE_GRACE = 5.0
 class BridgeClientError(Exception):
     """Raised when the API returns an error."""
 
-    def __init__(self, status: int, detail: Any) -> None:
+    def __init__(
+        self, status: int, detail: Any, *, sessions_loading: bool = False, retry_after: str | None = None,
+    ) -> None:
         self.status = status
         self.detail = detail
+        self.sessions_loading, self.retry_after = sessions_loading, retry_after
         super().__init__(f"HTTP {status}: {detail}")
 
 
@@ -452,7 +455,10 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
                         _time.sleep(backoff)
                         backoff = min(backoff * 2, 1.0)
                         continue
-                raise BridgeClientError(exc.code, detail) from exc
+                raise BridgeClientError(
+                    exc.code, detail, sessions_loading=sessions_loading,
+                    retry_after=exc.headers.get("Retry-After") if exc.headers is not None else None,
+                ) from exc
             except (urllib.error.URLError, ConnectionResetError) as exc:
                 reset = (
                     isinstance(exc, ConnectionResetError)

@@ -51,7 +51,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
@@ -711,15 +711,10 @@ def restore_previous_if_owner(
             else None
         )
         table: dict[str, Any] = {"epoch": datetime.now(timezone.utc).isoformat()}
-        if previous is not None:
-            restored = Endpoint(
-                bind=previous.bind,
-                port=previous.port,
-                pid=previous.pid,
-                version=previous.version,
-                generation=_next_generation(data),
-                process_start_time=previous.process_start_time,
-            )
+        if previous is None:
+            table.update(storage_binding.retired_route(data, active.to_dict()))
+        else:
+            restored = replace(previous, generation=_next_generation(data))
             table["active"] = restored.to_dict()
             storage_binding.attest_active_storage(table, storage_binding.storage_boundary(data, previous.to_dict()))
         _atomic_write(routing_table_path(config_dir), table)

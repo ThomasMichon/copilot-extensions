@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import urllib.error
+from http.client import HTTPMessage
 from pathlib import Path
 from typing import Any
 
@@ -237,6 +238,94 @@ def test_forward_without_serving_identity_refuses_guarded_delete(
         client.end_session("example", if_idle=True)
     assert client.health()["protocol_version"] == CONDITIONAL_IDLE_END_PROTOCOL_VERSION
     assert methods == ["GET", "GET"]
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("forwarded", [False, True])
+def test_qualified_lookup_requires_the_same_protocol_checked_owner(
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch, remote: bool, forwarded: bool,
+) -> None:
+    from agent_bridge.protocol import QUALIFIED_LIVE_PEER_PROTOCOL_VERSION as floor
+
+    if forwarded:
+        routing.routing_table_path(cfg_dir).write_text(
+            '{"active":{"bind":"127.0.0.1","port":9281,"forwarded":true}}', encoding="utf-8",
+        )
+    else:
+        routing.publish_active(cfg_dir, bind="127.0.0.1", port=9281)
+    client = BridgeClient.from_config()
+    client._daemon_proto = (floor, 1)
+    calls: list[str] = []
+
+    def observe(request: Any, **_kwargs: Any) -> Any:
+        calls.append(request.full_url)
+        assert request.full_url.endswith("/health")
+        if not forwarded and len(calls) == 1:
+            routing.publish_active(cfg_dir, bind="127.0.0.1", port=9282)
+        return _Response(json.dumps({
+            "protocol_version": floor if len(calls) == 1 else floor - 1, "min_protocol_version": 1,
+        }).encode())
+
+    monkeypatch.setattr("agent_bridge.client_read_budget.open_response", observe)
+    monkeypatch.setattr("agent_bridge.client_read_budget.pause", lambda _: None)
+    with pytest.raises(BridgeClientError) as refused:
+        if remote:
+            client.resolve_remote_live_session("host", "live:host:project:tree", qualified_peer=True)
+        else:
+            client.resolve_live_session("live:host:project:tree", qualified_peer=True)
+    assert refused.value.status == 426
+    expected = ["http://127.0.0.1:9281/health"]
+    assert calls == (expected if forwarded else expected + ["http://127.0.0.1:9282/health"])
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_guarded_request_honors_loading_retry_after_and_rechecks_protocol(
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch, compatible: bool,
+) -> None:
+    from agent_bridge.protocol import CONDITIONAL_IDLE_END_PROTOCOL_VERSION as floor
+
+    routing.publish_active(cfg_dir, bind="127.0.0.1", port=9281)
+    client = BridgeClient.from_config()
+    client._connect_grace = .6
+    pauses: list[float] = []
+    calls: list[tuple[str, str]] = []
+
+    def next_route(delay: float) -> None:
+        pauses.append(delay)
+        routing.publish_active(cfg_dir, bind="127.0.0.1", port=9282)
+
+    def observe(request: Any, **_kwargs: Any) -> Any:
+        calls.append((request.method, request.full_url))
+        if request.method == "GET":
+            return _Response(json.dumps({
+                "protocol_version": floor if not pauses or compatible else floor - 1,
+                "min_protocol_version": 1,
+            }).encode())
+        if not pauses:
+            headers = HTTPMessage()
+            headers["Retry-After"] = "2"
+            raise urllib.error.HTTPError(
+                request.full_url, 503, "loading", headers,
+                io.BytesIO(b'{"code":"sessions_loading","detail":"sessions are loading"}'),
+            )
+        return _Response(b"{}")
+
+    monkeypatch.setattr("time.monotonic", lambda: sum(pauses))
+    monkeypatch.setattr("agent_bridge.client_read_budget.open_response", observe)
+    monkeypatch.setattr("agent_bridge.client_read_budget.pause", next_route)
+    expected = [
+        ("GET", "http://127.0.0.1:9281/health"),
+        ("DELETE", "http://127.0.0.1:9281/api/v1/sessions/example?if_idle=true"),
+        ("GET", "http://127.0.0.1:9282/health"),
+    ]
+    if compatible:
+        client.end_session("example", if_idle=True)
+        expected.append(("DELETE", "http://127.0.0.1:9282/api/v1/sessions/example?if_idle=true"))
+    else:
+        with pytest.raises(BridgeClientError) as refused:
+            client.end_session("example", if_idle=True)
+        assert refused.value.status == 426
+    assert pauses == [2.0] and calls == expected
 
 
 def test_restart_gap_retries_route_only_for_unpinned_requests(
