@@ -442,7 +442,7 @@ def git_tokens(
     expansion_indices = token_meta.setdefault("expansions", set()) if token_meta is not None else set()
     attached_fd_indices: set[int] = set()
     current: list[str] = []
-    token_started = token_quoted = token_expandable = False
+    token_started = token_quoted = token_expandable = ansi_truncated = False
     quote: str | None = None
 
     def _flush() -> None:
@@ -465,9 +465,12 @@ def git_tokens(
                 quote = None
             elif char == "\\" and index + 1 < len(seg):
                 decoded, index = _decode_ansi_escape(seg, index)
-                current.append(decoded)
+                if decoded == "\0":
+                    ansi_truncated = True
+                elif not ansi_truncated:
+                    current.append(decoded)
                 continue
-            else:
+            elif not ansi_truncated:
                 current.append(char)
         elif quote:
             if powershell_escapes and quote == "'" and char == "'" and index + 1 < len(seg) and seg[index + 1] == "'":
@@ -498,6 +501,7 @@ def git_tokens(
             token_started = True
         elif posix_escapes and seg.startswith("$'", index):
             token_started = token_quoted = True
+            ansi_truncated = False
             quote = "ansi"
             index += 2
             continue
@@ -534,7 +538,8 @@ def git_tokens(
             index += len(op) - 1
         elif posix_escapes and char == "\\" and index + 1 < len(seg) and (
             seg[index + 1].isspace() or seg[index + 1] in {"'", '"', "\\", "$", "~", "%"}
-            or split_ops and seg[index + 1] in {">", "<", "|", "&"}
+            or (split_ops and seg[index + 1] in {">", "<", "|", "&"})
+            or not (sys.platform == "win32" and "/" not in current and ((len(current) >= 2 and current[1] == ":") or (len(current) >= 4 and current[0] == "-" and current[1] == "C" and current[3] == ":")))
         ):
             current.append(seg[index + 1])
             token_started = token_quoted = True

@@ -1841,6 +1841,32 @@ def test_shell_git_stash_list_ansi_c_encoded_absolute_target_from_outside_denies
     assert d and d["permissionDecision"] == "deny"
 
 
+@pytest.mark.parametrize("nul", [r"\0", r"\x00"])
+def test_shell_git_stash_list_ansi_c_nul_truncation_denies(
+    tmp_path: Path, anchor: list[dict[str, str]], nul: str,
+) -> None:
+    gp = anchor[0]["path"]
+    target = str(Path(gp) / "notes.txt").replace("\\", "/")
+    prefix = str(gp).replace("\\", "/")
+    for cmd in (
+        f"git stash list > $'{target}{nul}suffix'",
+        f"git stash list > $'{prefix}{nul}ignored'/notes.txt",
+    ):
+        d = guard.decide(_shell(cmd, tmp_path), env={}, home=tmp_path, anchors=anchor)
+        assert d and d["permissionDecision"] == "deny"
+
+
+def test_shell_git_stash_list_unquoted_posix_backslash_escape_denies(
+    tmp_path: Path, anchor: list[dict[str, str]],
+) -> None:
+    gp = anchor[0]["path"]
+    posix_target = str(Path(gp) / "notes.txt").replace("\\", "/")
+    parts = posix_target.rsplit("/", 1)
+    escaped_target = f"{parts[0]}/n\\otes.txt"
+    d = guard.decide(_shell(f"git stash list > {escaped_target}", tmp_path), env={}, home=tmp_path, anchors=anchor)
+    assert d and d["permissionDecision"] == "deny"
+
+
 def test_deny_reason_names_operator_base_repo_remediation(
     tmp_path: Path, anchor: list[dict[str, str]],
 ) -> None:
