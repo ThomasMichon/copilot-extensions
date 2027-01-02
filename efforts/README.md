@@ -8,6 +8,10 @@ that pattern to this repository.
 
 ## Active effort index
 
+The [agent-modules proposal](active/agent-modules/README.md) specifies
+repository discovery, isolated development, behavioral qualification and
+application composition under #18093. It does not register a plugin.
+
 The [Native ADO Worker Credentials](active/native-ado-worker-credentials/README.md)
 plan addresses #16470 through the existing credential owner and native publication
 path, with immutable worker policy and separate rollout authorization.

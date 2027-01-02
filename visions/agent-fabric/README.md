@@ -5,7 +5,7 @@
   worktrees, SSH machines, containers, and GitHub Codespaces.
 - **Scope:** branch (links per-plugin and capability child visions)
 - **Status:** Active
-- **Last revised:** 2026-12-17
+- **Last revised:** 2027-01-01
 - **Reality docs:** [`docs/architecture.md`](../../docs/architecture.md) ·
   [`docs/harness-runbook.md`](../../docs/harness-runbook.md) ·
   [`docs/INVARIANTS.md`](../../docs/INVARIANTS.md)
@@ -64,6 +64,9 @@ to each proposed retirement, including combinations across boundaries.
 - **[`agent-dispatch`](../plugins/agent-dispatch/README.md) (Durable Task & Role Queue):**
   Single-writer SQLite-WAL task queue (`queued -> leased -> running -> completed|failed`)
   driving reactive and scheduled worker embodiments through `agent-bridge`.
+- **[`agent-modules`](../plugins/agent-modules/README.md) (Module Development):**
+  Bounded agents implement pure modules from explicit contracts. Independent
+  simulations judge behavior before an application binds real capabilities.
 - **[`agent-pull-requests`](../plugins/agent-pull-requests/README.md) (Provider-Neutral PR Engine):**
   Unified author, reviewer, and watch surface across GitHub, Gitea, and Azure DevOps.
 - **Supporting consumers:** [`context-handoff`](../plugins/context-handoff/README.md)
