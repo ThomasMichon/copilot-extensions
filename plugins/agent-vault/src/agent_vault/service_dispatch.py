@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from . import cache_warm_selection, service_cache
+from .service_connections import is_cooperative_probe
 
 if TYPE_CHECKING:
     from .cache import PersistentCache
@@ -36,6 +37,10 @@ def _dispatch(
 ) -> dict[str, Any]:
     from .service import _DISPATCH_WITHOUT_CREDENTIAL_LOCK
 
+    if is_cooperative_probe(request):
+        from .service_cooperative_readiness import readiness_response
+
+        return readiness_response(service, transport)
     with service._cache_warm.foreground():
         try:
             if request.get("action") in _DISPATCH_WITHOUT_CREDENTIAL_LOCK:
