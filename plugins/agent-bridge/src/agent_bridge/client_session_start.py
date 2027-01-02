@@ -148,6 +148,15 @@ class SessionStartClientMixin(_Base):
         body: dict[str, Any] = {}
         from .remote_acp_config import is_remote_address
 
+        required_protocol = 0
+
+        def supports(version: int) -> bool:
+            nonlocal required_protocol
+            if not self.daemon_supports(version):
+                return False
+            required_protocol = max(required_protocol, version)
+            return True
+
         if dispatch_origin is not None:
             from .dispatch_origin import DispatchSessionOrigin
 
@@ -171,7 +180,7 @@ class SessionStartClientMixin(_Base):
         if "://" in (agent or ""):
             from .protocol import REMOTE_ACP_TARGETS_PROTOCOL_VERSION
 
-            if not self.daemon_supports(REMOTE_ACP_TARGETS_PROTOCOL_VERSION):
+            if not supports(REMOTE_ACP_TARGETS_PROTOCOL_VERSION):
                 raise BridgeClientError(426, "daemon does not support remote ACP endpoint targets")
         if is_remote_address(agent or "") or remote_session_id is not None:
             if caller_owner_ref is not None:
@@ -179,16 +188,15 @@ class SessionStartClientMixin(_Base):
                 from .protocol import REMOTE_ACP_OWNERSHIP_PROTOCOL_VERSION
 
                 canonical_owner(caller_owner_ref)
-                if not self.daemon_supports(REMOTE_ACP_OWNERSHIP_PROTOCOL_VERSION):
+                if not supports(REMOTE_ACP_OWNERSHIP_PROTOCOL_VERSION):
                     raise BridgeClientError(426, "daemon does not support retained remote host ownership")
             from .protocol import REMOTE_ACP_PROTOCOL_VERSION
-            if not self.daemon_supports(REMOTE_ACP_PROTOCOL_VERSION):
+            if not supports(REMOTE_ACP_PROTOCOL_VERSION):
                 raise BridgeClientError(426, "daemon does not support qualified remote ACP")
             if remote_session_id is not None:
                 if not is_remote_address(agent or ""):
                     raise ValueError("remote_session_id requires remote-acp target")
                 body["remote_session_id"] = remote_session_id
-        required_protocol: int | None = None
         if no_pair:
             from .protocol import KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION
 
@@ -199,26 +207,25 @@ class SessionStartClientMixin(_Base):
                 or is_remote_address(agent or "") or "://" in (agent or "")
             ):
                 raise ValueError("no_pair requires keyed local workspace allocation")
-            if not self.daemon_supports(KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION):
+            if not supports(KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION):
                 raise BridgeClientError(
                     426,
                     f"daemon does not support no_pair keyed workspace creation "
                     f"(requires HTTP protocol v{KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION})",
                 )
             body["no_pair"] = True
-            required_protocol = KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION
         if provider_instance:
             from .protocol import PROVIDER_CREATION_PROTOCOL_VERSION
 
             if creation_key is None:
                 raise ValueError("provider_instance requires creation_key")
-            if not self.daemon_supports(PROVIDER_CREATION_PROTOCOL_VERSION):
+            if not supports(PROVIDER_CREATION_PROTOCOL_VERSION):
                 raise BridgeClientError(426, "daemon does not support replay-safe provider creation")
             body["provider_instance"] = True
         if creation_key is not None:
             from .protocol import WORKSPACE_CREATION_PROTOCOL_VERSION
 
-            if not self.daemon_supports(WORKSPACE_CREATION_PROTOCOL_VERSION):
+            if not supports(WORKSPACE_CREATION_PROTOCOL_VERSION):
                 raise BridgeClientError(426, "daemon does not support replay-safe workspace creation")
             body["creation_key"] = creation_key
             if creation_prompt is not None:
@@ -232,7 +239,7 @@ class SessionStartClientMixin(_Base):
         if selected_source is not None and selected_source not in SOURCES:
             raise ValueError("unsupported preference_source")
         if selected_source is not None or context is not None or (env or {}).get(CONTEXT_ENV):
-            if not self.daemon_supports(TARGET_PREFERENCES_PROTOCOL_VERSION):
+            if not supports(TARGET_PREFERENCES_PROTOCOL_VERSION):
                 raise BridgeClientError(426, "The daemon does not support execution preference policy")
         if preference_source is not None:
             body["preference_source"] = preference_source
@@ -255,9 +262,7 @@ class SessionStartClientMixin(_Base):
         if parity_fault:
             from .protocol import FAILED_ACP_HANDSHAKE_PROTOCOL_VERSION
 
-            if not self.daemon_supports(
-                FAILED_ACP_HANDSHAKE_PROTOCOL_VERSION
-            ):
+            if not supports(FAILED_ACP_HANDSHAKE_PROTOCOL_VERSION):
                 raise BridgeClientError(
                     426,
                     "The active agent-bridge daemon does not support failed "
@@ -306,13 +311,14 @@ class SessionStartClientMixin(_Base):
         if capabilities:
             from .protocol import PLUGIN_READINESS_PROTOCOL_VERSION
 
-            required_protocol = max(required_protocol or 0, PLUGIN_READINESS_PROTOCOL_VERSION)
-        if required_protocol is not None:
-            from .client_protocol_floor import protocol_floored_request
+            required_protocol = max(required_protocol, PLUGIN_READINESS_PROTOCOL_VERSION)
+        if required_protocol:
+            from .client_protocol_floor import protocol_floored_request, request_after_protocol_check
 
-            send = protocol_floored_request(
-                self, required_protocol, capabilities=capabilities or None,
-            )
+            if capabilities or no_pair:
+                send = protocol_floored_request(self, required_protocol, capabilities=capabilities or None)
+            else:
+                send = request_after_protocol_check(self, required_protocol)
         return send(
             "POST",
             "/api/v1/sessions/workspace-creations" if creation_key is not None else "/api/v1/sessions",

@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 
 class _SupportsRequest(Protocol):
+    _timeout: int
+
     def _request(
         self,
         method: str,
@@ -36,6 +38,13 @@ class _SupportsRequest(Protocol):
     ) -> dict[str, Any] | None: ...
 
     def daemon_supports(self, min_version: int) -> bool: ...
+
+    def daemon_protocol(self, *, refresh: bool = ...) -> tuple[int, int]: ...
+
+    def _require_remote_operations(self) -> None: ...
+
+    @staticmethod
+    def _remote_path(host: str, suffix: str) -> str: ...
 
 
 if TYPE_CHECKING:
@@ -76,27 +85,35 @@ class WorktreeRestartMixin(_Base):
         (``method``: none | graceful | hard | failed), or ``{"ok": False,
         "error": ...}`` on the fail-closed refusal above.
         """
-        if expected_holder and not self.daemon_supports(16):
-            return {
-                "ok": False,
-                "error": (
-                    "the hosting Agent Bridge does not support "
-                    "expected_holder-fenced restart (protocol 16 required) "
-                    "-- refusing rather than sending an unfenced restart "
-                    "the daemon would silently run instead"
-                ),
-            }
+        from .client import BridgeClientError
+        from .client_protocol_floor import request_after_protocol_check
+
+        def unsupported() -> dict[str, Any]:
+            return {"ok": False, "error": (
+                "the hosting Agent Bridge does not support "
+                "expected_holder-fenced restart (protocol 16 required) "
+                "-- refusing rather than sending an unfenced restart "
+                "the daemon would silently run instead"
+            )}
+
+        request = self._request
+        if expected_holder:
+            if not self.daemon_supports(16):
+                return unsupported()
+            request = request_after_protocol_check(self, 16)
         params: dict[str, Any] = {}
         if force:
             params["force"] = "true"
         if expected_holder:
             params["expected_holder"] = expected_holder
-        return (
-            self._request(
+        try:
+            return request(
                 "POST",
                 f"/api/v1/worktrees/{worktree_id}/restart",
                 params=params or None,
                 request_timeout=request_timeout,
-            )
-            or {}
-        )
+            ) or {}
+        except BridgeClientError as exc:
+            if expected_holder and exc.status == 426:
+                return unsupported()
+            raise

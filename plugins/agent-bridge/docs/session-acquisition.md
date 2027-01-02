@@ -561,6 +561,13 @@ bridge is draining; started effects stay in the installation's durable database.
 The per-worktree OS executor lease prevents a replacement frontend from
 reconciling an acquisition still executing in the previous frontend. Native
 hosts remain owned by their existing lifecycle providers, not this HTTP request.
+An unresolved exact-end stop or local teardown receipt keeps its live writer
+selected until the hold settles. If the original process is confirmed gone,
+the successor can reconcile a retained receipt only after independently
+verifying the original store boundary and its durable state. An attempted stop
+is reconciled from that evidence without sending another stop. If the store
+cannot be verified, publication remains blocked rather than treating an empty
+replacement store as evidence that no hold exists.
 Stopped established conversations recover strictly; failed attachment without
 actual host-absence evidence retains its gate. No shutdown, forced takeover,
 host kill or production rollout is introduced by acquisition.

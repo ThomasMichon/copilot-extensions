@@ -40,7 +40,7 @@ def active_route_is_forward(active: dict[str, Any] | None) -> bool:
     try:
         if int(active.get("port") or 0) <= 0:
             return False
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     if active.get("forwarded") is True:
         return True
@@ -277,43 +277,71 @@ def set_aside_stale_forward(
     return True
 
 
-def resolve_client_endpoint(root: Path) -> tuple[str | None, bool]:
-    from zdd import routing
-
-    forwarded = forwarded_route_base_url(root)
-    if forwarded is not None:
-        return forwarded, True
-    endpoint = routing.read_active_endpoint(root)
-    return (endpoint.base_url if endpoint is not None else None), False
+@dataclass(frozen=True)
+class ClientRoute:
+    base_url: str
+    endpoint: Endpoint | None = None
+    forwarded: bool = False
 
 
-def retired_client_endpoint(root: Path) -> str | None:
-    """Return a known retired address only so clients can reject it."""
+def resolve_client_route(root: Path) -> tuple[ClientRoute | None, bool]:
+    """Read the selected route and whether publication evidence forbids static fallback."""
     from zdd import routing, storage_binding
 
-    raw = (routing.read_table(root) or {}).get(storage_binding.RETIREMENT_ONLY)
-    endpoint = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
-    return endpoint.base_url if endpoint is not None else None
+    try:
+        table = routing.read_table(root, strict=True) or {}
+    except (OSError, ValueError):
+        return None, True
+    raw = table.get("active")
+    if not isinstance(raw, dict):
+        return None, raw is not None or any(
+            table.get(slot) is not None for slot in ("previous", storage_binding.RETIREMENT_ONLY)
+        )
+    forwarded = active_route_is_forward(raw)
+    if forwarded:
+        raw = {**raw, "bind": _client_host(raw.get("bind"))}
+    endpoint = routing.Endpoint.from_dict(raw)
+    if endpoint is None or not 0 < endpoint.port <= 65535:
+        return None, True
+    return ClientRoute(endpoint.base_url, endpoint, forwarded), True
 
 
-def revalidate_client_endpoint(client: Any, pinned: str | None) -> None:
-    """Revalidate an automatic client before sending credentials, not just after a connection fails."""
-    from .client import BridgeConnectionError
+def revalidate_client_endpoint(
+    client: Any, pinned: str | None, expected: ClientRoute | None = None,
+) -> ClientRoute:
+    """Return the dial target from the same observation that validated its selection."""
+    from .client import BridgeRouteChanged
 
     root = client._routing_root
-    if root is None:
-        return
-    selected = client._reresolve()
-    if selected is not None:
-        selected = selected.rstrip("/")
-        client._routing_bound = True
-        if pinned is not None and pinned.rstrip("/") != selected:
-            raise BridgeConnectionError("The pinned agent-bridge endpoint is no longer selected")
-        client._base = selected
-        return
-    if client._routing_bound or retired_client_endpoint(root) is not None:
-        client._base = ""
-        raise BridgeConnectionError("No current agent-bridge endpoint is selected")
+    if root is not None:
+        route, bound = resolve_client_route(root)
+        if bound:
+            client._routing_bound = True
+        if route is not None:
+            selected = route.base_url
+            if (pinned is not None and pinned.rstrip("/") != selected) or (
+                expected is not None and expected != route
+            ):
+                raise BridgeRouteChanged("The pinned agent-bridge endpoint is no longer selected")
+            if client._base != selected:
+                client._daemon_proto = None
+            client._base = selected
+            client._forwarded_endpoint = selected if route.forwarded else None
+            return route
+        if client._routing_bound:
+            client._base = ""
+            client._daemon_proto = None
+            raise BridgeRouteChanged("No current agent-bridge endpoint is selected")
+    selected = client._base if pinned is None else pinned
+    if not selected:
+        raise BridgeRouteChanged(
+            "No live dynamic agent-bridge endpoint is active in active.json "
+            "(config.yaml sets port: 0; start it with `agent-bridge service start`)"
+        )
+    route = ClientRoute(selected)
+    if expected is not None and expected != route:
+        raise BridgeRouteChanged("The pinned agent-bridge endpoint is no longer selected")
+    return route
 
 
 def _retirement_publication_refusal(

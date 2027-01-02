@@ -7,7 +7,7 @@ import sys
 import time
 import urllib.parse
 from functools import partial
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 _Request = Callable[..., dict[str, Any] | None]
 
@@ -118,24 +118,36 @@ def protocol_floored_request(
     )
 
 
+def request_after_protocol_check(client: Any, floor: int) -> _Request:
+    """Recheck a feature floor per attempt when discovery can change the target."""
+    if getattr(client, "_reresolve", None) is not None:
+        return protocol_floored_request(client, floor)
+    return cast(_Request, client._request)
+
+
 def _request_with_floor(
     method: str, path: str, *args: Any,
     client: Any, floor: int, request: _Request, capabilities: dict[str, int],
     _on_request: Callable[[], None] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any] | None:
-    from .client import BridgeClientError, BridgeConnectionError
+    from .client import BridgeClientError, BridgeConnectionError, BridgeRouteChanged
     from .client_read_budget import pause, remaining
     from .protocol import HTTP_PROTOCOL_MIN_SUPPORTED, HTTP_PROTOCOL_VERSION
+    from .routing_state import revalidate_client_endpoint
 
     resolve = getattr(client, "_reresolve", None)
+    automatic = getattr(client, "_routing_root", None) is not None
+    pin = kwargs.get("_endpoint")
     deadline = time.monotonic() + getattr(client, "_connect_grace", 0.0)
-    allow_retry = kwargs.get("allow_retry", True)
+    allow_retry = kwargs.get("allow_retry", True) and pin is None
 
     def attempt(*a: Any, **k: Any) -> dict[str, Any] | None:
         # Native retries cannot bypass the fresh protocol check between attempts.
         k["allow_retry"] = False
         k["_endpoint"] = endpoint
+        if route is not None:
+            k["_route"] = route
         return request(*a, **k)
 
     retrying = False
@@ -145,13 +157,18 @@ def _request_with_floor(
         client._daemon_proto = None
         if retrying:
             pause(0.5)
-            base = resolve() if resolve else None
+            base = resolve() if resolve and not automatic else None
             if base:
                 client._base = base.rstrip("/")
-        # An event watcher may refresh the shared client's endpoint mid-check.
-        endpoint = client._base
+        endpoint = client._base if pin is None else pin
         try:
-            health = attempt("GET", "/health") or {}
+            route = revalidate_client_endpoint(client, pin, kwargs.get("_route")) if automatic else None
+            if route is not None:
+                endpoint = route.base_url
+            probe_timeout = getattr(client, "_passive_probe_timeout", None)
+            health = attempt(
+                "GET", "/health", **({"request_timeout": probe_timeout} if probe_timeout is not None else {}),
+            ) or {}
             version = int(health.get("protocol_version") or 0)
             peer_minimum = int(health.get("min_protocol_version") or 0)
         except (BridgeConnectionError, OSError, TypeError, ValueError):
@@ -205,7 +222,9 @@ def _request_with_floor(
             return attempt(method, path, *args, **kwargs)
         except BridgeConnectionError as exc:
             if not allow_retry or time.monotonic() >= deadline or (
-                method not in ("GET", "HEAD") and not connection_refused(exc)
+                method not in ("GET", "HEAD")
+                and not isinstance(exc, BridgeRouteChanged)
+                and not connection_refused(exc)
             ):
                 raise
             retrying, last_error = True, exc

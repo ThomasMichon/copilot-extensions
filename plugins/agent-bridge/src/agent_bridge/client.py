@@ -20,6 +20,7 @@ from .client_prompt import PromptClientMixin
 from .client_cli_mode import CliModeClientMixin
 from .client_drain import DrainClientMixin
 from .client_live_results import LiveResultsClientMixin
+from .client_protocol_floor import protocol_floored_request, request_after_protocol_check
 from .client_session_stop import SessionStopClientMixin
 from .client_worktree_restart import WorktreeRestartMixin
 from .client_worktrees import InventoryClientMixin
@@ -29,6 +30,8 @@ from .sessions_loading import LoadingRetry, error_detail
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    from .routing_state import ClientRoute
 DEFAULT_RESTART_GRACE = 30.0
 DEFAULT_SESSION_SETTLE_GRACE = 5.0
 
@@ -49,6 +52,10 @@ class BridgeConnectionError(Exception):
     catches this and retries -- so a service restart mid-workflow is
     survivable: the client reconnects and resumes from its acked cursor.
     """
+
+
+class BridgeRouteChanged(BridgeConnectionError):
+    """Routing refused the request before any connection was attempted."""
 
 
 class SseStream(Iterator[dict[str, Any]]):
@@ -230,29 +237,24 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         if explicit:
             base_url = explicit.rstrip("/")
         elif os.environ.get("AGENT_BRIDGE_NO_ROUTING_TABLE") not in ("1", "true"):
-            from .routing_state import resolve_client_endpoint, retired_client_endpoint
+            from .routing_state import resolve_client_route
 
             root = routing_root = config_dir()
 
             def _reresolve_from_table() -> str | None:
-                try:
-                    endpoint, forwarded = resolve_client_endpoint(root)
-                except Exception:
-                    return None
-                if endpoint is not None and client_ref:
-                    client_ref[0]._forwarded_endpoint = endpoint.rstrip("/") if forwarded else None
-                return endpoint
+                route, bound = resolve_client_route(root)
+                if client_ref:
+                    if bound:
+                        client_ref[0]._routing_bound = True
+                    client_ref[0]._forwarded_endpoint = route.base_url if route and route.forwarded else None
+                return route.base_url if route else None
 
             reresolve = _reresolve_from_table
-            try:
-                endpoint, forwarded = resolve_client_endpoint(root)
-                if endpoint is not None:
-                    routing_bound = True
-                    base_url, initial_forwarded = endpoint, endpoint if forwarded else None
-                elif retired_client_endpoint(root) is not None:
-                    base_url = ""
-            except Exception:
-                pass
+            route, routing_bound = resolve_client_route(root)
+            if route is not None:
+                base_url, initial_forwarded = route.base_url, route.base_url if route.forwarded else None
+            elif routing_bound:
+                base_url = ""
 
         # Client timeout (seconds) -- configurable, validated
         raw_timeout = data.get("client_timeout", 120) if cfg_path.exists() else 120
@@ -297,6 +299,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         request_timeout: float | None = None,
         allow_retry: bool = True,
         _endpoint: str | None = None,
+        _route: ClientRoute | None = None,
     ) -> dict[str, Any] | None:
         """Make an authenticated HTTP request. Returns parsed JSON or None for 204."""
         from .client_read_budget import ReadDeadlineExpired, open_response, remaining
@@ -314,7 +317,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             observation.check()
             return cast(dict[str, Any] | None, observation.preflight(lambda: self._request(
                 method, path, body, params=params, allow_retry=allow_retry,
-                _endpoint=_endpoint,
+                _endpoint=_endpoint, _route=_route,
                 request_timeout=min(
                     self._timeout if request_timeout is None else request_timeout,
                     observation.clock.remaining() or .001,
@@ -322,8 +325,8 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             )))
         data = json.dumps(body).encode() if body else None
 
-        def _build_request() -> urllib.request.Request:
-            url = f"{self._base if _endpoint is None else _endpoint}{path}"
+        def _build_request(endpoint: str) -> urllib.request.Request:
+            url = f"{endpoint}{path}"
             if params:
                 pairs = (
                     list(params.items())
@@ -342,33 +345,11 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
                 request.add_header("Content-Type", "application/json")
             return request
 
-        req: urllib.request.Request
-
         def _follow_active_endpoint() -> bool:
-            """Rebuild the request if endpoint discovery reports a new daemon."""
-            nonlocal req
-            if _endpoint is not None or self._reresolve is None:
-                return False
-            self._daemon_proto = None
-            new_base = self._reresolve()
-            if not new_base or new_base.rstrip("/") == self._base:
-                return False
-            self._base = new_base.rstrip("/")
-            req = _build_request()
-            return True
+            return _endpoint is None and self.refresh_endpoint()
 
-        if _endpoint is not None:
-            if not _endpoint:
-                raise BridgeConnectionError(
-                    "No live dynamic agent-bridge endpoint is active in active.json "
-                    "(config.yaml sets port: 0; start it with `agent-bridge service start`)"
-                )
-        elif not self._base and not _follow_active_endpoint():
-            raise BridgeConnectionError(
-                "No live dynamic agent-bridge endpoint is active in active.json "
-                "(config.yaml sets port: 0; start it with `agent-bridge service start`)"
-            )
-        req = _build_request()
+        if not self._base and self._routing_root is None:
+            _follow_active_endpoint()
 
         import time as _time
 
@@ -381,12 +362,20 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         loading = LoadingRetry(self._connect_grace)
         backoff = 0.25
         while True:
-            old_base = self._base
-            revalidate_client_endpoint(self, _endpoint)
-            if self._base != old_base and _endpoint is None:
-                req = _build_request()
             try:
-                with open_response(req, timeout=sock_timeout) as resp:
+                endpoint = revalidate_client_endpoint(self, _endpoint, _route).base_url
+            except BridgeRouteChanged:
+                if not allow_retry or _endpoint is not None or not self._routing_bound:
+                    raise
+                if self._outage_deadline is None:
+                    self._outage_deadline = _time.monotonic() + self._connect_grace
+                if _time.monotonic() + backoff >= self._outage_deadline:
+                    raise
+                _time.sleep(backoff)
+                backoff = min(backoff * 2, 1.0)
+                continue
+            try:
+                with open_response(_build_request(endpoint), timeout=sock_timeout) as resp:
                     self._mark_connected()
                     if resp.status == 204:
                         return None
@@ -487,7 +476,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
                     )
                 # A connection rejection against the remembered endpoint. Before
                 # spending the grace window retrying the SAME port, follow the
-                # listener-verified routing table. Re-resolve after every
+                # published routing table. Re-resolve after every
                 # failed attempt because a cutover may publish only after an
                 # earlier retry; the deadline still bounds a genuinely-down
                 # service.
@@ -540,13 +529,10 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         """Stream SSE through the selected parser (the legacy parser by default)."""
         from .routing_state import revalidate_client_endpoint
 
-        revalidate_client_endpoint(self, None)
-        if not self._base and not self.refresh_endpoint():
-            raise BridgeConnectionError(
-                "No live dynamic agent-bridge endpoint is active in active.json "
-                "(config.yaml sets port: 0; start it with `agent-bridge service start`)"
-            )
-        url = f"{self._base}{path}"
+        if not self._base and self._routing_root is None:
+            self.refresh_endpoint()
+        endpoint = revalidate_client_endpoint(self, None).base_url
+        url = f"{endpoint}{path}"
         if params:
             qs = "&".join(f"{k}={v}" for k, v in params.items() if v is not None)
             if qs:
@@ -923,7 +909,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
                 "interruption. Update the agent-bridge runtime before running "
                 "this fault scenario.",
             )
-        return self._request(
+        return request_after_protocol_check(self, RELAY_INTERRUPT_PROTOCOL_VERSION)(
             "POST",
             f"/api/v1/sessions/{session_id}/parity/interrupt-relays",
             params={"timeout": str(timeout)},
@@ -946,7 +932,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
                 "container recreation. Update the runtime before running "
                 "this fault scenario.",
             )
-        return self._request(
+        return request_after_protocol_check(self, CONTAINER_RECREATE_PROTOCOL_VERSION)(
             "POST",
             f"/api/v1/sessions/{session_id}/parity/recreate-container",
             params={"timeout": str(timeout)},
@@ -994,6 +980,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         params = {}
         if reclaim:
             params["reclaim"] = "true"
+        floor = WORKTREE_NATIVE_RESUME_PROTOCOL_VERSION
         if strict:
             from .protocol import STRICT_RESUME_PROTOCOL_VERSION
 
@@ -1006,8 +993,9 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
                     "non-strictly",
                 )
             params["strict"] = "true"
+            floor = max(floor, STRICT_RESUME_PROTOCOL_VERSION)
         return (
-            self._request(
+            request_after_protocol_check(self, floor)(
                 "POST",
                 f"/api/v1/worktrees/{worktree_id}/resume/{mode}",
                 params=params or None,
@@ -1042,21 +1030,18 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         unless the session is idle or stopped with no queued prompts. It
         requires a daemon that advertises the conditional-idle-end protocol.
         """
+        request = self._request
         if if_idle:
             from .protocol import CONDITIONAL_IDLE_END_PROTOCOL_VERSION
 
-            if not self.daemon_supports(CONDITIONAL_IDLE_END_PROTOCOL_VERSION):
+            if self._reresolve is None and not self.daemon_supports(CONDITIONAL_IDLE_END_PROTOCOL_VERSION):
                 raise BridgeClientError(
-                    426,
-                    "Conditional idle end requires agent-bridge HTTP protocol "
+                    426, "Conditional idle end requires agent-bridge HTTP protocol "
                     f"{CONDITIONAL_IDLE_END_PROTOCOL_VERSION} or newer.",
                 )
-        params: dict[str, str] = {}
-        if force:
-            params["force"] = "true"
-        if if_idle:
-            params["if_idle"] = "true"
-        self._request("DELETE", f"/api/v1/sessions/{session_id}", params=params or None, request_timeout=max(self._timeout, 180))
+            request = protocol_floored_request(self, CONDITIONAL_IDLE_END_PROTOCOL_VERSION)
+        params = {name: "true" for name, enabled in (("force", force), ("if_idle", if_idle)) if enabled}
+        request("DELETE", f"/api/v1/sessions/{session_id}", params=params or None, request_timeout=max(self._timeout, 180))
 
     def handoff_session(
         self, session_id: str, *, reason: str | None = None, seed: bool = True
@@ -1289,8 +1274,10 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         timeout: float = 120.0,
     ) -> dict[str, Any]:
         """Create and seed a new hosting-Bridge session through the carrier."""
+        from .protocol import REMOTE_COMMANDS_PROTOCOL_VERSION
+
         self._require_remote_commands()
-        return self._request(
+        return request_after_protocol_check(self, REMOTE_COMMANDS_PROTOCOL_VERSION)(
             "POST",
             self._remote_path(host, "/sessions"),
             {
@@ -1312,8 +1299,10 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         timeout: float = 20.0,
     ) -> None:
         """Stop a hosting-Bridge session through the shared carrier."""
+        from .protocol import REMOTE_COMMANDS_PROTOCOL_VERSION
+
         self._require_remote_commands()
-        self._request(
+        request_after_protocol_check(self, REMOTE_COMMANDS_PROTOCOL_VERSION)(
             "POST",
             self._remote_path(
                 host,
@@ -1339,8 +1328,10 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         timeout: float = 20.0,
     ) -> None:
         """End a hosting-Bridge session through the shared carrier."""
+        from .protocol import REMOTE_COMMANDS_PROTOCOL_VERSION
+
         self._require_remote_commands()
-        self._request(
+        request_after_protocol_check(self, REMOTE_COMMANDS_PROTOCOL_VERSION)(
             "POST",
             self._remote_path(
                 host,
@@ -1381,21 +1372,23 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
                 wait_timeout = validate_live_reply_timeout(wait_timeout)
             except ValueError as exc:
                 raise BridgeClientError(422, f"wait_timeout {exc}") from exc
-        self._require_remote_commands()
         from .live_peer_address import peer_operation_timeout
-        from .protocol import QUALIFIED_LIVE_PEER_PROTOCOL_VERSION
+        from .protocol import QUALIFIED_LIVE_PEER_PROTOCOL_VERSION, REMOTE_COMMANDS_PROTOCOL_VERSION
+
+        self._require_remote_commands()
         timeout = peer_operation_timeout(timeout, wait=wait, wait_timeout=wait_timeout)
-        request = self._request
+        floor = REMOTE_COMMANDS_PROTOCOL_VERSION
         if wait:
-            from .client_protocol_floor import protocol_floored_request
             from .protocol import LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION
 
             self._require_live_message_receipts()
-            request = protocol_floored_request(self, LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION)
+            floor = max(floor, LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION)
         if (qualified_peer or reply_to is not None or wait):
             if not self.daemon_supports(QUALIFIED_LIVE_PEER_PROTOCOL_VERSION):
                 raise BridgeClientError(426, f"remote peer replies require HTTP protocol {QUALIFIED_LIVE_PEER_PROTOCOL_VERSION}")
-        return request(
+            floor = max(floor, QUALIFIED_LIVE_PEER_PROTOCOL_VERSION)
+        request_for = protocol_floored_request if wait else request_after_protocol_check
+        return request_for(self, floor)(
             "POST",
             self._remote_path(
                 host,

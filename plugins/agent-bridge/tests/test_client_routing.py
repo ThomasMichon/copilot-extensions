@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import io
+import json
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +12,7 @@ import pytest
 import yaml
 from zdd import routing
 
-from agent_bridge.client import BridgeClient
+from agent_bridge.client import BridgeClient, BridgeClientError, BridgeConnectionError
 
 
 @pytest.fixture
@@ -38,10 +41,6 @@ def test_prefers_routing_table_over_config(cfg_dir: Path, monkeypatch: pytest.Mo
 
 
 def test_retired_storage_route_blocks_static_fallback_and_cached_client(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import io
-
-    from agent_bridge.client import BridgeConnectionError
-
     monkeypatch.setattr(routing, "_listening", lambda *_args, **_kwargs: True)
     old, _ = routing.publish_active_with_previous_guarded(
         cfg_dir, bind="127.0.0.1", port=9281, pid=101, attest_storage=lambda _: "a" * 64,
@@ -57,9 +56,9 @@ def test_retired_storage_route_blocks_static_fallback_and_cached_client(cfg_dir:
     monkeypatch.setattr("agent_bridge.client_read_budget.open_response", lambda *_a, **_k: pytest.fail("HTTP request opened"))
     monkeypatch.setattr("urllib.request.urlopen", lambda *_a, **_k: pytest.fail("SSE request opened"))
     with pytest.raises(BridgeConnectionError, match="No current agent-bridge endpoint"):
-        cached._request("GET", "/health")
+        cached._request("GET", "/health", allow_retry=False)
     with pytest.raises(BridgeConnectionError):
-        new._request("GET", "/health")
+        new._request("GET", "/health", allow_retry=False)
     with pytest.raises(BridgeConnectionError):
         cached_stream._stream_sse("/api/v1/sessions/example/events")
     successor = routing.publish_active(cfg_dir, bind="127.0.0.1", port=9282, pid=202)
@@ -128,7 +127,15 @@ def test_restart_worktree_force_query_param(cfg_dir: Path, monkeypatch: pytest.M
     def _record(method: str, path: str, **kw: Any) -> None:
         calls.append((method, path, kw))
 
-    monkeypatch.setattr(client, "_request", _record)
+    def request(method: str, path: str, **kw: Any) -> Any:
+        if path == "/health":
+            return {"protocol_version": 16, "min_protocol_version": 1}
+        kw.pop("_endpoint", None)
+        kw.pop("_route", None)
+        kw.pop("allow_retry", None)
+        return _record(method, path, **kw)
+
+    monkeypatch.setattr(client, "_request", request)
     monkeypatch.setattr(client, "daemon_supports", lambda min_version: True)
     client.restart_worktree("wt-1")
     client.restart_worktree("wt-2", force=True)
@@ -182,13 +189,128 @@ def test_explicit_base_url_env_wins(cfg_dir: Path, monkeypatch: pytest.MonkeyPat
     assert client._base == "http://127.0.0.1:9299"
 
 
-def test_stale_table_falls_back_to_config(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Active points at a dead port (no listener, no pid) -> resolver returns
-    # None -> client uses config fallback.
-    monkeypatch.setattr(routing, "_listening", lambda *a, **k: False)
-    routing.publish_active(cfg_dir, bind="127.0.0.1", port=9290)
+def test_unreachable_active_never_dials_previous(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    routing.publish_active(cfg_dir, bind="127.0.0.1", port=9281)
+    active = routing.publish_active(cfg_dir, bind="127.0.0.1", port=9290, demote_existing=True)
+    monkeypatch.setattr(routing, "_listening", lambda *_a, **_kw: pytest.fail("unexpected TCP probe"))
     client = BridgeClient.from_config()
-    assert client._base == "http://127.0.0.1:9281"
+
+    def refused(request: Any, **_kwargs: Any) -> Any:
+        assert request.full_url.startswith(active.base_url + "/")
+        raise urllib.error.URLError(ConnectionRefusedError())
+
+    monkeypatch.setattr("agent_bridge.client_read_budget.open_response", refused)
+    monkeypatch.setattr("urllib.request.urlopen", refused)
+    with pytest.raises(BridgeConnectionError, match="Cannot connect"):
+        client._request("GET", "/health", allow_retry=False)
+    with pytest.raises(BridgeConnectionError, match="Cannot connect"):
+        client._stream_sse("/events")
+
+
+def test_legacy_forward_is_dialed_without_a_tcp_probe(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    routing.routing_table_path(cfg_dir).write_text('{"active":{"port":9290}}', encoding="utf-8")
+    monkeypatch.setattr("socket.create_connection", lambda *_a, **_kw: pytest.fail("unexpected TCP probe"))
+    client = BridgeClient.from_config()
+    assert client._base == client._forwarded_endpoint == "http://127.0.0.1:9290"
+
+
+def test_restart_gap_retries_route_only_for_unpinned_requests(
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old = routing.publish_active(cfg_dir, bind="127.0.0.1", port=9281, pid=101)
+    client = BridgeClient.from_config()
+    assert routing.clear_if_owner(cfg_dir, 101)
+    fresh = BridgeClient.from_config()
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def publish_after_wait(delay: float) -> None:
+        sleeps.append(delay)
+        routing.publish_active(cfg_dir, bind="127.0.0.1", port=9282, pid=202)
+
+    def observe(request: Any, **_kwargs: Any) -> Any:
+        calls.append(request.full_url)
+        return _Response(b'{"ready":true}')
+
+    monkeypatch.setattr("agent_bridge.client_read_budget.open_response", observe)
+    monkeypatch.setattr("time.sleep", publish_after_wait)
+    with pytest.raises(BridgeConnectionError, match="No current"):
+        client._request("GET", "/health", _endpoint=old.base_url)
+    with pytest.raises(BridgeConnectionError, match="No current"):
+        fresh._request("GET", "/health", allow_retry=False)
+    assert not calls and not sleeps
+    assert client._request("GET", "/health") == {"ready": True}
+    assert calls == ["http://127.0.0.1:9282/health"] and len(sleeps) == 1
+
+
+@pytest.mark.parametrize("grace", [0.0, 0.6])
+def test_missing_publication_never_sleeps_past_connection_grace(
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch, grace: float,
+) -> None:
+    routing.publish_active(cfg_dir, bind="127.0.0.1", port=9281, pid=101)
+    client = BridgeClient.from_config()
+    assert routing.clear_if_owner(cfg_dir, 101)
+    client._connect_grace = grace
+    waits: list[float] = []
+    monkeypatch.setattr("time.monotonic", lambda: sum(waits))
+    monkeypatch.setattr("time.sleep", waits.append)
+    monkeypatch.setattr("agent_bridge.client_read_budget.open_response", lambda *_a, **_kw: pytest.fail("HTTP opened"))
+    with pytest.raises(BridgeConnectionError, match="No current"):
+        client._request("GET", "/health")
+    assert waits == ([0.25] if grace else [])
+
+
+class _Response(io.BytesIO):
+    status = 200
+
+
+@pytest.mark.parametrize("port", [9281, 9282])
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("release", [False, True])
+def test_guarded_delete_renegotiates_after_active_generation_changes(
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch, port: int, compatible: bool, release: bool,
+) -> None:
+    from agent_bridge.protocol import (
+        CLI_MODE_UNCLAIMED_RELEASE_PROTOCOL_VERSION,
+        CONDITIONAL_IDLE_END_PROTOCOL_VERSION,
+    )
+
+    floor = CLI_MODE_UNCLAIMED_RELEASE_PROTOCOL_VERSION if release else CONDITIONAL_IDLE_END_PROTOCOL_VERSION
+    old = routing.publish_active(cfg_dir, bind="127.0.0.1", port=9281)
+    client = BridgeClient.from_config()
+    client._daemon_proto = (floor, 1)
+    successor_url = f"http://127.0.0.1:{port}"
+    calls: list[tuple[str, str]] = []
+
+    def observe(request: Any, **_kwargs: Any) -> Any:
+        calls.append((request.method, request.full_url))
+        if request.method == "DELETE":
+            return _Response(b'{"removed":1}')
+        if len(calls) == 1:
+            new = routing.publish_active(cfg_dir, bind="127.0.0.1", port=port)
+            assert new.generation != old.generation
+        version = floor if len(calls) == 1 or compatible else floor - 1
+        return _Response(json.dumps({"protocol_version": version, "min_protocol_version": 1}).encode())
+
+    def delete() -> None:
+        if release:
+            assert client.release_cli_mode_reservation("example", unclaimed_only=True) == 1
+        else:
+            client.end_session("example", if_idle=True)
+
+    monkeypatch.setattr("agent_bridge.client_read_budget.open_response", observe)
+    monkeypatch.setattr("agent_bridge.client_read_budget.pause", lambda _: None)
+    expected = [("GET", old.base_url + "/health"), ("GET", successor_url + "/health")]
+    if compatible:
+        delete()
+        path = ("/api/v1/live-sessions/cli-mode-reservations/example?unclaimed_only=true"
+                if release else "/api/v1/sessions/example?if_idle=true")
+        expected.append(("DELETE", successor_url + path))
+    else:
+        with pytest.raises(BridgeClientError) as refused:
+            delete()
+        assert refused.value.status == 426
+    assert calls == expected
 
 
 def test_list_agents_preserves_topology_diagnostics(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
