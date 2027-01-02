@@ -185,6 +185,31 @@ protocol. This check neither performs nor authorizes that operation. It never
 invokes the scheduler, ordinary startup, the legacy cold retirement path, or
 an authentication prompt. The normal service management path is unchanged.
 
+### Capable-peer prepare and commit (source contract)
+
+The internal `service_cooperative_transfer` contract is for a native owner
+that already controls the Vault runtime selection, route, and credential-work
+lease. A prepared candidate proves its primary cache context over an
+OS-authenticated private channel pinned to the exact selected process and
+endpoint. Preparation does not hand over the lease, publish discovery, retire
+the predecessor, or move credentials. A missing or incompatible legacy
+peer cannot participate.
+
+An explicit commit rechecks both peers and selection under the native
+owner's fence, keeps both generations non-admitting during writer transfer,
+and verifies that the prepared successor holds the only writer before
+publication and serving admission. Before publication, abort recovery
+requires positive incumbent route, writer and admission readback. A lost
+publication receipt is unconfirmed: the transaction cannot be replayed and
+does not try to reverse possibly landed effects. There is no cold fallback.
+
+The disposable fixtures exercise the native private IPC and shared exclusive
+lease on temporary inputs. No CLI, launcher, installer, or scheduler constructs
+this transaction. A production adopter still needs the native-owner adapter
+for an independently verified Console candidate, explicit consent, and
+durable settlement after an interrupted commit, followed by isolated native
+integration qualification.
+
 Prior generation observers send ordinary pings without the hint or a vault
 context. Those pings use the resident's default database selected at service
 initialization, not another configuration-owner lookup. Local public clients

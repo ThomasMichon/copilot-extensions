@@ -1,0 +1,9 @@
+{
+  "comment": "Qualify a guarded cooperative Vault prepare and commit contract for capable native peers",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}
