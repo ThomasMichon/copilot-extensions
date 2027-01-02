@@ -59,6 +59,18 @@ class FixtureOwner:
         assert self.route.read_text(encoding="ascii") == self.observed.route.to_spec()
         return self.observed
 
+    def authorize(
+        self,
+        incumbent: transfer.Observation,
+        successor: transfer.Candidate,
+        deadline: Deadline,
+    ) -> bool:
+        assert self.locked
+        deadline.remaining()
+        return (
+            self.fail != "no_consent" and incumbent == self.original and successor == self.incoming
+        )
+
     def transfer_writer(self, deadline: Deadline) -> bool:
         assert self.locked
         deadline.remaining()
@@ -68,10 +80,24 @@ class FixtureOwner:
             self.incoming_lease.acquire(expected_file_identity=self.identity)
         self.incumbent_lease.release()
         self.incoming_lease.acquire(expected_file_identity=self.identity)
-        self.observed = replace(self.observed, writer=self.incoming.peer, admitted=None)
+        admitted = self.original.writer if self.fail == "contradictory" else None
+        self.observed = replace(self.observed, writer=self.incoming.peer, admitted=admitted)
         return self.fail not in {"transfer", "rollback_unknown"}
 
-    def publish(self, deadline: Deadline) -> bool:
+    def read_primary(
+        self,
+        candidate: transfer.Candidate,
+        deadline: Deadline,
+    ) -> transfer.PrimaryRead | None:
+        assert self.locked and self.observed.admitted is None
+        deadline.remaining()
+        assert self.incoming_lease.held_file_identity() == self.identity
+        self.trace.append("read-primary")
+        if self.fail == "foreign_read":
+            candidate = replace(candidate, cache_scope=("another", "cache"))
+        return transfer.PrimaryRead(candidate, self.fail != "missing_primary", True)
+
+    def publish_route(self, deadline: Deadline) -> bool:
         assert self.locked
         deadline.remaining()
         self.trace.append("publish")
@@ -81,9 +107,17 @@ class FixtureOwner:
         self.observed = replace(
             self.observed,
             route=self.incoming.endpoint,
-            admitted=self.incoming.peer,
+            admitted=self.incoming.peer if self.fail == "early_admit" else None,
         )
         return self.fail != "publication_receipt"
+
+    def open_admission(self, deadline: Deadline) -> bool:
+        assert self.locked
+        deadline.remaining()
+        assert self.observed.route == self.incoming.endpoint and self.observed.admitted is None
+        self.trace.append("admit")
+        self.observed = replace(self.observed, admitted=self.incoming.peer)
+        return True
 
     def restore_incumbent(self, deadline: Deadline) -> bool:
         assert self.locked
@@ -128,6 +162,7 @@ def native_channel(
             return connect_unix(address_path, peer, deadline)
 
     with closing(listener), ThreadPoolExecutor(max_workers=1) as worker:
+
         def accept() -> GuardedChannel:
             return listener.accept(deadline, expected=peer)
 
@@ -140,16 +175,24 @@ def native_channel(
 @pytest.mark.parametrize(
     ("case", "expected", "operations"),
     [
-        ("ready", "committed", ["transfer", "publish"]),
+        ("ready", "committed", ["transfer", "read-primary", "publish", "admit"]),
         ("legacy", "refused", []),
         ("unreadable", "refused", []),
+        ("empty", "refused", []),
+        ("wrong_slot", "refused", []),
+        ("wrong_endpoint", "refused", []),
+        ("wrong_cache", "refused", []),
         ("expired", "refused", []),
         ("abort", "refused", []),
         ("no_consent", "refused", []),
         ("changed_selection", "refused", []),
         ("transfer", "aborted", ["transfer", "restore"]),
         ("rollback_unknown", "unconfirmed", ["transfer", "restore"]),
-        ("publication_receipt", "unconfirmed", ["transfer", "publish"]),
+        ("contradictory", "unconfirmed", ["transfer"]),
+        ("missing_primary", "aborted", ["transfer", "read-primary", "restore"]),
+        ("foreign_read", "aborted", ["transfer", "read-primary", "restore"]),
+        ("early_admit", "unconfirmed", ["transfer", "read-primary", "publish"]),
+        ("publication_receipt", "unconfirmed", ["transfer", "read-primary", "publish"]),
     ],
 )
 def test_private_prepare_to_commit(
@@ -178,6 +221,8 @@ def test_private_prepare_to_commit(
         "new-generation",
         "selection-revision",
         context,
+        ("device", "inode"),
+        ("configured", "selected"),
     )
     initial = transfer.Observation(original_endpoint, incumbent, incumbent, candidate.selection)
     owner = FixtureOwner(root, initial, candidate)
@@ -190,10 +235,23 @@ def test_private_prepare_to_commit(
         return {
             "state": "verified",
             "context": context,
-            "primary_at_start": "unreadable" if case == "unreadable" else "readable",
+            "primary_at_start": case if case in ("empty", "unreadable") else "readable",
         }
 
     monkeypatch.setattr(serving_context, "verify", primary)
+    monkeypatch.setattr(
+        transfer,
+        "_slot_evidence",
+        lambda: (
+            candidate.generation,
+            ("old", "inode") if case == "wrong_slot" else candidate.slot_identity,
+        ),
+    )
+    monkeypatch.setattr(
+        transfer,
+        "_cache_scope",
+        lambda: ("different", "cache") if case == "wrong_cache" else candidate.cache_scope,
+    )
 
     def attest(channel: GuardedChannel) -> None:
         with closing(channel):
@@ -202,6 +260,10 @@ def test_private_prepare_to_commit(
                 deadline,
                 expected_owner=server,
                 candidate=candidate,
+                observe_endpoint=lambda: (
+                    original_endpoint if case == "wrong_endpoint" else candidate.endpoint
+                ),
+                observe_selection=lambda: candidate.selection,
             )
 
     try:
@@ -212,7 +274,14 @@ def test_private_prepare_to_commit(
         with native_channel(root, server, deadline) as (client, remote):
             with ThreadPoolExecutor(max_workers=1) as worker:
                 worker.submit(attest, remote)
-                assert transaction.stage(client) is (case != "unreadable")
+                staged = case not in {
+                    "unreadable",
+                    "empty",
+                    "wrong_slot",
+                    "wrong_endpoint",
+                    "wrong_cache",
+                }
+                assert transaction.stage(client) is staged
         assert owner.trace == []
         assert owner.observe() == initial
         assert owner.incumbent_lease.held_file_identity() == owner.identity
@@ -223,16 +292,18 @@ def test_private_prepare_to_commit(
         with native_channel(root, server, deadline) as (client, remote):
             if case == "expired":
                 cancelled.set()
-            if expected == "refused":
-                assert transaction.commit(client, consented=case != "no_consent") == expected
+            if expected == "refused" and case != "no_consent":
+                assert transaction.commit(client) == expected
             else:
                 with ThreadPoolExecutor(max_workers=1) as worker:
                     worker.submit(attest, remote)
-                    assert transaction.commit(client, consented=True) == expected
-            assert transaction.commit(client, consented=True) == "refused"
+                    assert transaction.commit(client) == expected
+            assert transaction.commit(client) == "refused"
         assert owner.trace == operations
         assert owner.observe().route == (
-            candidate.endpoint if case in {"ready", "publication_receipt"} else original_endpoint
+            candidate.endpoint
+            if case in {"ready", "early_admit", "publication_receipt"}
+            else original_endpoint
         )
     finally:
         owner.incoming_lease.release()

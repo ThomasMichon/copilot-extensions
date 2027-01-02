@@ -189,17 +189,21 @@ an authentication prompt. The normal service management path is unchanged.
 
 The internal `service_cooperative_transfer` contract is for a native owner
 that already controls the Vault runtime selection, route, and credential-work
-lease. A prepared candidate proves its primary cache context over an
-OS-authenticated private channel pinned to the exact selected process and
-endpoint. Preparation does not hand over the lease, publish discovery, retire
+lease. A prepared candidate proves a readable primary over an
+OS-authenticated private channel, rechecking its actual installed slot,
+endpoint, configuration selection and primary cache scope against the offer.
+Preparation does not hand over the lease, publish discovery, retire
 the predecessor, or move credentials. A missing or incompatible legacy
 peer cannot participate.
 
-An explicit commit rechecks both peers and selection under the native
-owner's fence, keeps both generations non-admitting during writer transfer,
-and verifies that the prepared successor holds the only writer before
-publication and serving admission. Before publication, abort recovery
-requires positive incumbent route, writer and admission readback. A lost
+An explicit commit rechecks both peers, selection and the owner's
+pair-scoped consent inside the native fence. Both generations stay
+non-admitting during writer transfer. The sole incoming writer must supply
+an independently verified successful read of the required primary cache
+targets without prompting before the route can change. Incoming admission
+opens separately, after positive route readback while both peers are still
+non-admitting. Before publication, abort recovery requires unambiguous
+custody and positive incumbent route, writer and admission readback. A lost
 publication receipt is unconfirmed: the transaction cannot be replayed and
 does not try to reverse possibly landed effects. There is no cold fallback.
 
