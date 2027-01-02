@@ -1,0 +1,9 @@
+{
+  "comment": "Handle extended Windows paths when validating the runtime checkout and running verified PowerShell setup scripts.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

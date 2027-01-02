@@ -559,6 +559,20 @@ def test_unterminated_child_output_does_not_consume_failure_summary(
     assert output.err == "detail\n"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell -File path handling")
+def test_extended_install_root_runs_slot_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = application_set(tmp_path, [("example", "2.0", [])])
+    log = tmp_path / "setup-events"
+    monkeypatch.setenv("FOOTPRINT_TEST_LOG", str(log))
+    root = Path("\\\\?\\" + str(tmp_path.resolve()).removeprefix("\\\\?\\")) / "installed"
+    planned = footprints.plan(source, root)
+    assert str(planned[0].slot).startswith("\\\\?\\")
+    footprints.install(planned, stage=False, deadline=time.monotonic() + 30)
+    assert log.read_text(encoding="utf-8").splitlines() == ["example:stage", "example:activate"]
+
+
 def test_repeated_staging_preserves_active_selection_and_disposable_slot_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
