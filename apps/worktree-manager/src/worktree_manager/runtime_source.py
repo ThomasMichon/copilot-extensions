@@ -22,6 +22,7 @@ from pathlib import Path
 
 from agent_procutil import no_window_kwargs
 from agent_procutil._daemon_instance_owner import PrivateTemporaryDirectory
+from ._windows_paths import strip_extended_path
 from .git_routing import checkout_environment
 
 from .runtime_source_config import RuntimeSource
@@ -192,7 +193,8 @@ def _validate(
         raise SourceAcquisitionError("Runtime source checkout has no valid Manager ownership") from error
     if actual != owner:
         raise SourceAcquisitionError("Runtime source checkout belongs to a different selection owner")
-    if Path(git_command(checkout, "rev-parse", "--show-toplevel")).resolve() != checkout.resolve():
+    toplevel = Path(git_command(checkout, "rev-parse", "--show-toplevel"))
+    if strip_extended_path(toplevel.resolve()) != strip_extended_path(checkout.resolve()):
         raise SourceAcquisitionError("Runtime source checkout is not the exact standalone root")
     if git_command(checkout, "config", "--local", "--get-all", "remote.origin.url") != owner["repo"]:
         raise SourceAcquisitionError("Runtime source origin differs from the configured repository")
