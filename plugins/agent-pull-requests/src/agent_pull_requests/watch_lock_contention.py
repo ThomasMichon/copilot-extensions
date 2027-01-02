@@ -30,15 +30,6 @@ class ObservationLocked(OperationLockedError):
         super().__init__(stage.value)
 
 
-def attributed(stage: Stage, operation: Callable[[], _T]) -> _T:
-    try:
-        return operation()
-    except ObservationLocked:
-        raise
-    except OperationLockedError:
-        raise ObservationLocked(stage) from None
-
-
 def retry_attributed(
     stage: Stage, operation: Callable[[], _T], check: Callable[[], None], *, deadline: float,
 ) -> _T:

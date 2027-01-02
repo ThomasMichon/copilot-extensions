@@ -43,9 +43,13 @@ def test_real_contention_reports_replay_sweep_and_recovers(
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("operation", ["sweep_timeouts", "observation_targets"])
+@pytest.mark.parametrize(
+    ("operation", "busy_attempt"),
+    [("sweep_timeouts", 1), ("observation_targets", 1), ("sweep_timeouts", 2)],
+    ids=["initial-sweep", "target-lookup", "empty-pending-sweep"],
+)
 def test_transient_preflight_contention_completes_the_same_cycle(
-    store: ReplayStore, monkeypatch: pytest.MonkeyPatch, operation: str,
+    store: ReplayStore, monkeypatch: pytest.MonkeyPatch, operation: str, busy_attempt: int,
 ) -> None:
     expires_at = int(time.time()) + 5
     store.execute(SCOPE, "register", {
@@ -57,7 +61,8 @@ def test_transient_preflight_contention_completes_the_same_cycle(
     def once_contended(*, expires_at: int, checkpoint: Callable[[], None] | None = None) -> object:
         nonlocal attempts
         attempts += 1
-        if attempts == 1:
+        if attempts == busy_attempt:
+            assert reads == 0
             with OperationLock(store.root / "watch-replay.lock"):
                 return original(expires_at=expires_at, checkpoint=checkpoint)
         return original(expires_at=expires_at, checkpoint=checkpoint)
@@ -71,7 +76,7 @@ def test_transient_preflight_contention_completes_the_same_cycle(
     monkeypatch.setattr(watch_observer, "fetch_snapshot", fetch)
     result = service(store).observer.cycle(expires_at=expires_at)
     assert result == {"status": "observed", "observed": 1, "unavailable": 0, "unbound": 0}
-    assert attempts >= 2 and reads == 1
+    assert attempts > busy_attempt and reads == 1
 
 
 @pytest.mark.parametrize("already_attributed", [False, True])

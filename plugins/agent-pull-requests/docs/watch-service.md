@@ -66,10 +66,10 @@ One owned observation task invokes the existing finite `ReplayObserver.cycle`
 at the configured positive interval (default five seconds). Native reads remain
 outside disk custody. Exact account/repository/PR groups share reads; subscribers
 do not create additional loops. Provider unavailability preserves accepted
-identities and deadlines. Before native reads, the initial replay timeout sweep
-and target lookup can each retry a contended local lock for up to 250 ms, within
-the current cycle's authority. Persistent contention reports not-ready and
-retries at the configured cadence, not a second scheduler. The warning
+identities and deadlines. The initial replay target lookup and replay timeout
+sweeps with no native reads in flight can each retry a contended local lock for
+up to 250 ms, within the current cycle's authority. Persistent contention
+reports not-ready and retries at the configured cadence, not a second scheduler. The warning
 `outcome=lock-contention` adds a fixed `lock_stage` label such as `replay-sweep`
 or `inventory-publication`, or `unknown` when the stage is not attributed.
 It does not identify a lock holder or log exception text. Corrupt state, uncertain

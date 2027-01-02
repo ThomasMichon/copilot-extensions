@@ -11,7 +11,7 @@ from types import MappingProxyType
 
 from .observation_binding import NativeObservationBinding as NativeObservationBinding
 from .watch_contract import PRSnapshot
-from .watch_lock_contention import REPLAY_PREFLIGHT_RETRY_SECONDS, Stage, attributed, retry_attributed
+from .watch_lock_contention import REPLAY_PREFLIGHT_RETRY_SECONDS, Stage, retry_attributed
 from .watch_provider import fetch_snapshot
 from .watch_replay import ObservationTarget, ReplayEventTooLarge
 from .watch_replay_store import ReplayStore
@@ -862,8 +862,8 @@ class ReplayObserver:
                 self.store.check_current(expires_at, checkpoint)
                 now_mono = time.monotonic()
                 if now_mono >= next_sweep:
-                    result = (self._disk_call(Stage.REPLAY_SWEEP, sweep, **authority)
-                              if pending else attributed(Stage.REPLAY_SWEEP, sweep))
+                    result = self._disk_call(Stage.REPLAY_SWEEP, sweep, **authority,
+                                             retry_budget=float("inf") if pending else REPLAY_PREFLIGHT_RETRY_SECONDS)
                     if result["status"] == "uncertain":
                         return result
                     next_sweep = now_mono + 0.5
