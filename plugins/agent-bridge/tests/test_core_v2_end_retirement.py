@@ -943,6 +943,89 @@ async def test_cancellation_keeps_final_delete_owned_through_commit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_turn", [False, True])
+async def test_unrelated_turn_settles_after_an_admitted_retirement_write(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_turn: bool,
+) -> None:
+    from agent_bridge.core_v2 import end_retirement_worker
+    from agent_bridge.core_v2.end_retirement import commit_end_retirement
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    loop = asyncio.get_running_loop()
+    turn_running, finish_turn, settling, retiring = (
+        asyncio.Event(), asyncio.Event(), asyncio.Event(), asyncio.Event(),
+    )
+    release = threading.Event()
+    sid, other = "retirement-writer", "concurrent-turn"
+    ending: asyncio.Task[Any] | None = None
+    turning: asyncio.Task[dict[str, Any]] | None = None
+    settle = facade._settle_turn
+
+    async def delayed_turn(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        turn_running.set()
+        await finish_turn.wait()
+        return {"stop_reason": "end_turn", "text": "retained result"}
+
+    async def observe_settlement(*args: Any, **kwargs: Any) -> None:
+        if args[0] == other:
+            settling.set()
+        await settle(*args, **kwargs)
+
+    def held_retirement(*args: Any, admit: Callable[[], None], **kwargs: Any) -> None:
+        def held() -> None:
+            admit()
+            loop.call_soon_threadsafe(retiring.set)
+            if not release.wait(3):
+                raise TimeoutError("fixture failed to release the registry writer")
+
+        commit_end_retirement(*args, admit=held, **kwargs)
+
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        other_dir = tmp_path / "concurrent"
+        other_dir.mkdir()
+        await facade.start_session(session_id=other, cwd=str(other_dir))
+        actor = facade.engine.get_actor(other)
+        assert actor is not None and actor.driver is not None
+        monkeypatch.setattr(actor.driver, "run_turn", delayed_turn)
+        monkeypatch.setattr(facade, "_settle_turn", observe_settlement)
+        monkeypatch.setattr(end_retirement_worker, "commit_end_retirement", held_retirement)
+        turn_index = await facade.submit_prompt(other, "finish during the registry write")
+        turning = facade._turn_tasks[other]
+        await asyncio.wait_for(turn_running.wait(), 2)
+        assert facade._registry.list_turns_by_status(other, "dispatched")
+        ending = asyncio.create_task(facade.end_session(sid, force=True))
+        await asyncio.wait_for(retiring.wait(), 2)
+
+        finish_turn.set()
+        await asyncio.wait_for(settling.wait(), 1)
+        if cancel_turn:
+            turning.cancel()
+        await asyncio.sleep(0)
+        assert not turning.done() and not ending.done()
+        assert facade._registry.list_turns_by_status(other, "dispatched")
+        release.set()
+        await asyncio.wait_for(ending, 2)
+        if cancel_turn:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(turning, 2)
+        else:
+            assert (await asyncio.wait_for(turning, 2))["text"] == "retained result"
+        completed, = facade._registry.list_turns_by_status(other, "completed")
+        assert completed["turn_index"] == turn_index
+        assert not facade._registry.list_turns_by_status(other, "dispatched")
+        assert (db.get_turn(other, turn_index) or {})["response_text"] == "retained result"
+    finally:
+        finish_turn.set()
+        release.set()
+        await asyncio.gather(*(task for task in (ending, turning) if task is not None), return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["fence", "tombstone"])
 async def test_session_route_stays_responsive_during_final_registry_write(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],

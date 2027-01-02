@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -35,6 +36,38 @@ class _TurnHandle:
 class _FacadePromptsMixin:
     """Turn admission, background execution, and durable pending-prompt draining."""
 
+    async def _settle_turn(
+        self, session_id: str, turn_index: int, status: str, finish: Callable[[], None],
+    ) -> None:
+        from agent_bridge.committed_cleanup import run_held
+        from agent_bridge.session_host.index_writer import held_wait
+        from .transports import TransportUnavailableError
+
+        registry = cast("CoreV2SessionFacade", self)._registry
+        finalized = False
+
+        async def persist() -> bool:
+            nonlocal finalized
+            async with registry.turn_retirement_gate:
+                if finalized:
+                    return True
+                if registry.get(session_id) is None:
+                    finalized = True
+                    return True
+                outcome, interrupted = await held_wait(lambda: registry.update_turn_status(session_id, turn_index, status))
+                outcome.result()
+                finish()
+                finalized = True
+                if interrupted:
+                    raise asyncio.CancelledError
+                return True
+
+        persisted, interrupted = await run_held(persist, "turn-settlement")
+        if interrupted:
+            raise asyncio.CancelledError
+        if persisted is not True:
+            raise TransportUnavailableError("session-turn-settlement-unconfirmed")
+
     async def _run_turn_background(
         self,
         session_id: str,
@@ -55,11 +88,10 @@ class _FacadePromptsMixin:
             )
 
         if _is_interrupted():
-            facade._registry.update_turn_status(session_id, turn_index, "interrupted")
-            event_log.append(
-                "turn_complete",
-                {"turn_index": turn_index, "stop_reason": "interrupted"},
-            )
+            def finish_interrupted() -> None:
+                event_log.append("turn_complete", {"turn_index": turn_index, "stop_reason": "interrupted"})
+
+            await self._settle_turn(session_id, turn_index, "interrupted", finish_interrupted)
             return {"stop_reason": "interrupted", "turn_index": turn_index}
         start_evt = event_log.append("user_message", {"content": prompt, "turn_index": turn_index})
         facade._record_v2_turn_start(session_id, turn_index, prompt)
@@ -72,9 +104,9 @@ class _FacadePromptsMixin:
 
         def _on_dispatch() -> None:
             nonlocal dispatch_cursor
+            facade._registry.update_turn_status(session_id, turn_index, "dispatched")
             handle.dispatched = True
             dispatch_cursor = event_log.latest_id
-            facade._registry.update_turn_status(session_id, turn_index, "dispatched")
 
         try:
             result = await actor.submit(
@@ -84,93 +116,89 @@ class _FacadePromptsMixin:
                 on_dispatch=_on_dispatch,
             )
         except Exception as exc:
-            facade._registry.update_turn_status(session_id, turn_index, "failed")
-            facade._sync_record(actor.snapshot())
-            event_log.append("turn_error", {"turn_index": turn_index, "error": str(exc)})
-            emitted = event_log.get_events(dispatch_cursor) if handle.dispatched else []
-            if not any(evt.event in ("error", "turn_complete") for evt in emitted):
-                event_log.append(
-                    "error",
-                    {"message": str(exc), "turn_index": turn_index},
+            error = str(exc)
+
+            def finish_error() -> None:
+                facade._sync_record(actor.snapshot())
+                event_log.append("turn_error", {"turn_index": turn_index, "error": error})
+                emitted = event_log.get_events(dispatch_cursor) if handle.dispatched else []
+                if not any(evt.event in ("error", "turn_complete") for evt in emitted):
+                    event_log.append("error", {"message": error, "turn_index": turn_index})
+                facade._record_v2_turn_complete(
+                    session_id,
+                    turn_index,
+                    response_text="".join(
+                        str(evt.data.get("text", "")) for evt in emitted if evt.event == "agent_message"
+                    ),
+                    thought_text="".join(
+                        str(evt.data.get("text", "")) for evt in emitted if evt.event == "agent_thought"
+                    ),
+                    stop_reason=f"error: {error}",
                 )
-            facade._record_v2_turn_complete(
-                session_id,
-                turn_index,
-                response_text="".join(
-                    str(evt.data.get("text", "")) for evt in emitted if evt.event == "agent_message"
-                ),
-                thought_text="".join(
-                    str(evt.data.get("text", "")) for evt in emitted if evt.event == "agent_thought"
-                ),
-                stop_reason=f"error: {exc}",
-            )
-            event_log.append(
-                "session_state_changed",
-                {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
-            )
+                event_log.append(
+                    "session_state_changed",
+                    {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
+                )
+
+            await self._settle_turn(session_id, turn_index, "failed", finish_error)
             raise
         interrupted_turn = isinstance(result, dict) and (
             result.get("stop_reason") == "interrupted"
             or (result.get("stop_reason") == "cancelled" and _is_interrupted())
         )
-        if interrupted_turn:
-            facade._registry.update_turn_status(session_id, turn_index, "interrupted")
-        else:
-            facade._registry.update_turn_status(session_id, turn_index, "completed")
-        acp_sid = result.get("acp_session_id") if isinstance(result, dict) else None
-        facade._sync_record(
-            actor.snapshot(),
-            acp_session_id=acp_sid if isinstance(acp_sid, str) and acp_sid else None,
-        )
-        # Real AcpClient.send_prompt() already emits canonical turn_complete via
-        # _on_acp_event; emit one here only when the driver did not emit one.
-        emitted_during_turn = (
-            [] if (interrupted_turn and not handle.dispatched)
-            else event_log.get_events(dispatch_cursor)
-        )
-        stop_reason = (
-            str(result.get("stop_reason"))
-            if isinstance(result, dict) and result.get("stop_reason")
-            else "end_turn"
-        )
-        if not any(
-            evt.event == "turn_complete" and not evt.data.get("untracked")
-            for evt in emitted_during_turn
-        ):
-            event_log.append(
-                "turn_complete",
-                {"turn_index": turn_index, "stop_reason": stop_reason},
+        def finish_result() -> None:
+            acp_sid = result.get("acp_session_id") if isinstance(result, dict) else None
+            facade._sync_record(
+                actor.snapshot(),
+                acp_session_id=acp_sid if isinstance(acp_sid, str) and acp_sid else None,
             )
-        resp_text = "".join(
-            str(evt.data.get("text", ""))
-            for evt in emitted_during_turn
-            if evt.event == "agent_message"
-        )
-        if not resp_text and isinstance(result, dict) and isinstance(result.get("text"), str):
-            resp_text = str(result["text"])
-        thought_text = "".join(
-            str(evt.data.get("text", ""))
-            for evt in emitted_during_turn
-            if evt.event == "agent_thought"
-        )
-        raw_tool_calls = result.get("tool_calls") if isinstance(result, dict) else None
-        tool_calls = (
-            [dict(tc) for tc in raw_tool_calls if isinstance(tc, dict)]
-            if isinstance(raw_tool_calls, list)
-            else None
-        )
-        facade._record_v2_turn_complete(
-            session_id,
-            turn_index,
-            response_text=resp_text,
-            thought_text=thought_text,
-            stop_reason=stop_reason,
-            tool_calls=tool_calls,
-        )
-        event_log.append(
-            "session_state_changed",
-            {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
-        )
+            # The real ACP client emits turn_complete; synthesize it only for drivers that did not.
+            emitted_during_turn = (
+                [] if (interrupted_turn and not handle.dispatched)
+                else event_log.get_events(dispatch_cursor)
+            )
+            stop_reason = (
+                str(result.get("stop_reason"))
+                if isinstance(result, dict) and result.get("stop_reason")
+                else "end_turn"
+            )
+            if not any(
+                evt.event == "turn_complete" and not evt.data.get("untracked")
+                for evt in emitted_during_turn
+            ):
+                event_log.append("turn_complete", {"turn_index": turn_index, "stop_reason": stop_reason})
+            resp_text = "".join(
+                str(evt.data.get("text", ""))
+                for evt in emitted_during_turn
+                if evt.event == "agent_message"
+            )
+            if not resp_text and isinstance(result, dict) and isinstance(result.get("text"), str):
+                resp_text = str(result["text"])
+            thought_text = "".join(
+                str(evt.data.get("text", ""))
+                for evt in emitted_during_turn
+                if evt.event == "agent_thought"
+            )
+            raw_tool_calls = result.get("tool_calls") if isinstance(result, dict) else None
+            tool_calls = (
+                [dict(tc) for tc in raw_tool_calls if isinstance(tc, dict)]
+                if isinstance(raw_tool_calls, list)
+                else None
+            )
+            facade._record_v2_turn_complete(
+                session_id,
+                turn_index,
+                response_text=resp_text,
+                thought_text=thought_text,
+                stop_reason=stop_reason,
+                tool_calls=tool_calls,
+            )
+            event_log.append(
+                "session_state_changed",
+                {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
+            )
+
+        await self._settle_turn(session_id, turn_index, "interrupted" if interrupted_turn else "completed", finish_result)
         return result
 
     def _wake_queued_sessions(self) -> None:

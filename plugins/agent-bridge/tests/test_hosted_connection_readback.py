@@ -944,6 +944,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             monkeypatch.setattr(facade, "_turn_lock_for", lambda _: asyncio.Lock(), raising=False)
             monkeypatch.setattr(facade, "_registry", SimpleNamespace(
                 _conn=registry._conn, _lock=registry._lock,
+                turn_retirement_gate=registry.turn_retirement_gate,
                 get=registry.get,
                 clear_pending_prompts=lambda _: clear(managed_queue),
                 count_pending_prompts=lambda _: len(managed_queue),

@@ -9,6 +9,7 @@ pending prompts.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -260,6 +261,7 @@ class SessionRegistryStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         identity = ensure_store_identity(self._db_path)
         self._lock = threading.RLock()
+        self.turn_retirement_gate = asyncio.Lock()
         self._retirement_writers = 0
         self._owner_busy_timeout = 5000
         self._conn = sqlite3.connect(

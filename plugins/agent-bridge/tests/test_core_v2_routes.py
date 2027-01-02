@@ -594,11 +594,13 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
         restarted_db = Database(db.db_path)
         try:
             target = SpawnTarget(type="local", cwd=str(tmp_path), worktree_id="exact-end-worktree")
-            for attempt, reason in ((sid, "Finish the exact end"), ("unrelated-fixture", "currently active")):
+            for attempt in (sid, "unrelated-fixture"):
                 session = SimpleNamespace(session_id=attempt, target=target, status=SessionStatus.STOPPED)
                 restarted = SessionManager(restarted_db, defer_rehydrate=True)
-                with pytest.raises(PlacementAdmissionError, match=reason):
+                with pytest.raises(PlacementAdmissionError) as refused:
                     restore_placement_ownership_for_resume(restarted, session)
+                assert refused.value.code == "worktree-retirement-pending"
+                assert refused.value.detail()["existing_session_id"] == sid
             assert restarted_db.release_worktree_ownership(session_id=sid) == 0
             for reclaim in (False, True):
                 assert not restarted_db.reserve_worktree_ownership(

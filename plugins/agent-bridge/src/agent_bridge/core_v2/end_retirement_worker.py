@@ -61,36 +61,59 @@ async def _retire_in_worker(
             withdrawn.wait(min(.01, remaining))
         raise TimeoutError("session-end-cleanup-deadline")
 
-    # A task cancellation must not cancel the future wrapper for a running
-    # thread. Revoke only unadmitted work; a commit keeps the caller's fences.
-    loop = asyncio.get_running_loop()
-    worker = loop.run_in_executor(None, contextvars.copy_context().run, write)
-    interrupted = False
+    turn_gate = facade._registry.turn_retirement_gate
+    acquiring = asyncio.create_task(turn_gate.acquire())
     try:
-        await asyncio.wait({worker}, timeout=max(0.0, deadline - time.monotonic()))
-    except asyncio.CancelledError:
-        interrupted = True
-    if not worker.done():
-        with gate:
-            if not admitted:
-                withdrawn.set()
-        if withdrawn.is_set():
-            worker.add_done_callback(lambda outcome: None if outcome.cancelled() else outcome.exception())
-            if interrupted:
-                raise asyncio.CancelledError
+        await asyncio.wait({acquiring}, timeout=max(0.0, deadline - time.monotonic()))
+        if not acquiring.done():
             raise TimeoutError("session-end-cleanup-deadline")
-    while not worker.done():
+        acquiring.result()
+    except BaseException:
+        if not acquiring.done():
+            acquiring.cancel()
+        elif not acquiring.cancelled() and acquiring.exception() is None:
+            turn_gate.release()
+        raise
+    handed_off = False
+    try:
+        # A cancelled caller must not cancel the future wrapping a running thread.
+        loop = asyncio.get_running_loop()
+        worker = loop.run_in_executor(None, contextvars.copy_context().run, write)
+        interrupted = False
         try:
-            await asyncio.wait({worker})
+            await asyncio.wait({worker}, timeout=max(0.0, deadline - time.monotonic()))
         except asyncio.CancelledError:
             interrupted = True
-    try:
-        worker.result()
-    except Exception as exc:
-        if interrupted:
-            raise asyncio.CancelledError from exc
-        raise
-    return interrupted
+        if not worker.done():
+            with gate:
+                if not admitted:
+                    withdrawn.set()
+            if withdrawn.is_set():
+                def release_after_withdrawal(outcome: asyncio.Future[None]) -> None:
+                    turn_gate.release()
+                    if not outcome.cancelled():
+                        outcome.exception()
+
+                handed_off = True
+                worker.add_done_callback(release_after_withdrawal)
+                if interrupted:
+                    raise asyncio.CancelledError
+                raise TimeoutError("session-end-cleanup-deadline")
+        while not worker.done():
+            try:
+                await asyncio.wait({worker})
+            except asyncio.CancelledError:
+                interrupted = True
+        try:
+            worker.result()
+        except Exception as exc:
+            if interrupted:
+                raise asyncio.CancelledError from exc
+            raise
+        return interrupted
+    finally:
+        if not handed_off:
+            turn_gate.release()
 
 
 async def remove_ended_session(
