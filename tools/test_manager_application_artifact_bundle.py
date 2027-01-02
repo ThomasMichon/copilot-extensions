@@ -65,6 +65,7 @@ def test_packaged_source_installer_imports_without_checkout(
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / group["canonicalDir"] / name, target)
     probe = """
+import shutil
 import sys
 from pathlib import Path
 bundle = Path(sys.argv[1])
@@ -74,6 +75,12 @@ import install_source
 import installer_engine_short_slot
 assert Path(install_source.__file__).samefile(engine / "install_source.py")
 assert Path(installer_engine_short_slot.__file__).samefile(engine / "installer_engine_short_slot.py")
+runtime = bundle.parent / "prepared" / "runtime"
+runtime.mkdir(parents=True)
+reference = engine / "runtime_application_artifacts.py"
+shutil.copyfile(reference, runtime / reference.name)
+owner = installer_engine_short_slot.artifact_owner(bundle.parent / "app", runtime.parent)
+assert Path(owner.__file__).samefile(reference)
 """
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", probe, str(tmp_path / prefix)], cwd=tmp_path,

@@ -202,9 +202,10 @@ completion too. The Installer Engine owner opens a short slot with
 `slot.retire_unpublished(binding, receipt, deadline=...)` from outside the
 installation. Use an admitted prepared application, the original
 Source/profile binding and an external cleanup path in an existing directory.
-The helper owns the opt-in implementation and comes from the prepared
-application, not generic installer payloads or the slot being retired. The
-installer verifies the carried source bytes before execution or allocation.
+The helper owns the opt-in implementation. The Source installer carries a
+trusted companion and executes only that companion after matching the
+prepared application's helper bytes. Generic installers and the slot being
+retired are not sources of that authority.
 Retirement checks logical selection, live
 processes and the physical slot under the existing construction, retention and publication
 leases. It does not inspect or change public launchers, or require the original

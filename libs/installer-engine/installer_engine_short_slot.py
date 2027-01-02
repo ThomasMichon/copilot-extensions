@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
-import hashlib
 import os
 from pathlib import Path
 from types import ModuleType
@@ -14,9 +13,6 @@ from installer_dependency_policy import _native_retained_path
 if TYPE_CHECKING:
     from installer_wheel_snapshot import WheelInstallInputs, WheelReuseInputs
     from runtime_application_artifacts import ShortApplicationSlot
-
-_ARTIFACT_OWNER_SHA256 = "b8a1237d0f61bb9bbfcb1748b0df1da496ccb229906a93fcd20af38559008b0b"
-
 
 def guardian_identity(api: ModuleType, candidate: Path | None) -> dict[str, Any]:
     if candidate is None:
@@ -46,12 +42,17 @@ def artifact_owner(root: Path, owner: Path) -> ModuleType:
     source = _read(path, limit=1 << 20)
     if source is None:
         raise ValueError("Prepared application is missing its artifact owner.")
-    source = source.replace(b"\r\n", b"\n")
-    if hashlib.sha256(source).hexdigest() != _ARTIFACT_OWNER_SHA256:
+    carrier = publication_directory(Path(__file__).parent) / path.name
+    if carrier.is_relative_to(root.resolve()):
+        raise ValueError("Short staging requires an external Source installer.")
+    reference = _read(carrier, limit=1 << 20)
+    if reference is None:
+        raise ValueError("Short staging requires a Source installer with its artifact owner.")
+    if source.replace(b"\r\n", b"\n") != reference.replace(b"\r\n", b"\n"):
         raise ValueError("Prepared application artifact owner is unverified.")
     artifacts = ModuleType("_short_application_artifacts")
-    artifacts.__file__ = str(path)
-    exec(compile(source, str(path), "exec"), vars(artifacts))
+    artifacts.__file__ = str(carrier)
+    exec(compile(reference, str(carrier), "exec"), vars(artifacts))
     return artifacts
 
 

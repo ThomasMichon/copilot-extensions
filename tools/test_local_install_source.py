@@ -4252,7 +4252,7 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     )
     with pytest.raises(ValueError, match="artifact owner is unverified"):
         source.engine.open_short_slot(runtime, root, version, foreign_owner)
-    assert _module_path(artifacts).samefile(artifact_helper)
+    assert _module_path(artifacts).samefile(_module_path(source.engine).with_name(artifact_helper.name))
     if os.name != "nt":
         root.chmod(0o770)
         try:

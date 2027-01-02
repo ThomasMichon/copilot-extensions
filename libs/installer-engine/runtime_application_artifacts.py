@@ -53,7 +53,7 @@ def _plain(path: Path) -> None:
             raise ValueError("application artifact ancestry is indirect or not a directory")
 
 
-def _slot(slot: Path, logical_version: str | None) -> None:
+def _slot(slot: Path, logical_version: str | None = None) -> None:
     match = r"~s-[0-9a-f]{24}" if logical_version is not None else r"[0-9][A-Za-z0-9._+-]*"
     if (
         slot.parent.name != "versions"
@@ -265,12 +265,11 @@ def _record(path: Path, deadline: float, *, physical: Any = None) -> dict[str, A
 
 
 def _base(
-    slot: Path, binding: dict[str, str], deadline: float, logical_version: str | None, kind: str,
+    slot: Path, binding: dict[str, str], deadline: float, logical_version: str | None = None,
 ) -> dict[str, Any]:
     _slot(slot, logical_version)
     _binding(binding)
     return {
-        "schema": f"installer-engine.application-{kind}",
         "version": 1, "slot": str(slot), "binding": binding,
         **({"logical_version": logical_version} if logical_version is not None else {}),
         "parents": [
@@ -283,11 +282,12 @@ def seal_inventory(
     slot: Path, binding: dict[str, str], *, deadline: float, logical_version: str | None = None,
 ) -> None:
     """Seal unfinished construction under the installer lease."""
-    record = _base(slot, binding, deadline, logical_version, "artifacts")
+    record = _base(slot, binding, deadline, logical_version)
     _plain(slot)
     if any(os.path.lexists(_native(slot / name)) for name in _CONTROLS):
         raise RuntimeError("application inventory requires unfinished, unsealed construction")
-    record.update(directory=_state(slot, deadline), entries=_tree(slot, deadline))
+    record.update(schema="installer-engine.application-artifacts",
+                  directory=_state(slot, deadline), entries=_tree(slot, deadline))
     _write_once(slot / INVENTORY, record, deadline)
 
 
@@ -316,12 +316,13 @@ def prepare_cleanup(
     _publication: ModuleType | None = None,
 ) -> Any:
     """Receipt original objects; their owner must settle excluded transient files."""
-    expected = _base(slot, binding, deadline, logical_version, "artifacts")
+    expected = _base(slot, binding, deadline, logical_version)
     _plain(slot)
     inventory = _record(slot / INVENTORY, deadline)
     pending = _pending(slot, pending_artifacts, deadline)
     if (
-        set(inventory) != {*expected, "directory", "entries"}
+        set(inventory) != {*expected, "schema", "directory", "entries"}
+        or inventory.get("schema") != "installer-engine.application-artifacts"
         or any(inventory.get(key) != value for key, value in expected.items())
         or inventory.get("directory") != _state(slot, deadline)
         or not isinstance(inventory.get("entries"), dict)
@@ -359,10 +360,11 @@ def remove_from_receipt(
         __file__, sys.executable, sys.prefix, receipt,
     )):
         raise ValueError("application cleanup owner and receipt must be outside its candidate")
-    expected = _base(slot, binding, deadline, logical_version, "cleanup")
+    expected = _base(slot, binding, deadline, logical_version)
     record = _record(receipt, deadline, physical=_physical)
     if (
-        set(record) != {*expected, "directory", "entries"}
+        set(record) != {*expected, "schema", "directory", "entries"}
+        or record.get("schema") != "installer-engine.application-cleanup"
         or any(record.get(key) != value for key, value in expected.items())
         or not isinstance(record.get("entries"), dict)
         or len(record["entries"]) > _MAX_ENTRIES + len(_CONTROLS)

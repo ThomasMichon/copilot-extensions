@@ -29,9 +29,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import hashlib
 import os
-import re
 import shutil
 import stat
 import sys
@@ -306,12 +304,6 @@ def verify(*, phase: str = "materialized") -> list[str]:
         return links
     development = phase == "development"
     problems: list[str] = []
-    owner = CANONICAL_DIR / "runtime_application_artifacts.py"
-    if owner.is_file():
-        binding = (CANONICAL_DIR / "installer_engine_short_slot.py").read_text(encoding="utf-8")
-        digest = hashlib.sha256(owner.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-        if re.findall(r'^_ARTIFACT_OWNER_SHA256 = "([a-f0-9]{64})"$', binding, re.M) != [digest]:
-            problems.append(f"Short application artifact owner digest is stale; pin {digest}")
     for source, destination in ier.diagnostics_pairs(REPO):
         if any(uer._find_symlinked_ancestor(path, REPO.resolve()) is not None
                for path in (source, destination)):
