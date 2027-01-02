@@ -450,19 +450,19 @@ def git_tokens(
     token_started = token_quoted = token_expandable = ansi_truncated = False
     quote: str | None = None
 
-    def _flush_ansi() -> None:
+    def _flush() -> None:
+        nonlocal current, token_started, token_quoted, token_expandable
+        if not token_started: return
         if ansi_buf:
             raw = bytes(ansi_buf)
             current.append(os.fsdecode(raw) if os.name != "nt" else raw.decode("utf-8", "surrogateescape"))
             ansi_buf.clear()
-
-    def _flush() -> None:
-        nonlocal current, token_started, token_quoted, token_expandable
-        if not token_started:
-            return
-        _flush_ansi()
+        word = "".join(current)
+        if any(0xDC80 <= ord(c) <= 0xDCFF for c in word):
+            raw = os.fsencode(word) if os.name != "nt" else word.encode("utf-8", "surrogateescape")
+            word = os.fsdecode(raw) if os.name != "nt" else raw.decode("utf-8", "surrogateescape")
         idx = len(tokens)
-        tokens.append("".join(current))
+        tokens.append(word)
         if token_quoted: quoted_indices.add(idx)
         if token_expandable: expansion_indices.add(idx)
         current, token_started, token_quoted, token_expandable = [], False, False, False
@@ -472,7 +472,10 @@ def git_tokens(
         char = seg[index]
         if quote == "ansi":
             if char == "'":
-                _flush_ansi()
+                if ansi_buf:
+                    raw = bytes(ansi_buf)
+                    current.append(os.fsdecode(raw) if os.name != "nt" else raw.decode("utf-8", "surrogateescape"))
+                    ansi_buf.clear()
                 quote = None
             elif char == "\\" and index + 1 < len(seg):
                 decoded, index = _decode_ansi_escape(seg, index)
@@ -573,8 +576,7 @@ def git_tokens(
             token_started = True
         index += 1
     _flush()
-    if not strip_redirects or not redirect_indices:
-        return tokens
+    if not strip_redirects or not redirect_indices: return tokens
     skip = redirect_indices | attached_fd_indices | {i + 1 for i in redirect_indices}
     return [tok for idx, tok in enumerate(tokens) if idx not in skip]
 
@@ -982,7 +984,7 @@ def shell_command_substitutions(
                 spans.append((index, end))
             index = end
             continue
-        if quote != "'" and lower_tool in {"bash", "sh"} and char == "`":
+        if quote not in {"'", "ansi"} and lower_tool in {"bash", "sh"} and char == "`":
             start = index + 1
             end = _shell_expression_end(seg, index, "`", tool, scan_budget=scan_budget)
             if end is None:

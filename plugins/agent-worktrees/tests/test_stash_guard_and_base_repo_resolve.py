@@ -164,7 +164,7 @@ def test_shell_git_stash_list_unquoted_posix_backslash_escape_denies(
     assert result is not None and result["permissionDecision"] == "deny"
 
 
-@pytest.mark.parametrize("encoded_e", [r"\xc3\xa9", r"\303\251", r"\u00e9"])
+@pytest.mark.parametrize("encoded_e", [r"\xc3\xa9", r"\303\251", r"\u00e9", r"\xc3'$'\xa9"])
 @pytest.mark.parametrize("posture", ["reference", "worktree", "delegated"])
 def test_shell_git_stash_list_ansi_c_non_ascii_checkout_denies(
     tmp_path: Path, encoded_e: str, posture: str,
@@ -192,6 +192,7 @@ def test_shell_git_stash_list_ansi_c_non_ascii_checkout_denies(
     (r"printf '%s' $'it\'s'; git -C '{root}' switch main", True),
     (r'''printf '%s' $'it\'s' "$(git -C '{root}' switch main)"''', True),
     (r"printf '%s' $'$(git switch main)'", False),
+    (r"printf '%s' $'`git switch main`'", False),
 ])
 @pytest.mark.parametrize("posture", ["reference", "worktree", "delegated"])
 def test_shell_ansi_c_escaped_apostrophe_does_not_hide_git_mutation(
