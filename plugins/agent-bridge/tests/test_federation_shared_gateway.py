@@ -792,7 +792,6 @@ def test_gateway_client_primitives_work_without_fleet_manager(
     """Proof signing, conduit routing, and private-file reads must not import fleet_manager."""
     import os
     import ssl
-    import subprocess
     import sys
 
     from cryptography.hazmat.primitives import serialization
@@ -811,15 +810,13 @@ def test_gateway_client_primitives_work_without_fleet_manager(
         serialization.NoEncryption(),
     )
     key_path = tmp_path / "spoke-key.pem"
-    key_path.write_bytes(pem)
     if os.name == "nt":
-        user = os.environ.get("USERNAME", "")
-        subprocess.run(
-            ["icacls", str(key_path), "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
-            check=True,
-            capture_output=True,
-        )
+        ps_mod = importlib.import_module("fleet_manager.private_state")
+        fd = ps_mod.create_private_file(key_path)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(pem)
     else:
+        key_path.write_bytes(pem)
         os.chmod(key_path, 0o600)
 
     ca_path = tmp_path / "ca.pem"
