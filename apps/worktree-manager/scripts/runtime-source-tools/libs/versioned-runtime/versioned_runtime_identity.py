@@ -93,48 +93,73 @@ def parse_source_identity(
 
 
 
+def assembly_files(
+    payload: Path, *, native_root: Path,
+    on_progress: Callable[[], None] | None = None,
+) -> list[Path]:
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    link_err = "Materialized runtime inputs must not be linked"
+    empty_err = "Materialized runtime payload is empty"
+
+    def linked(info: os.stat_result) -> bool:
+        return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & reparse)
+    root_info = payload.lstat()
+    if linked(root_info):
+        raise SourceIdentityError(link_err)
+    if not stat.S_ISDIR(root_info.st_mode):
+        raise SourceIdentityError(empty_err)
+    files: list[Path] = []
+    stack: list[tuple[Path, bool]] = [(native_root, True)]
+    while stack:
+        directory, is_root = stack.pop()
+        if not is_root:
+            di = directory.lstat()
+            if linked(di):
+                raise SourceIdentityError(link_err)
+            if not stat.S_ISDIR(di.st_mode):
+                raise SourceIdentityError("Materialized runtime inputs must be ordinary directories")
+        with os.scandir(directory) as scanned:
+            stats: list[tuple[os.DirEntry[str], os.stat_result]] = []
+            for e in scanned:
+                n = e.name
+                if (is_root and os.path.normcase(n) == SOURCE_FILE) or n.endswith((".pyc", ".pyo")):
+                    try:
+                        if not e.is_dir(follow_symlinks=True):
+                            continue
+                    except FileNotFoundError:
+                        continue
+                stats.append((e, e.stat(follow_symlinks=False)))
+        pr = any(os.path.normcase(e.name) == "pyproject.toml" and not linked(i) and stat.S_ISREG(i.st_mode) for e, i in stats)
+        subdirs: list[tuple[Path, bool]] = []
+        for entry, info in stats:
+            n = entry.name
+            skip = n in _GENERATED or n.endswith(".egg-info") or (pr and n in ("build", "dist"))
+            if linked(info):
+                try:
+                    ldir = entry.is_dir(follow_symlinks=True)
+                except OSError:
+                    ldir = False
+                if ldir and skip:
+                    continue
+                raise SourceIdentityError(link_err)
+            if stat.S_ISDIR(info.st_mode):
+                if not skip:
+                    subdirs.append((Path(entry.path), False))
+            elif not (is_root and os.path.normcase(n) == "snapshot-provenance.json"):
+                files.append(Path(entry.path))
+                if on_progress is not None:
+                    on_progress()
+        stack.extend(reversed(subdirs))
+    if not files:
+        raise SourceIdentityError(empty_err)
+    return files
+
+
 def assembly_hash(
     payload: Path, *, native_path: Callable[[Path], Path], fingerprint: Callable[..., str],
     on_progress: Callable[[], None] | None = None,
 ) -> str:
-    files: list[Path] = []
-
-    def scan_error(error: OSError) -> None:
-        raise error
-
-    def require_plain(path: Path) -> None:
-        info = path.lstat()
-        if stat.S_ISLNK(info.st_mode) or (
-            getattr(info, "st_file_attributes", 0)
-            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-        ):
-            raise SourceIdentityError("Materialized runtime inputs must not be linked")
-
-    require_plain(payload)
-    payload = native_path(payload)
-    for directory, directories, names in os.walk(payload, onerror=scan_error, followlinks=False):
-        project_root = (Path(directory) / "pyproject.toml").is_file()
-        directories[:] = [
-            name for name in directories
-            if name not in _GENERATED and not name.endswith(".egg-info")
-            and not (project_root and name in ("build", "dist"))
-        ]
-        for name in directories:
-            require_plain(Path(directory) / name)
-        for name in names:
-            path = Path(directory) / name
-            if path == payload / SOURCE_FILE or name.endswith((".pyc", ".pyo")):
-                continue
-            require_plain(path)
-            # Installation-cell provenance is published after source assembly;
-            # its separate receipt validator owns this non-runtime root sidecar.
-            if path == payload / "snapshot-provenance.json":
-                continue
-            files.append(path)
-            if on_progress is not None:
-                on_progress()
-    if not files:
-        raise SourceIdentityError("Materialized runtime payload is empty")
+    files = assembly_files(payload, native_root=native_path(payload), on_progress=on_progress)
     return fingerprint(
         files, **({"on_progress": on_progress} if on_progress is not None else {}),
     )
