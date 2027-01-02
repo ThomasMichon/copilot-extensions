@@ -1,6 +1,6 @@
 ---
 name: diagnosing-validate-and-promote-failures
-description: 'Diagnose red validate-and-promote dev-to-main CI runs: inspect failed jobs literally and classify flakes, CI env bugs, or regressions.'
+description: 'Diagnose failed validate-and-promote CI jobs from dev to main.'
 ---
 
 # Diagnosing `validate-and-promote` failures

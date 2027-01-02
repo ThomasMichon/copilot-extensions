@@ -1,0 +1,14 @@
+{
+  "name": "agent-modules",
+  "description": "Set up, define, validate, drive, audit and compose pure modules using versioned contracts, isolated agents and independent simulations.",
+  "version": "0.1.0-dev1",
+  "runtimeScope": "none",
+  "author": {
+    "name": "Thomas Michon"
+  },
+  "homepage": "https://github.com/ThomasMichon/copilot-extensions",
+  "repository": "https://github.com/ThomasMichon/copilot-extensions",
+  "license": "MIT",
+  "keywords": ["modules", "contracts", "simulation", "agent-development"],
+  "skills": "skills/"
+}

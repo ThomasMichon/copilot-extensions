@@ -63,6 +63,10 @@ then re-run adoption when the machine-local projection needs refreshing.
 
 ### Agent plugin references
 
+For module development, [agent-modules](../plugins/agent-modules/README.md)
+uses `<repo>/.copilot-extensions/modules/config.yaml` (namespace `modules`,
+not `agent-modules`). Enabling the guidance does not create this file.
+
 These owner references define accepted fields, defaults, aliases, precedence
 and application boundaries. Companion declarations are configuration too:
 requirement packages and worker identities must not be confused with generated

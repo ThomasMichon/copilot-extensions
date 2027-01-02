@@ -1,0 +1,6 @@
+---
+description: 'Contract-driven module development'
+alwaysApply: true
+---
+
+For spec-driven modules prefer `setting-up-modules` or `driving-modules`. Coordinators never edit module code or coach builders.

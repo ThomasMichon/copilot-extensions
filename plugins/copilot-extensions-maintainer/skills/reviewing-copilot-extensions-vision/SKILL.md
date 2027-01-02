@@ -1,6 +1,6 @@
 ---
 name: reviewing-copilot-extensions-vision
-description: 'Run Maintainer''s Vision Adherence Review on an assigned copilot-extensions proposal or PR for intent and architecture coherence. Not CI/merge review.'
+description: 'Assess copilot-extensions vision adherence. Not CI or merge review.'
 ---
 
 # Reviewing copilot-extensions vision alignment

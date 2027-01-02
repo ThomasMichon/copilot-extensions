@@ -1,6 +1,6 @@
 ---
 name: authoring-skills
-description: 'Write or audit a Copilot skill, instruction, rule, or hook using the smallest surface that preserves the capability and its constraints.'
+description: 'Write or audit Copilot skills, instructions, rules and hooks.'
 ---
 
 # Author guidance for a real task

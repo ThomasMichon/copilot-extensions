@@ -2,17 +2,18 @@
 
 ## Goal
 
-Specify `agent-modules` as a guidance-first plugin. Teach agents to set
+Implement `agent-modules` as a guidance-first plugin. Teach agents to set
 up a repository, define and validate pure modules, drive isolated builds
 and assess the results. Keep substantial fixtures outside the plugin.
 
 - **Slug:** `agent-modules`
 - **Repo:** copilot-extensions
-- **Branch(es):** reviewed proposal to `dev`; subsequent slices separately scoped
+- **Branch(es):** independent reviewed changes to `dev`, normal promotion to `main`
 - **Created:** 2027-01-01
-- **Status:** Draft
+- **Status:** Active
 - **Vision:** [Bounded development](../../../visions/plugins/agent-modules/README.md#bounded-development) and [independent qualification](../../../visions/plugins/agent-modules/README.md#independent-qualification)
 - **Umbrella issue:** [#18093](https://github.com/ThomasMichon/copilot-extensions/issues/18093) (specification)
+- **Sub-issues:** [#18097](https://github.com/ThomasMichon/copilot-extensions/issues/18097) (guidance payload)
 
 ## Guiding Intent
 
@@ -25,14 +26,15 @@ reviewer examines, and whether a particular output satisfies its contract.
 | Participant | Role in this effort | Reached via |
 |---|---|---|
 | Proposal owner | Specification and review follow-through | #18093 and its PR |
+| Plugin author | Guidance, examples, registration and qualification | #18097 and its PR |
 | Maintainers | Review portability and ownership boundaries | Repository review process |
 
 ## Coordination
 
-- **Topology:** One proposal PR; later implementation slices use independent PRs.
-- **Host (owns PRs):** Proposal owner for this specification.
+- **Topology:** Specification #18094 followed by a separate guidance PR.
+- **Host (owns PRs):** Plugin author for the guidance payload.
 - **Delegates:** None. Agent hosting and workspace providers retain their own contracts.
-- **Handoff:** Use the contract and scenario IDs below. This proposal does not commission implementation.
+- **Handoff:** Use the contract and scenario IDs below. Keep adopter setup separate from publication.
 
 ## Context
 
@@ -58,8 +60,9 @@ application and service installation to the suite.
 
 ## Scope Approvals
 
-Design and acceptance examples. No implementation, marketplace entry,
-installation, reviewer configuration, deployment or live workload.
+The design request covered the proposal. The implementation request adds
+the six guidance workflows, marketplace registration, promotion and a
+pilot exercise. No new runtime, service or automatic reviewer configuration.
 
 ## Plan
 
@@ -69,8 +72,10 @@ installation, reviewer configuration, deployment or live workload.
 - [x] Specify [simulation, qualification and composition](simulation.md) independently of language and host.
 - [x] Trace observable decisions through [synthetic acceptance scenarios](scenarios.md).
 
-### Phase 2 - Proposed implementation sequence
-- [ ] Publish and evaluate the skills and templates first, without a new application or service.
+### Phase 2 - Guidance payload
+- [x] Implement the [skills and templates](../../../plugins/agent-modules/README.md) without a new application or service; [check discovery and routing](journal/2027/01.01-payload.md).
+
+### Phase 3 - Further qualification
 - [ ] Prove read-only discovery, deterministic projection and rejection of invalid configurations with existing tools.
 - [ ] Exercise bounded adoption, fresh and incremental builds and restart with a test host.
 - [ ] Qualify two independent language profiles and a multi-version application against simulated peers.
@@ -90,4 +95,5 @@ and examine its contract without provisioning an execution venue.
 
 ## Journal
 
+- [2027-01-01 - Guidance payload and initial checks](journal/2027/01.01-payload.md)
 - [2027-01-01 - Guidance-first specification](journal/2027/01.01-specification.md)
