@@ -1,0 +1,9 @@
+{
+  "comment": "SSH plugin preparation on Windows targets probes each python on PATH and uses the first 3.10+ one, instead of failing when an older Python comes first.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

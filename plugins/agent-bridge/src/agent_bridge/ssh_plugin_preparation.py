@@ -28,13 +28,19 @@ def _python_command(shell: str | None) -> str:
 $ErrorActionPreference = 'Stop'
 $python = $null
 $arguments = '-I -S -X utf8 -u -'
-foreach ($name in @('python3', 'python', 'py')) {
-    $candidate = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue |
-        Where-Object { $_.Source -notmatch '\\WindowsApps\\' } | Select-Object -First 1
-    if ($candidate) {
-        $python = $candidate.Source
-        if ($name -eq 'py') { $arguments = '-3 -I -S -X utf8 -u -' }
-        break
+# Probe every candidate: an older interpreter earlier on PATH (for example a
+# machine-wide 3.9) must not hide a usable 3.10+ one.
+:search foreach ($name in @('python3', 'python', 'py')) {
+    $candidates = Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -notmatch '\\WindowsApps\\' }
+    foreach ($candidate in $candidates) {
+        $selector = if ($name -eq 'py') { @('-3') } else { @() }
+        & $candidate.Source @selector -I -S -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            $python = $candidate.Source
+            if ($name -eq 'py') { $arguments = '-3 -I -S -X utf8 -u -' }
+            break search
+        }
     }
 }
 if (-not $python) { throw 'SSH plugin preparation requires Python 3.10 or newer' }
