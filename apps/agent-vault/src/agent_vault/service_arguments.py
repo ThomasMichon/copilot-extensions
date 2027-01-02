@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 
 from . import config
 from .configuration import runtime_enabled
@@ -26,6 +27,10 @@ def parse_service_arguments() -> argparse.Namespace:
     parser.add_argument("--ping", action="store_true", help="Check if service is running")
     parser.add_argument("--stop", action="store_true", help="Stop running service")
     parser.add_argument("--ensure-selected", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--cooperative-only", action="store_true",
+        help="Check the existing selected Vault without starting or replacing a service",
+    )
     parser.add_argument(
         "--export-handoff", action="store_true",
         help=(
@@ -54,10 +59,42 @@ def parse_service_arguments() -> argparse.Namespace:
         parser.error("--tcp-port must be 0 (dynamic loopback port); static ports are not supported")
     if args.native_default_owner and args.configuration_root is None:
         parser.error("--native-default-owner requires --configuration-root")
+    if args.cooperative_only and (
+        args.ping or args.stop or args.export_handoff or args.handoff_stdin
+        or args.ensure_selected or args.tcp_port is not None
+    ):
+        parser.error("--cooperative-only cannot be combined with other service actions or a listener port")
     if args.configuration_root is not None:
         config.bind_service_configuration(
             args.configuration_root, native_default=args.native_default_owner,
         )
-        if not (args.ping or args.stop or args.export_handoff) and not runtime_enabled():
+        read_only = args.ping or args.cooperative_only
+        if not (read_only or args.stop or args.export_handoff) and not runtime_enabled():
             parser.error('Agent Vault is inactive; runtime activation requires enabled=true')
     return args
+
+
+def report_health(*, cooperative_only: bool = False) -> int:
+    if cooperative_only:
+        from .service_cooperative_readiness import check
+        from .serving_context import ServingContextError
+
+        try:
+            check()
+        except ServingContextError as error:
+            print(f"Vault cooperative readiness refused ({error.code}): {error}", file=sys.stderr)
+            return 1
+        print("Selected Vault already serving from a verified cache-capable owner; no transition performed")
+        return 0
+    from .service import send_command
+
+    response = send_command({"action": "ping"})
+    if response and response.get("ok"):
+        print(
+            f"Vault service running - PID {response['pid']}, "
+            f"TTL {response['ttl']}s, {response['cached']} cached entries, "
+            f"cli={response['cli']}"
+        )
+        return 0
+    print("Vault service not running")
+    return 1

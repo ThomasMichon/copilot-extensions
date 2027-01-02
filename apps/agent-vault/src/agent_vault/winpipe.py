@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
     import asyncio
+    from zdd.private_protocol import PeerIdentity
 
 IS_WINDOWS = sys.platform == "win32"
 log = logging.getLogger("agent-vault.winpipe")
@@ -38,6 +39,7 @@ _GENERIC_WRITE = 0x40000000
 _WRITE_OWNER = 0x00080000
 _OPEN_EXISTING = 3
 _FILE_FLAG_OVERLAPPED = 0x40000000
+_SECURITY_IDENTIFICATION_SQOS = 0x00110000
 _ERROR_PIPE_BUSY = 231
 _ERROR_IO_PENDING = 997
 _ERROR_SEM_TIMEOUT = 121
@@ -179,6 +181,7 @@ def pipe_absent(pipe_path: str) -> bool:
 
 def pipe_send(
     pipe_path: str, request: dict[str, Any], timeout: float | None = 5.0,
+    *, expected_peer: PeerIdentity | None = None,
 ) -> dict[str, Any] | None:
     """Send a newline-framed JSON request over a Windows named pipe; parse reply.
 
@@ -187,6 +190,7 @@ def pipe_send(
     default connect-open timeout while allowing unbounded response waits (e.g.
     interactive unlock prompts). Returns the decoded response dict, or ``None``
     on any failure. Off Windows this always returns ``None``.
+    An expected peer pins the native server before sending and bounds the reply.
     """
     _pipe_state.error = None
     if not IS_WINDOWS:
@@ -199,7 +203,12 @@ def pipe_send(
     io_deadline: float | None = (now + float(timeout)) if timeout is not None else None
     handle = None
     event = None
+    process = None
     try:
+        if expected_peer is not None:
+            from zdd.private_windows_native import native, validate_path
+
+            validate_path(pipe_path)
         while True:
             handle = k32.CreateFileW(
                 pipe_path,
@@ -207,7 +216,7 @@ def pipe_send(
                 0,
                 None,
                 _OPEN_EXISTING,
-                _FILE_FLAG_OVERLAPPED,
+                _FILE_FLAG_OVERLAPPED | (_SECURITY_IDENTIFICATION_SQOS if expected_peer is not None else 0),
                 None,
             )
             if handle and handle != _INVALID_HANDLE_VALUE:
@@ -223,6 +232,9 @@ def pipe_send(
             _pipe_state.error = classify_pipe_error(err)
             return None
 
+        if expected_peer is not None:
+            api = native()
+            _, process = api.pin_peer(handle, server=True, expected=expected_peer)
         event = k32.CreateEventW(None, 1, 0, None)
         if not event:
             _pipe_state.error = classify_pipe_error(k32.GetLastError())
@@ -277,8 +289,14 @@ def pipe_send(
             if read.value == 0:
                 break
             out += buf.raw[: read.value]
+            if expected_peer is not None and len(out) > 4096:
+                return None
         if not out:
             return None
+        if expected_peer is not None and process is not None:
+            api.alive(process)
+            if b"\n" not in out or api.peer_pid(handle, server=True) != expected_peer.pid:
+                return None
         return cast(dict[str, Any], json.loads(out.decode().strip()))
     except Exception:
         return None
@@ -287,6 +305,8 @@ def pipe_send(
             k32.CloseHandle(handle)
         if event:
             k32.CloseHandle(event)
+        if process is not None:
+            api.close(process)
 
 
 def _apply_medium_integrity_label(pipe_path: str) -> bool:

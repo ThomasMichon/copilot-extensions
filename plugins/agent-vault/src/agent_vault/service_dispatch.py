@@ -36,6 +36,13 @@ def _dispatch(
 ) -> dict[str, Any]:
     from .service import _DISPATCH_WITHOUT_CREDENTIAL_LOCK
 
+    if request.get("action") == "ping":
+        from .service_connections import is_cooperative_probe
+
+        if is_cooperative_probe(request):
+            from .service_cooperative_readiness import readiness_response
+
+            return readiness_response(service, transport)
     with service._cache_warm.foreground():
         try:
             if request.get("action") in _DISPATCH_WITHOUT_CREDENTIAL_LOCK:
