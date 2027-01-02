@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.parse
 from collections.abc import Callable, Sequence
@@ -251,6 +252,12 @@ class WorktreesWorkspaceAuthority(_WorktreesLifecycleMixin):
             if reconcile_timeout_s is not None
             else min(self._timeout_s, _RECONCILE_TIMEOUT_S)
         )
+        # Cold Windows CLI launches can outlast the short startup conflict probe.
+        self._cleanup_probe_timeout_s = (
+            min(self._timeout_s, _DEFAULT_TIMEOUT_S)
+            if sys.platform == "win32" and reconcile_timeout_s is None
+            else self._reconcile_timeout_s
+        )
         self._no_pair = bool(no_pair)
         self._default_project = default_project
         self._project_map: dict[str, str] = dict(project_map or {})
@@ -406,7 +413,7 @@ class WorktreesWorkspaceAuthority(_WorktreesLifecycleMixin):
                 )
 
     def _supports_reconcile_pending(
-        self, project: str, *, timeout_budget_s: float | None = None,
+        self, project: str, *, timeout_s: float | None = None,
     ) -> bool:
         """Discover whether the currently selected agent-worktrees runtime advertises --reconcile-pending."""
         prefix = self._prefix()
@@ -415,11 +422,7 @@ class WorktreesWorkspaceAuthority(_WorktreesLifecycleMixin):
         cached = self._reconcile_cap_cache
         if cached is not None and cached[0] == runtime_key and now < cached[2]:
             return cached[1]
-        eff_timeout = (
-            min(self._reconcile_timeout_s, max(1.0, float(timeout_budget_s)))
-            if timeout_budget_s is not None
-            else self._reconcile_timeout_s
-        )
+        eff_timeout = self._reconcile_timeout_s if timeout_s is None else timeout_s
         argv = [*prefix, "-p", project, "create", "--capabilities"]
         try:
             res = self._runner(argv, eff_timeout)
@@ -707,6 +710,10 @@ class WorktreesWorkspaceAuthority(_WorktreesLifecycleMixin):
                 return None
             return float(timeout_budget_s) - max(0.0, self._clock() - started)
 
+        def _probe_timeout(remaining: float | None) -> float:
+            limit = self._cleanup_probe_timeout_s
+            return limit if remaining is None else min(limit, remaining)
+
         rem_proj = _remaining()
         if rem_proj is not None and rem_proj <= 0.0:
             return False
@@ -724,35 +731,25 @@ class WorktreesWorkspaceAuthority(_WorktreesLifecycleMixin):
         rem_cap = _remaining()
         if rem_cap is not None and rem_cap <= 0.0:
             return False
-        if not self._supports_reconcile_pending(project, timeout_budget_s=rem_cap):
+        if not self._supports_reconcile_pending(project, timeout_s=_probe_timeout(rem_cap)):
             return False
         rem_rec = _remaining()
         if rem_rec is not None and rem_rec <= 0.0:
             return False
-        rec_timeout = (
-            min(self._reconcile_timeout_s, max(1.0, rem_rec))
-            if rem_rec is not None
-            else self._reconcile_timeout_s
-        )
         res = self._runner(
             self._create_argv(project, dedup_key, task_id=task_id, reconcile_pending=True),
-            rec_timeout,
+            _probe_timeout(rem_rec),
         )
         payload = _extract_last_json_object(res.stdout or "")
         # Fallback for pre-fix pending creation keys recorded without --origin/--dispatch-* facts.
         if res.returncode != 0 and not _is_verified_terminal(payload):
             rem_legacy = _remaining()
             if rem_legacy is None or rem_legacy > 0.0:
-                legacy_timeout = (
-                    min(self._reconcile_timeout_s, max(1.0, rem_legacy))
-                    if rem_legacy is not None
-                    else self._reconcile_timeout_s
-                )
                 legacy_res = self._runner(
                     self._create_argv(
                         project, dedup_key, reconcile_pending=True, legacy_reconcile=True,
                     ),
-                    legacy_timeout,
+                    _probe_timeout(rem_legacy),
                 )
                 legacy_payload = _extract_last_json_object(legacy_res.stdout or "")
                 if legacy_res.returncode == 0 or _is_verified_terminal(legacy_payload):

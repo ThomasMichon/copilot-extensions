@@ -18,7 +18,7 @@
     {
       "name": "agent-pull-requests",
       "description": "Canonical author-side and cross-repository pull-request CLI (`agent-pull-requests <verb>` / `<repo> pull-requests <verb>`) for worktree and checkout-free create/push/update/status/wait/merge flows across GitHub, Gitea, and Azure DevOps.",
-      "version": "0.23.13-dev2",
+      "version": "0.23.14-dev1",
       "source": "plugins/agent-pull-requests",
       "defaultEnabled": false
     },
@@ -92,7 +92,7 @@
     {
       "name": "agent-dispatch",
       "description": "Portable durable agent task-loop + per-host coordinator: a single-writer SQLite work queue (eight-state model with owner-preserving suspension, capability-gated atomic claim, affinity routing, liveness-reconciled recovery) so agents coordinate without push latency or an account per agent.",
-      "version": "0.30.23-dev2",
+      "version": "0.30.24-dev1",
       "source": "plugins/agent-dispatch"
     },
     {

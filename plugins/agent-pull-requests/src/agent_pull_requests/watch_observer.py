@@ -11,7 +11,7 @@ from types import MappingProxyType
 
 from .observation_binding import NativeObservationBinding as NativeObservationBinding
 from .watch_contract import PRSnapshot
-from .watch_lock_contention import Stage, attributed, retry_attributed
+from .watch_lock_contention import REPLAY_PREFLIGHT_RETRY_SECONDS, Stage, retry_attributed
 from .watch_provider import fetch_snapshot
 from .watch_replay import ObservationTarget, ReplayEventTooLarge
 from .watch_replay_store import ReplayStore
@@ -187,9 +187,9 @@ class ReplayObserver:
 
     def _disk_call(
         self, stage: Stage, operation: Callable[[], _T], *,
-        expires_at: int, checkpoint: Checkpoint | None,
+        expires_at: int, checkpoint: Checkpoint | None, retry_budget: float = float("inf"),
     ) -> _T:
-        deadline = time.monotonic() + max(0, expires_at - self.store.clock())
+        deadline = time.monotonic() + min(max(0, expires_at - self.store.clock()), retry_budget)
         return retry_attributed(
             stage, operation, lambda: self.store.check_current(expires_at, checkpoint), deadline=deadline,
         )
@@ -201,10 +201,12 @@ class ReplayObserver:
         if self.store.repository_filtered:
             return self._observe_filtered(**authority)
         observed_at = int(self.store.clock())
-        result = attributed(Stage.REPLAY_SWEEP, lambda: self.store.sweep_timeouts(**authority))
+        result = self._disk_call(Stage.REPLAY_SWEEP, partial(self.store.sweep_timeouts, **authority),
+                                 retry_budget=REPLAY_PREFLIGHT_RETRY_SECONDS, **authority)
         if result["status"] == "uncertain":
             return result
-        waiting = attributed(Stage.REPLAY_TARGETS, lambda: self.store.observation_targets(**authority))
+        waiting = self._disk_call(Stage.REPLAY_TARGETS, partial(self.store.observation_targets, **authority),
+                                  retry_budget=REPLAY_PREFLIGHT_RETRY_SECONDS, **authority)
         if self.repositories is None:
             return self._consume(waiting, **authority)
         repositories = cast(_LegacyProjection, self.repositories)
@@ -860,8 +862,8 @@ class ReplayObserver:
                 self.store.check_current(expires_at, checkpoint)
                 now_mono = time.monotonic()
                 if now_mono >= next_sweep:
-                    result = (self._disk_call(Stage.REPLAY_SWEEP, sweep, **authority)
-                              if pending else attributed(Stage.REPLAY_SWEEP, sweep))
+                    result = self._disk_call(Stage.REPLAY_SWEEP, sweep, **authority,
+                                             retry_budget=float("inf") if pending else REPLAY_PREFLIGHT_RETRY_SECONDS)
                     if result["status"] == "uncertain":
                         return result
                     next_sweep = now_mono + 0.5
