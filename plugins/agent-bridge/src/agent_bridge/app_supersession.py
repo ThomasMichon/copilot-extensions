@@ -256,7 +256,7 @@ def cold_resume_owner_check(app: FastAPI, manager: SessionManager, owner: Endpoi
 
 
 def _cold_end_write_guard(
-    app: FastAPI, manager: SessionManager, owner: Endpoint, *, no_previous: bool = False,
+    app: FastAPI, manager: SessionManager, owner: Endpoint, *, expected_table: dict[str, Any] | None = None,
 ) -> EndRecoveryWriteGuard:
     from .config import config_dir
     from .core_v2.transports import TransportUnavailableError
@@ -269,7 +269,7 @@ def _cold_end_write_guard(
         with routing.routing_lock(root, deadline=time.monotonic() + 1):
             table = routing.read_table(root, strict=True)
             if not _cold_owner_current(app, manager, owner, table) or (
-                no_previous and table is not None and table.get("previous") is not None
+                expected_table is not None and table != expected_table
             ):
                 raise TransportUnavailableError("session-end-recovery-writer-demoted")
             yield
@@ -319,9 +319,8 @@ async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, 
                     manager, split_only=True, still_owner=cold_resume_owner_check(app, manager, owner),
                     write_guard=write_guard,
                 )
-            if expected is None and previous is None:
                 await retry_dormant_startup_ends(
-                    manager, _cold_end_write_guard(app, manager, owner, no_previous=True),
+                    manager, _cold_end_write_guard(app, manager, owner, expected_table=table),
                 )
             return full_pass
         if getattr(app.state, "exact_end_exit_recovery", None) == expected:

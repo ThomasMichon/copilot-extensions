@@ -3301,12 +3301,13 @@ async def test_absence_only_preparation_without_an_assignment_is_reclaimable(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fenced", [True, False])
-async def test_no_predecessor_heartbeat_retries_dormant_unsent_end_with_backoff(
+@pytest.mark.parametrize("source_has_predecessor", [True, False])
+async def test_cold_owner_heartbeat_retries_dormant_unsent_end_with_backoff(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fenced: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fenced: bool, source_has_predecessor: bool,
 ) -> None:
     from fastapi import FastAPI
-    from zdd import diagnostics, routing
+    from zdd import diagnostics, process_exit, routing
     from agent_bridge import app_supersession, cold_outages
     from agent_bridge.core_v2 import stop_forward_custody
 
@@ -3361,11 +3362,26 @@ async def test_no_predecessor_heartbeat_retries_dormant_unsent_end_with_backoff(
         route.mkdir()
         monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(route))
         monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
-        owner = routing.publish_active(route, bind="127.0.0.1", port=31000, pid=300, process_start_time="300")
+        previous = (
+            routing.publish_active(route, bind="127.0.0.1", port=30999, pid=299, process_start_time="299")
+            if source_has_predecessor else None
+        )
+        owner, _ = routing.publish_active_with_previous(
+            route, bind="127.0.0.1", port=31000, pid=300, process_start_time="300", demote_existing=True,
+        )
         monkeypatch.setattr(cold_outages, "recover", AsyncMock(return_value=0))
         app = FastAPI()
         app.state.ready = app.state.cold_recovery_ready = True
         app.state.session_manager = after
+        if previous is not None:
+            app.state.cold_predecessor = previous
+            app.state.independent_runtime_start = True
+            proof = Mock(return_value=False)
+            monkeypatch.setattr(process_exit, "observe_original_exit", proof)
+            await app_supersession.recover_owned_cold(app, owner)
+            proof.assert_called_once_with(299, "299")
+            assert store.get(scope=scope, dedup_key=key) == before_heartbeat
+            proof.return_value = True
 
         if fenced:
             with monkeypatch.context() as transient:
