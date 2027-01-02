@@ -180,20 +180,10 @@ def fingerprint_source(
             f"fingerprint_source: unsupported filesystem object type at {loc} (not a regular file, directory, or symlink)"
         )
 
+    def _raise(exc: OSError) -> None:
+        raise OSError(f"fingerprint_source: could not scan a directory: {exc}") from exc
+
     entries: dict[Path, str] = {}
-
-    def _classify(candidate: Path, cm: int) -> bool:
-        if stat.S_ISLNK(cm):
-            _require_target_within_declared_roots(candidate)
-            entries[candidate] = "symlink"
-        elif stat.S_ISDIR(cm):
-            return True
-        elif stat.S_ISREG(cm):
-            entries[candidate] = "file"
-        else:
-            raise _unsupported(candidate)
-        return False
-
     for root_path in roots:
         mode = root_modes[root_path]
         if stat.S_ISLNK(mode):
@@ -202,25 +192,22 @@ def fingerprint_source(
                 f"{_os.readlink(_native_path(root_path))!r} -- declare the real target path so its actual content is covered"
             )
         elif stat.S_ISDIR(mode):
-            stack = [root_path]
-            while stack:
-                current = stack.pop()
-                if current != root_path and not _classify(current, _lstat_mode(current, "nested directory")):
-                    continue
-                try:
-                    with _os.scandir(_native_path(current)) as scanned:
-                        for entry in scanned:
-                            candidate = current / entry.name
-                            try:
-                                cm = entry.stat(follow_symlinks=False).st_mode
-                            except OSError as exc:
-                                raise OSError(f"fingerprint_source: could not stat {candidate} (nested entry)") from exc
-                            if _classify(candidate, cm):
-                                stack.append(candidate)
-                except OSError as exc:
-                    if str(exc).startswith("fingerprint_source:"):
-                        raise
-                    raise OSError(f"fingerprint_source: could not scan a directory: {exc}") from exc
+            for dirpath, dirnames, filenames in _os.walk(_native_path(root_path), onerror=_raise, followlinks=False):
+                dirpath = _normalize_windows_extended_path(dirpath)
+                for is_dir, names in ((True, dirnames), (False, filenames)):
+                    ctx = "nested directory entry" if is_dir else "nested file entry"
+                    for name in names:
+                        candidate = Path(dirpath) / name
+                        cm = _lstat_mode(candidate, ctx)
+                        if stat.S_ISLNK(cm):
+                            _require_target_within_declared_roots(candidate)
+                            entries[candidate] = "symlink"
+                        elif is_dir and stat.S_ISDIR(cm):
+                            continue
+                        elif not is_dir and stat.S_ISREG(cm):
+                            entries[candidate] = "file"
+                        else:
+                            raise _unsupported(candidate)
         elif stat.S_ISREG(mode):
             entries[root_path] = "file"
         else:
