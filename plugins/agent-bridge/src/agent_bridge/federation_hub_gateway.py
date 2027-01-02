@@ -194,14 +194,8 @@ def _read_private_file(path: Path | str, *, limit: int) -> bytes:
             if opened.st_uid != os.getuid() or (stat.S_IMODE(opened.st_mode) & 0o077):
                 raise ValueError("configured file must be owner-private")
         elif os.name == "nt":
-            try:
-                windows_private = importlib.import_module(
-                    "fleet_manager.private_state"
-                ).windows_private
-            except ImportError as exc:
-                raise RuntimeError(
-                    "Windows private-file ACL verification requires the 'agent-bridge[fleet]' extra"
-                ) from exc
+            from ._gateway_client_primitives import windows_private
+
             try:
                 windows_private(target, descriptor=stream.fileno())
             except Exception as exc:
