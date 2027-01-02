@@ -334,7 +334,7 @@ def _retirement_publication_refusal(
     if previous is None or not isinstance(raw, dict) or active_route_is_forward(raw):
         return STORE_UNCONFIRMED
     boundary = storage_binding.storage_boundary(table, raw)
-    exited = True
+    exited = False
     enrolled = False
     if previous.pid is not None and previous.process_start_time:
         exited = process_exit.observe_original_exit(previous.pid, previous.process_start_time)
@@ -360,6 +360,8 @@ def _retirement_publication_refusal(
         boundary is not None and previous.pid is None and previous.process_start_time is None
         and active is not None and previous.client_host in {"127.0.0.1", "::1"}
     ):
+        if held():
+            return STORE_UNCONFIRMED
         try:
             with socket.create_connection((previous.client_host, previous.port), timeout=.05):
                 return STORE_UNCONFIRMED

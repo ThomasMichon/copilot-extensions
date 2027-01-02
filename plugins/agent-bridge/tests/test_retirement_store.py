@@ -429,7 +429,7 @@ def test_same_port_recovery_can_verify_the_crashed_writer_after_successor_enroll
 
 
 @pytest.mark.parametrize("case", [
-    "missing-boundary", "missing-after-clean-exit", "wrong-store", "pidless", "inconsistent", "verified-live",
+    "missing-boundary", "missing-after-clean-exit", "wrong-store", "pidless", "pidless-held", "inconsistent", "verified-live",
 ])
 def test_publication_uses_recorded_storage_not_the_missing_predecessor_enrollment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
@@ -438,6 +438,7 @@ def test_publication_uses_recorded_storage_not_the_missing_predecessor_enrollmen
     import time
 
     from agent_bridge import retirement_store
+    from agent_bridge.retirement_recovery import recoverable_retirement_state
     from zdd import diagnostics
 
     root = tmp_path / "route"
@@ -449,8 +450,14 @@ def test_publication_uses_recorded_storage_not_the_missing_predecessor_enrollmen
     try:
         monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
         monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+        operations = None
+        if case == "pidless-held":
+            initial.create_session("held", "held", None, str(tmp_path), "local", "stopped", time.time())
+            operations = retain_fixture_deletion(initial, "held")
+            assert recoverable_retirement_state(original, predecessor_exited=True)
+            assert not recoverable_retirement_state(original, predecessor_exited=False)
         old, _ = routing.publish_active_with_previous_guarded(
-            root, bind="127.0.0.1", port=40231, pid=None if case == "pidless" else 301,
+            root, bind="127.0.0.1", port=40231, pid=None if case.startswith("pidless") else 301,
             attest_storage=None if missing else lambda _: retirement_store.storage_boundary(root, original),
         )
         clean_exit = case == "missing-after-clean-exit"
@@ -461,7 +468,7 @@ def test_publication_uses_recorded_storage_not_the_missing_predecessor_enrollmen
             assert initial.retain_worktree_for_exact_end("held")
 
         def closed_port(*_args: Any, **_kwargs: Any) -> Any:
-            assert case == "pidless"
+            assert case.startswith("pidless")
             raise ConnectionRefusedError(errno.ECONNREFUSED, "fixture: no listener")
 
         monkeypatch.setattr("socket.create_connection", closed_port)
@@ -470,7 +477,7 @@ def test_publication_uses_recorded_storage_not_the_missing_predecessor_enrollmen
         )
         with monkeypatch.context() as native_owner:
             native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: 302)
-            bind_retirement_store(chosen, 40232, operations=None)
+            bind_retirement_store(chosen, 40232, operations=operations)
 
         def publish() -> None:
             RetirementPublicationRouting(routing, root, chosen.db_path).publish_active_with_previous_guarded(
@@ -488,7 +495,7 @@ def test_publication_uses_recorded_storage_not_the_missing_predecessor_enrollmen
                 assert table is not None and table.get("active") is None and table["previous"] == old.to_dict()
             else:
                 assert routing.read_active_endpoint(root, verify_listener=False) == old
-        if missing or case == "inconsistent":
+        if missing or case in {"inconsistent", "pidless-held"}:
             assert initial.exact_end_worktree_held("held")
     finally:
         initial.close()
