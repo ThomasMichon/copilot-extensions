@@ -50,11 +50,12 @@ def reopen_facade(
     monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
     monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
 
-    def reopen(transport: _FakeTransport) -> tuple[CoreV2SessionFacade, Database]:
+    def reopen(transport: _FakeTransport, *, shared_core: bool = False) -> tuple[CoreV2SessionFacade, Database]:
         db = Database(tmp_path / "bridge.db")
-        registry = SessionRegistryStore(tmp_path / "registry.db")
+        registry = SessionRegistryStore(tmp_path / ("core_v2.db" if shared_core else "registry.db"))
         engine = SessionEngine(
-            tmp_path / "ops.db", reconciler=RegistrationReconciler(attach_fn=_fake_attach),
+            tmp_path / ("core_v2.db" if shared_core else "ops.db"),
+            reconciler=RegistrationReconciler(attach_fn=_fake_attach),
             driver_factory=lambda connected: _FakeDriver(connected, registry),
         )
         return CoreV2SessionFacade(
@@ -1108,6 +1109,7 @@ async def test_same_key_end_retries_retained_ssh_cleanup_before_strict_census(
     from ssh_manager import manager as ssh_manager_module
     from ssh_manager.generated_profile import GeneratedHostProfile
 
+    from agent_bridge.core_v2 import end_observer
     from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
     from agent_bridge.session_host.ssh_transport import MeshSshTransport
     from test_core_v2_driver_transport import _list_json, _sample_hint
@@ -1120,6 +1122,8 @@ async def test_same_key_end_retries_retained_ssh_cleanup_before_strict_census(
     mesh = MeshSshTransport("fixture", generated=profile, generated_identity=("/fixture", "a" * 32))
     mesh._identity = ("/fixture", "a" * 32)
     venue = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"])
+    venue._remote_dir = "/fixture"
+    venue.end_observer = end_observer.ObserverBundle("driver.pyz", 10, "b" * 64)
     config = mesh.ssh_config().config_file
     assert config is not None
     path = Path(config)
@@ -1173,6 +1177,25 @@ async def test_same_key_end_retries_retained_ssh_cleanup_before_strict_census(
         if can_finish:
             proc.returncode = 0
 
+    regular_list = end_observer.list_verified_bundle
+
+    async def verify_final_bundle(reader: DriverRemoteVenueTransport, *_args: object) -> str:
+        assert reader._transport is not mesh and not path.exists()
+        return "MATCH"
+
+    async def list_after_cleanup(
+        reader: DriverRemoteVenueTransport, bundle: str, session_id: str, *, require_complete: bool,
+    ) -> list[HostRegistration]:
+        nonlocal retry_censuses
+        if reader is venue:
+            return await regular_list(reader, bundle, session_id, require_complete=require_complete)
+        assert reader._transport is not mesh and not path.exists() and require_complete
+        assert reader._transport._selected_generated == profile and child.returncode is not None
+        retry_censuses += 1
+        return await original.list_registrations_for_end(session_id)
+
+    monkeypatch.setattr(DriverRemoteVenueTransport, "_verify_remote_bundle", verify_final_bundle)
+    monkeypatch.setattr(end_observer, "list_verified_bundle", list_after_cleanup)
     monkeypatch.setattr(venue, "launch", launch)
     monkeypatch.setattr(venue, "open_tunnel", original.open_tunnel)
     monkeypatch.setattr(venue, "_ensure_bundle", AsyncMock(return_value="/fixture/driver.pyz"))
@@ -3495,6 +3518,101 @@ async def test_cold_owner_heartbeat_retries_dormant_unsent_end_with_backoff(
         assert receipt is not None and receipt.result is None
         assert after._require_record(sid).state is SessionState.STOPPED
         assert transport.launch_calls == 1 and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_retirement_retries_after_abrupt_exit_between_durable_stores(
+    reopen_facade: Callable[..., tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    import os
+    import subprocess
+    import textwrap
+
+    from agent_procutil import no_window_kwargs
+    from zdd import process_exit, routing
+    from agent_bridge.core_v2.end_retirement import commit_end_retirement
+
+    sid, worktree = "split-durable-transition", "split-assignment"
+    before, db = reopen_facade(transport := _FakeTransport(), shared_core=True)
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        await before.stop_session(sid, force=True, reap_host=True)
+        assert db.reserve_worktree_ownership(worktree, sid, now=time.time())
+        assert before._retain_end_worktree(sid, receipt=None)
+        db.create_session("unrelated", "unrelated", None, str(tmp_path), "local", "stopped", time.time())
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+
+    route = tmp_path / "route"
+    script = textwrap.dedent("""
+        import os, sys
+        from pathlib import Path
+        from types import SimpleNamespace
+        from zdd import routing
+        from agent_bridge.core_v2.end_retirement import commit_end_retirement
+        from agent_bridge.core_v2.operations import OperationStore
+        from agent_bridge.core_v2.session_view import SessionRegistryStore
+        from agent_bridge.db import Database
+        from agent_bridge.retirement_store import storage_boundary
+
+        root, sid = Path(sys.argv[1]), sys.argv[2]
+        route = root / 'route'
+        owner, _ = routing.publish_active_with_previous_guarded(
+            route, bind='127.0.0.1', port=41001, pid=os.getpid(),
+            attest_storage=lambda _: storage_boundary(route, root / 'bridge.db'),
+        )
+        db = Database(root / 'bridge.db')
+        registry = SessionRegistryStore(root / 'core_v2.db')
+        operations = OperationStore(root / 'core_v2.db')
+        operations.end_writer_route, operations.end_writer_port = route, owner.port
+        facade = SimpleNamespace(
+            _legacy_db=lambda: db, _registry=registry, _engine=SimpleNamespace(_store=operations),
+            _flush_meta_patches_sync=lambda: None,
+        )
+        delete = db.delete_session
+        def crash_after_commit(*args, **kwargs):
+            delete(*args, **kwargs)
+            os._exit(73)
+        db.delete_session = crash_after_commit
+        commit_end_retirement(facade, registry.get(sid))
+    """)
+    result = await asyncio.to_thread(lambda: subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), sid], capture_output=True, timeout=8,
+        encoding="utf-8", errors="replace", **no_window_kwargs(),
+    ))
+    assert result.returncode == 73, result.stderr
+    predecessor = routing.read_active_endpoint(route, verify_listener=False)
+    assert predecessor is not None and predecessor.pid is not None and predecessor.process_start_time is not None
+    assert process_exit.observe_original_exit(predecessor.pid, predecessor.process_start_time)
+    from agent_bridge.retirement_store import bind_retirement_store, same_retirement_store
+    from agent_bridge.routing_state import RetirementPublicationRouting
+
+    path = tmp_path / "bridge.db"
+    assert not same_retirement_store(path, predecessor, original_exited=True)
+    after, db = reopen_facade(transport, shared_core=True)
+    try:
+        bind_retirement_store(db, 41002, operations=after.engine._store.owner_store_identity)
+        successor, _ = RetirementPublicationRouting(routing, route, path).publish_active_with_previous_guarded(
+            route, bind="127.0.0.1", port=41002, pid=os.getpid(), expected_active=predecessor,
+            demote_existing=True,
+        )
+        after.engine._store.end_writer_route, after.engine._store.end_writer_port = route, predecessor.port
+        record = after._require_record(sid)
+        assert db.get_session(sid) is None and record.exact_end_phase == "deleting"
+        with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
+            commit_end_retirement(after, record)
+        assert after._require_record(sid).exact_end_phase == "deleting"
+        after.engine._store.end_writer_port = successor.port
+        commit_end_retirement(after, record)
+        commit_end_retirement(after, record)
+        assert after._registry.is_ended(sid)
+        assert db.get_session("unrelated") is not None and db.get_worktree_ownership(worktree) is None
+        assert transport.launch_calls == 1 and transport.stop_calls == 1
     finally:
         await after.shutdown_core_v2()
         db.close()

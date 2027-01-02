@@ -596,7 +596,7 @@ def _finish_transferred(
             if read_fence(facade._registry, sid) is not None:
                 return False
         return facade._engine._coordinator._store.clear_end_preparation(
-            scope=op.scope, dedup_key=op.dedup_key, owner=owner,
+            scope=op.scope, dedup_key=op.dedup_key, owner=owner, route_guard_held=write_guard is not None,
         )
 
 

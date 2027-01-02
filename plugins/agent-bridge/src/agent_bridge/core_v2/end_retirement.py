@@ -6,14 +6,16 @@ import json
 import sqlite3
 import time
 import contextlib
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from .end_observer import ObserverBundle
-from .store_identity import owner_read_blocks
+from .store_identity import owner_read_blocks, verify_open_store
 
 if TYPE_CHECKING:
     from .actor import SessionActor
+    from .actor_types import SessionSnapshot
     from .facade import CoreV2SessionFacade
     from .session_view import CoreV2SessionRecord, SessionRegistryStore
 
@@ -47,6 +49,41 @@ class UnqualifiedEndFence(ValueError):
 
 def end_stop_scope(session_id: str, *, internal: bool) -> str:
     return f"unkeyed-end:{session_id}" if internal else f"session:{session_id}"
+
+
+def sync_record(
+    facade: CoreV2SessionFacade, snap: SessionSnapshot, acp_session_id: str | None,
+    background_recovery_enabled: bool | None, preserve_ownership: bool,
+) -> None:
+    from .adopted_reconcile import sync_effective_state
+    from .session_view import STATE_TO_STATUS
+    from .transports import TransportUnavailableError
+
+    sid, state = snap.session_id, sync_effective_state(facade, snap)
+    preserve_ownership = preserve_ownership or bool(
+        getattr(facade._engine.get_actor(sid), "_preserve_end_ownership", False)
+    )
+    status = STATE_TO_STATUS[state].value
+
+    def update_registry() -> None:
+        facade._registry.update_runtime(
+            sid, state=state, launch_id=snap.launch_id, last_acked=snap.last_acked,
+            acp_session_id=acp_session_id, background_recovery_enabled=background_recovery_enabled,
+        )
+
+    if preserve_ownership and (store := facade._engine._store).end_writer_route is not None:
+        db = facade._legacy_db()
+        if db is None:
+            raise TransportUnavailableError("session-end-retirement-store-unconfirmed")
+        with db._runtime_transaction(write=True, membership=True) as conn, store.end_writer_admission():
+            update_registry()
+            conn.execute(
+                "UPDATE sessions SET status=?,pid=NULL,acp_session_id=COALESCE(?,acp_session_id),updated_at=? WHERE id=?",
+                (status, acp_session_id, time.time(), sid),
+            )
+        return
+    update_registry()
+    facade._sync_legacy_db_status(sid, status, acp_session_id=acp_session_id, preserve_ownership=preserve_ownership)
 
 
 async def verify_end_replay_absence(
@@ -200,7 +237,6 @@ def read_fence(store: SessionRegistryStore, session_id: str) -> EndFence | None:
 def retain_end_worktree(
     facade: CoreV2SessionFacade, session_id: str, *, receipt: tuple[str, str] | None,
 ) -> int:
-    from agent_bridge.db_end_retirement import exact_end_writer_admission
     from .driver_transport import DriverRemoteVenueTransport
 
     db = facade._legacy_db()
@@ -211,7 +247,7 @@ def retain_end_worktree(
     if record.exact_end_phase == "deleting" and db.get_session(session_id) is None:
         return 0
     facade._ensure_db_session_row(db, record, session_id)
-    route = facade._engine._store.end_writer_route
+    store = facade._engine._store
     transport = facade._transports.get(session_id)
     observer = transport.end_observer if isinstance(transport, DriverRemoteVenueTransport) else None
     newly_fenced = False
@@ -219,21 +255,104 @@ def retain_end_worktree(
 
     def prepare() -> int:
         nonlocal newly_fenced, revision
-        with exact_end_writer_admission(route):
-            newly_fenced = read_fence(registry, session_id) is None
-            revision = persist_fence(registry, session_id, "stopping", receipt=receipt, observer=observer)
+        newly_fenced = read_fence(registry, session_id) is None
+        revision = persist_fence(registry, session_id, "stopping", receipt=receipt, observer=observer)
         return revision
 
     try:
-        if route is None:
+        if store.end_writer_route is None:
             return int(db.retain_worktree_for_exact_end(session_id, revision=prepare()))
-        return int(db.retain_worktree_for_exact_end(session_id, prepare=prepare))
+        return int(db.retain_worktree_for_exact_end(session_id, prepare=prepare, write_guard=store.end_writer_admission))
     except Exception:
         if newly_fenced and revision is not None:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(Exception), store.end_writer_admission():
                 if not db.exact_end_worktree_held(session_id):
                     persist_fence(registry, session_id, None, expected_revision=revision)
         raise
+
+
+def withdraw_end_worktree(facade: CoreV2SessionFacade, sid: str, revision: int) -> bool:
+    db = facade._legacy_db()
+    if db is None or not callable(getattr(db, "withdraw_exact_end_worktree_hold", None)):
+        return False
+    store = facade._engine._store
+    guard = store.end_writer_admission
+    db.withdraw_exact_end_worktree_hold(sid, revision, **({"write_guard": guard} if store.end_writer_route else {}))
+    with guard():
+        if db.exact_end_worktree_held(sid):
+            return False
+        persist_fence(facade._registry, sid, None, expected_revision=revision)
+        return True
+
+
+def commit_end_retirement(facade: CoreV2SessionFacade, record: CoreV2SessionRecord) -> None:
+    from agent_bridge.db_end_retirement import _HOLD_PATH, retirement_held_sql
+    from .transports import TransportUnavailableError
+
+    sid = record.session_id
+    db = facade._legacy_db()
+    registry, operations = facade._registry, facade._engine._store
+    if operations.end_writer_route is None:
+        facade._flush_meta_patches_sync()
+        if db is not None and callable(getattr(db, "delete_session", None)):
+            persist_fence(registry, sid, "deleting")
+            db.delete_session(sid, release_ownership=True)
+        facade._complete_end_retirement(sid)
+        return
+    if db is None:
+        raise TransportUnavailableError("session-end-retirement-store-unconfirmed")
+
+    def current_record() -> CoreV2SessionRecord:
+        current = registry.get(sid)
+        if (
+            current is None or current.created_at != record.created_at
+            or current.venue_id != record.venue_id or current.launch_id is not None
+        ):
+            raise TransportUnavailableError("session-end-launch-changed")
+        return current
+
+    @contextlib.contextmanager
+    def write_guard() -> Iterator[None]:
+        with operations.end_writer_admission():
+            if (
+                verify_open_store(db.owner_database_identity, db.db_path) is None
+                or verify_open_store(registry.owner_store_identity, registry._db_path) is None
+                or verify_open_store(operations.owner_store_identity, operations._db_path) is None
+            ):
+                raise TransportUnavailableError("session-end-retirement-store-unconfirmed")
+            yield
+
+    settled = False
+
+    def prepare(legacy: sqlite3.Connection) -> bool:
+        nonlocal settled
+        row = legacy.execute(
+            f"SELECT CASE WHEN {retirement_held_sql()} THEN json_extract(s.config_json,?) END "
+            "FROM sessions s WHERE s.id=?",
+            (_HOLD_PATH, sid),
+        ).fetchone()
+        if row is None and registry.get(sid) is None and registry.is_ended(sid):
+            settled = True
+            return False
+        current_record()
+        fence = read_fence(registry, sid)
+        if fence is None or (
+            fence.phase != "deleting" if row is None else row[0] != fence.revision
+        ):
+            raise TransportUnavailableError("session-end-retirement-custody-unconfirmed")
+        facade._flush_meta_patches_sync()
+        persist_fence(registry, sid, "deleting")
+        return True
+
+    db.delete_session(sid, release_ownership=True, write_guard=write_guard, prepare_retirement=prepare)
+    if settled:
+        return
+    with db._runtime_transaction(write=True) as legacy, write_guard():
+        if current_record().exact_end_phase != "deleting" or legacy.execute(
+            "SELECT 1 FROM sessions WHERE id=?", (sid,),
+        ).fetchone() is not None:
+            raise TransportUnavailableError("session-end-retirement-incomplete")
+        facade._complete_end_retirement(sid)
 
 
 def persist_fence(

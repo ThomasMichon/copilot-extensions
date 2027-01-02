@@ -77,7 +77,7 @@ def _core_retirement_held(legacy_path: Path, *, timeout: float) -> bool:
 
 
 @contextmanager
-def exact_end_writer_admission(root: Path | None) -> Iterator[None]:
+def exact_end_writer_admission(root: Path | None, *, expected_port: int | None = None) -> Iterator[None]:
     if root is None:
         yield
         return
@@ -92,6 +92,7 @@ def exact_end_writer_admission(root: Path | None) -> Iterator[None]:
         if (
             endpoint is None or endpoint.pid != pid or not endpoint.process_start_time
             or diagnostics.process_start_time(pid) != endpoint.process_start_time
+            or (expected_port is not None and endpoint.port != expected_port)
         ):
             raise TransportUnavailableError("session-end-writer-demoted")
         yield

@@ -413,19 +413,19 @@ cutovers nor substitutes for the effective-config conditional-repair contract.
 A reconcile failure does not publish a success manifest or fall back to
 stop/rebuild.
 
-Guarded publication and central retirement verify the live predecessor's
-store against its recorded native process identity and the opened store
-files. An empty incoming store cannot authorize retiring a different writer.
-An older live predecessor without a store record cannot be qualified by
-an incoming configuration path alone.
+Guarded publication records the selected storage boundary with the route.
+After a crash, that record and coherent durable retirement state can qualify
+the original stores without a report from the outgoing process. A missing
+or mismatched boundary is not repaired from the incoming configuration.
+Only a proven local reservation can be replaced without naming a process
+to signal. Central retirement still requires pinned native identities.
 Conditional publication needs a store check from its captured runtime and
 refuses before changing the route when that evidence is absent or retirement
 is held. No ordinary CLI path supplies trusted capture evidence for a legacy
 incumbent; it does not fall back to ambient configuration. A pinned central
 signal can distinguish a fully paired hold owned by the routed successor in
-a verified process domain; ambiguous or older
-custody still blocks the signal. This does not authorize handing off an
-unresolved retirement.
+a verified process domain; ambiguous or older custody still blocks the
+signal. Recovery of a selected writer need not wait for unrelated cleanup.
 
 Rollback validates the captured older predecessor rather than requiring the
 target version and permits undrain only after that same native process is
@@ -786,14 +786,16 @@ SSH-backed container rows can use this read path without Linux stop authority.
 Startup reconciles pending turn receipts under the lease and the turn lock.
 Final retirement joins outstanding mesh commands before deletion, and a
 failed deletion leaves the original proof path available to a retry.
-While retirement is unresolved, the current writer refuses cutover, and a
-previous reader cannot rebuild the held venue or move its worktree assignment.
-The drain contract does not authenticate a successor's ability to preserve
-those fences. Until it can, an unresolved retirement blocks cutover rather
-than assuming a version or a reachable endpoint is proof of safe ownership.
+While retirement is unresolved, ordinary selection may move to a successor
+that opened the verified shared stores, leaving the receipt and assignment
+held. An unresolved legacy/Core deletion split still blocks demotion of its
+live writer; a confirmed exit permits recovery against the verified stores.
+A previous reader cannot rebuild the held venue or move its assignment.
 Normal startup, Source startup, and ordinary installer deployment check the
 shared assignment store and preparation ledger before publishing over a live
-predecessor. A demoted writer cannot begin exact preparation. Central fallback
+predecessor. A demoted writer cannot begin or advance exact retirement. The
+legacy deletion and ownership release are one transaction; its durable Core
+fence makes a retry safe if the writer exits before finalizing Core. Central fallback
 repeats the check at the identity-pinned signal without holding the writer
 lease while waiting for exit. Confirmed predecessor exit remains eligible
 for durable recovery.

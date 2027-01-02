@@ -43,6 +43,42 @@ def _store_ids(path: Path) -> tuple[str, tuple[int, int], tuple[int, int] | None
     return hashlib.sha256(address).hexdigest(), legacy, operations
 
 
+def storage_boundary(root: Path, database: Path) -> str:
+    directory = root.lstat()
+    if not stat.S_ISDIR(directory.st_mode) or not directory.st_ino:
+        raise ValueError("Bridge state root is not an identifiable directory")
+    address = os.path.normcase(str(root.resolve(strict=True)))
+    state = (address, directory.st_dev, directory.st_ino, _store_ids(database))
+    return hashlib.sha256(os.fsencode(repr(state))).hexdigest()
+
+
+def attest_selected_storage(root: Path, database: Path, endpoint: Endpoint) -> str | None:
+    """Commit a storage boundary with selection only when the incoming stores were opened."""
+    try:
+        boundary = storage_boundary(root, database)
+        if same_retirement_store(database, endpoint) and storage_boundary(root, database) == boundary:
+            return boundary
+    except (OSError, RuntimeError, sqlite3.Error, ValueError):
+        pass
+    return None
+
+
+class StoragePublication:
+    """Keep the incoming storage admission in the same route transaction."""
+
+    def __init__(self, root: Path, database: Path) -> None:
+        self.root, self.database = root, database
+        self.required_boundary: str | None = None
+
+    def attest(self, endpoint: Endpoint) -> str | None:
+        from zdd.routing import ActivePublicationRefused
+
+        boundary = attest_selected_storage(self.root, self.database, endpoint)
+        if self.required_boundary is not None and boundary != self.required_boundary:
+            raise ActivePublicationRefused("incoming retirement store could not be verified")
+        return boundary
+
+
 def operation_owner_identity(manager: SessionManager) -> StoreIdentity | None:
     from .core_v2.facade import CoreV2SessionFacade
 

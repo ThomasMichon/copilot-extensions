@@ -56,7 +56,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
-from . import publication_history, routing_persistence
+from . import publication_history, routing_persistence, storage_binding
 
 log = logging.getLogger("zdd")
 
@@ -343,7 +343,7 @@ def _atomic_write(path: Path, data: dict[str, Any]) -> None:
     if publication_history.KEY in previous and publication_history.read(previous) is None:
         log.error("Publication history unavailable; prior negative proofs invalidated")
     history = publication_history.updated(previous, data)
-    following = {**data, publication_history.KEY: history}
+    following = storage_binding.carry_storage(previous, {**data, publication_history.KEY: history})
     # Persist conservative custody before making the new route visible. A
     # daemon can admit work as soon as another process sees the renamed route.
     protected = {**previous, publication_history.KEY: history}
@@ -414,6 +414,7 @@ def _publish_active_unlocked(
     demote_existing: bool = False,
     process_start_time: str | None = None,
     capture_process_identity: bool = True,
+    attest_storage: Callable[[Endpoint], str | None] | None = None,
 ) -> tuple[Endpoint, Endpoint | None]:
     # diagnostics also imports routing; resolve the shared primitive at call time.
     from .diagnostics import process_start_time as read_process_start_time
@@ -443,6 +444,7 @@ def _publish_active_unlocked(
         process_start_time=process_start_time,
     )
     table: dict[str, Any] = {"active": new_active.to_dict()}
+    storage_binding.attest_active_storage(table, attest_storage(new_active) if attest_storage is not None else None)
 
     demoted = None
     if demote_existing:
@@ -596,6 +598,7 @@ def publish_active_with_previous_guarded(
     require_expected_active: bool = True,
     process_start_time: str | None = None,
     lock_deadline: float | None = None,
+    attest_storage: Callable[[Endpoint], str | None] | None = None,
 ) -> tuple[Endpoint, Endpoint | None]:
     """Publish active while validating the current active row under the lock.
 
@@ -626,6 +629,7 @@ def publish_active_with_previous_guarded(
             generation=generation,
             demote_existing=demote_existing,
             process_start_time=process_start_time,
+            attest_storage=attest_storage,
         )
 
 
@@ -717,6 +721,7 @@ def restore_previous_if_owner(
                 process_start_time=previous.process_start_time,
             )
             table["active"] = restored.to_dict()
+            storage_binding.attest_active_storage(table, storage_binding.storage_boundary(data, previous.to_dict()))
         _atomic_write(routing_table_path(config_dir), table)
         return True
 

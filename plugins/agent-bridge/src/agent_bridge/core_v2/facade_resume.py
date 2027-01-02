@@ -512,19 +512,15 @@ class _FacadeResumeMixin:
 
     def _remove_ended_session(self, sid: str, snap: SessionSnapshot, *, native: bool = False) -> CoreV2SessionView:
         from agent_bridge.session_status import SessionStatus
-        from .end_retirement import persist_fence
+        from .end_retirement import commit_end_retirement
 
         facade = cast("CoreV2SessionFacade", self)
         self._cancel_queued_resume(sid)
-        facade._flush_meta_patches_sync()
-        final_view = facade._view_from_record(facade._require_record(sid), snapshot=snap)
+        record = facade._require_record(sid)
+        final_view = facade._view_from_record(record, snapshot=snap)
         final_view.status = SessionStatus.ENDED
-        db = facade._legacy_db()
         try:
-            if db is not None and callable(getattr(db, "delete_session", None)):
-                persist_fence(facade._registry, sid, "deleting")
-                db.delete_session(sid, release_ownership=True)
-            self._complete_end_retirement(sid)
+            commit_end_retirement(facade, record)
         except Exception as exc:
             if native:
                 raise RuntimeError("native_end_unconfirmed") from exc
@@ -718,18 +714,14 @@ class _FacadeResumeMixin:
         return bool(callable(held) and held(sid))
 
     async def _withdraw_end_assignment(self, sid: str, revision: int) -> bool:
-        from .end_retirement import persist_fence, wake_released_end_drains
+        from .end_retirement import wake_released_end_drains, withdraw_end_worktree
 
         facade = cast("CoreV2SessionFacade", self)
-        db = facade._legacy_db()
-        if db is not None and callable(getattr(db, "withdraw_exact_end_worktree_hold", None)):
-            await asyncio.to_thread(db.withdraw_exact_end_worktree_hold, sid, revision)
-            if not await asyncio.to_thread(db.exact_end_worktree_held, sid):
-                await asyncio.to_thread(persist_fence, facade._registry, sid, None, expected_revision=revision)
-                self._sync_actor_end_hold(sid)
-                if not self._end_assignment_held(sid):
-                    wake_released_end_drains(facade, sid, released=True)
-                    return True
+        if await asyncio.to_thread(withdraw_end_worktree, facade, sid, revision):
+            self._sync_actor_end_hold(sid)
+            if not self._end_assignment_held(sid):
+                wake_released_end_drains(facade, sid, released=True)
+                return True
         return False
 
     def _require_end_not_busy(

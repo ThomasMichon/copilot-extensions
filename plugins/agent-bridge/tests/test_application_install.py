@@ -38,6 +38,28 @@ def _source_config(root: Path, *, relay: bool) -> SimpleNamespace:
     return SimpleNamespace(bind="127.0.0.1", enable_credential_relay=relay, db_path=path)
 
 
+def _source_fixture_predecessor(root: Path, monkeypatch: pytest.MonkeyPatch, *, pid: int, version: str) -> Endpoint:
+    from agent_bridge import retirement_store
+    from agent_bridge.db import Database
+    from agent_procutil._daemon_instance_identity import birth_identity
+    from zdd import process_exit, routing
+
+    native_start = diagnostics.process_start_time
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda who: str(pid) if who == pid else native_start(who))
+    monkeypatch.setattr(retirement_store, "birth_identity", lambda who: f"fixture:{pid}" if who == pid else birth_identity(who))
+    observe = process_exit.observe_original_exit
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda who, start: False if who == pid else observe(who, start))
+    endpoint = routing.publish_active(root, bind="127.0.0.1", port=32000, pid=pid, version=version)
+    db = Database(root / "bridge.db")
+    try:
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: pid)
+            retirement_store.bind_retirement_store(db, endpoint.port, operations=None)
+    finally:
+        db.close()
+    return endpoint
+
+
 @pytest.mark.parametrize("exit_code", [0, 1, 78])
 def test_application_start_uses_installed_callback_and_retains_failure(
     monkeypatch: pytest.MonkeyPatch, exit_code: int,
@@ -511,9 +533,7 @@ async def test_source_lifespan_defers_route_identity_and_attachment_until_ready(
     monkeypatch.setenv("AGENT_BRIDGE_SELF_RETIRE", "0")
     monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(root / "absent.yaml"))
     monkeypatch.setattr(runtime_version, "__version__", GENERATION)
-    previous = routing.publish_active(
-        root, bind="127.0.0.1", port=32000, pid=10, version="previous",
-    )
+    previous = _source_fixture_predecessor(root, monkeypatch, pid=10, version="previous")
     marker = root / runtime_version.RUNNING_VERSION_FILE
     marker.write_text('{"pid":10,"version":"previous"}', encoding="utf-8")
     previous_identity = marker.read_bytes()
@@ -640,15 +660,13 @@ async def test_source_adopts_tcp_relay_only_after_fresh_start_or_predecessor_exi
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, predecessor: bool,
 ) -> None:
     from agent_bridge import app as app_module, runtime_version, source_start
-    from zdd import routing
-
     monkeypatch.setattr(agent_bridge, "__version__", GENERATION)
     monkeypatch.setattr(runtime_version, "__version__", GENERATION)
     monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(tmp_path))
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
     (tmp_path / "current-version").write_text(GENERATION, encoding="utf-8")
     if predecessor:
-        routing.publish_active(tmp_path, bind="127.0.0.1", port=32000, pid=101, version="old")
+        _source_fixture_predecessor(tmp_path, monkeypatch, pid=101, version="old")
     calls = []
     waiting, exited = asyncio.Event(), asyncio.Event()
 
@@ -704,7 +722,7 @@ async def test_source_retries_host_attachment_after_native_exit_without_stopping
     monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(tmp_path))
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
     (tmp_path / "current-version").write_text(GENERATION, encoding="utf-8")
-    routing.publish_active(tmp_path, bind="127.0.0.1", port=32000, pid=101, version="old")
+    _source_fixture_predecessor(tmp_path, monkeypatch, pid=101, version="old")
     calls = []
 
     async def reattach(*, recover_cold: bool, recover_exact_ends: bool) -> int:

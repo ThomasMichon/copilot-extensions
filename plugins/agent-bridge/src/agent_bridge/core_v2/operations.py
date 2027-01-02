@@ -17,7 +17,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -155,6 +155,7 @@ class OperationStore:
         from .store_identity import ensure_store_identity, verify_open_store
 
         self.end_writer_route: Path | None = None
+        self.end_writer_port: int | None = None
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -205,7 +206,7 @@ class OperationStore:
         digest = payload_hash(payload)
         ts = time.time() if now is None else float(now)
 
-        with self._lock:
+        with (self.end_writer_admission() if kind == "end-stop" else nullcontext()), self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 if kind == "stop" and self._conn.execute(
@@ -296,7 +297,7 @@ class OperationStore:
         operation_scope = scope.removeprefix("end-target:")
         if not operation_scope or operation_scope == scope:
             raise ValueError("End binding requires an end-target scope")
-        with self._full_sync_end_write():
+        with self.end_writer_admission(), self._full_sync_end_write():
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 previous = self._conn.execute(
@@ -356,8 +357,13 @@ class OperationStore:
             finally:
                 self._conn.execute(f"PRAGMA synchronous={previous_sync:d}")
 
-    def _write_end_result(self, sql: str, args: tuple[Any, ...]) -> bool:
-        with self._full_sync_end_write():
+    def end_writer_admission(self) -> AbstractContextManager[None]:
+        from agent_bridge.db_end_retirement import exact_end_writer_admission
+
+        return exact_end_writer_admission(self.end_writer_route, expected_port=self.end_writer_port)
+
+    def _write_end_result(self, sql: str, args: tuple[Any, ...], *, require_writer: bool = False) -> bool:
+        with (self.end_writer_admission() if require_writer else nullcontext()), self._full_sync_end_write():
             return self._conn.execute(sql, args).rowcount == 1
 
     def reserve_end_preparation(
@@ -365,9 +371,7 @@ class OperationStore:
         birth: dict[str, object] | None = None, absence_only: bool = False,
     ) -> bool:
         """One process and key own exact-stop preparation for a session."""
-        from agent_bridge.db_end_retirement import exact_end_writer_admission
-
-        with exact_end_writer_admission(self.end_writer_route):
+        with self.end_writer_admission():
             return self._reserve_end_preparation(
                 scope=scope, alternate=alternate, dedup_key=dedup_key, owner=owner, birth=birth,
                 absence_only=absence_only,
@@ -462,6 +466,7 @@ class OperationStore:
             "AND json_extract(result_json,'$.preparing')=? AND json_type(result_json,'$.attempted') IS NULL "
             "AND json_type(result_json,'$.recovery') IS NULL AND json_type(result_json,'$.local_teardown') IS NULL",
             (json.dumps(forward), time.time(), scope, dedup_key, owner),
+            require_writer=True,
         )
 
     def transfer_unsent_end_preparation(
@@ -479,12 +484,13 @@ class OperationStore:
             (replacement, json.dumps(birth), time.time(), scope, dedup_key, owner, json.dumps(expected)),
         )
 
-    def clear_end_preparation(self, *, scope: str, dedup_key: str, owner: str) -> bool:
+    def clear_end_preparation(self, *, scope: str, dedup_key: str, owner: str, route_guard_held: bool = False) -> bool:
         return self._write_end_result(
             "UPDATE v2_operations SET result_json=NULL, updated_at=? WHERE scope=? AND dedup_key=? "
             "AND kind='end-stop' AND status='pending' AND json_extract(result_json,'$.preparing')=? "
             "AND json_type(result_json,'$.attempted') IS NULL AND json_type(result_json,'$.local_teardown') IS NULL",
             (time.time(), scope, dedup_key, owner),
+            require_writer=not route_guard_held,
         )
 
     def has_retirement_witness(self) -> bool:
@@ -530,10 +536,13 @@ class OperationStore:
                 update + where + " AND json_extract(result_json,'$.preparing')=? "
                 "AND json_type(result_json,'$.recovery') IS NULL",
                 (*args, owner),
+                require_writer=True,
             )
         if expected is not None:
-            return self._write_end_result(update + where + " AND json(result_json)=json(?)", (*args, json.dumps(expected)))
-        return self._write_end_result(update + where + " AND result_json IS NULL", args)
+            return self._write_end_result(
+                update + where + " AND json(result_json)=json(?)", (*args, json.dumps(expected)), require_writer=True,
+            )
+        return self._write_end_result(update + where + " AND result_json IS NULL", args, require_writer=True)
 
     def set_end_stop_attempted(
         self, *, scope: str, dedup_key: str, registration: dict[str, Any] | None,
@@ -548,12 +557,14 @@ class OperationStore:
             changed = self._write_end_result(
                 "UPDATE v2_operations SET result_json=?, updated_at=?" + where + " AND result_json IS NULL",
                 (json.dumps(witness) if registration is not None else None, time.time(), scope, dedup_key),
+                require_writer=True,
             )
         elif registration is None:
             changed = self._write_end_result(
                 "UPDATE v2_operations SET result_json=json_remove(result_json,'$.attempted'), updated_at=?"
                 + where + " AND json_extract(result_json,'$.preparing')=?",
                 (time.time(), scope, dedup_key, owner),
+                require_writer=True,
             )
         else:
             changed = self._write_end_result(
@@ -562,6 +573,7 @@ class OperationStore:
                 "AND json_type(result_json,'$.attempted') IS NULL "
                 "AND json_type(result_json,'$.recovery') IS NULL",
                 (json.dumps(witness), time.time(), scope, dedup_key, owner),
+                require_writer=True,
             )
         if not changed:
             raise RuntimeError("End stop receipt changed before dispatch")
@@ -580,6 +592,7 @@ class OperationStore:
             "AND json_type(result_json,'$.local_teardown') IS NULL "
             "AND json_type(result_json,'$.recovery') IS NULL",
             (encoded, time.time(), scope, dedup_key, owner),
+            require_writer=True,
         )
 
     def recoverable_end_keys(self, keyed_scopes: dict[str, str]) -> set[str]:
@@ -638,7 +651,14 @@ class OperationStore:
         error: str | None,
         ts: float,
     ) -> OperationRecord:
-        with self._lock:
+        exact = False
+        if self.end_writer_route is not None:
+            with self._lock:
+                exact = self._conn.execute(
+                    "SELECT 1 FROM v2_operations WHERE scope=? AND dedup_key=? AND kind='end-stop'",
+                    (scope, dedup_key),
+                ).fetchone() is not None
+        with (self.end_writer_admission() if exact else nullcontext()), self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 cur = self._conn.execute(
@@ -646,9 +666,9 @@ class OperationStore:
                     UPDATE v2_operations
                     SET status = ?, result_json = ?, error = ?, updated_at = ?
                     WHERE scope = ? AND dedup_key = ?
-                    AND (kind != 'end-stop' OR (status='pending' AND result_json IS NULL))
+                    AND (kind != 'end-stop' OR (? AND status='pending' AND result_json IS NULL))
                     """,
-                    (status.value, result_json, error, ts, scope, dedup_key),
+                    (status.value, result_json, error, ts, scope, dedup_key, exact or self.end_writer_route is None),
                 )
                 if cur.rowcount == 0:
                     protected = self._conn.execute(

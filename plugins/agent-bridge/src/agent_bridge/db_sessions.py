@@ -333,11 +333,14 @@ class _SessionsMixin:
 
     def retain_worktree_for_exact_end(
         self, session_id: str, *, revision: int | None = None, prepare: Callable[[], int] | None = None,
+        write_guard: EndRecoveryWriteGuard | None = None,
     ) -> int:
         from .db_end_retirement import retain_assignment
 
         self = cast("Database", self)
-        with self._runtime_transaction(write=True, full_sync=True, membership=True) as conn:
+        with ExitStack() as guard, self._runtime_transaction(write=True, full_sync=True, membership=True) as conn:
+            if write_guard is not None:
+                guard.enter_context(write_guard())
             return retain_assignment(conn, session_id, revision=prepare() if prepare is not None else revision)
 
     def withdraw_exact_end_worktree_hold(
@@ -649,18 +652,24 @@ class _SessionsMixin:
             if not self._is_core_v2_target_json(r["target_json"])
         ]
 
-    def delete_session(self, session_id: str, *, release_ownership: bool = False) -> None:
+    def delete_session(
+        self, session_id: str, *, release_ownership: bool = False,
+        write_guard: EndRecoveryWriteGuard | None = None,
+        prepare_retirement: Callable[[sqlite3.Connection], bool] | None = None,
+    ) -> None:
         from .db_end_retirement import release_or_transfer_worktree_ownership_in_tx, remove_retirement_hold_for_deletion
 
         self = cast("Database", self)
         self.flush()
-        with self._write_lock:
+        with self._write_lock, ExitStack() as guard:
             conn = self._get_conn()
             previous_sync = int(conn.execute("PRAGMA synchronous").fetchone()[0]) if release_ownership else None
             if previous_sync is not None:
                 conn.execute("PRAGMA synchronous=FULL")
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if write_guard is not None:
+                    guard.enter_context(write_guard())
                 recovery_held = self._retained_recovery_held_predicate(conn)
                 if conn.execute(
                     "SELECT 1 FROM sessions WHERE id=? AND "
@@ -672,6 +681,9 @@ class _SessionsMixin:
                     from .runtime_custody import RuntimeCustodyError
 
                     raise RuntimeCustodyError("Retained runtime custody requires outcome reconciliation")
+                if prepare_retirement is not None and not prepare_retirement(conn):
+                    conn.rollback()
+                    return
                 # Child rows must precede the FK-protected parent deletion.
                 conn.execute("DELETE FROM events WHERE session_id=?", (session_id,))
                 conn.execute("DELETE FROM turns WHERE session_id=?", (session_id,))

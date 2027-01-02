@@ -33,17 +33,57 @@ def test_demotion_closes_exact_preparation_for_the_old_writer(
     with OperationStore(tmp_path / "core_v2.db") as store:
         store.end_writer_route = tmp_path
         store.acquire(scope=scope, dedup_key="old", kind="end-stop")
+        store.acquire(scope=scope, dedup_key="late", kind="end-stop")
         assert store.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key="old", owner="original")
         assert store.clear_end_preparation(scope=scope, dedup_key="old", owner="original")
         routing.publish_active_with_previous(
             tmp_path, bind="127.0.0.1", port=41002, pid=successor,
             process_start_time=str(successor), demote_existing=True,
         )
-        store.acquire(scope=scope, dedup_key="late", kind="end-stop")
         with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
             store.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key="late", owner="original")
+        with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
+            store.acquire(scope=scope, dedup_key="new", kind="end-stop")
+        with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
+            store.fail(scope=scope, dedup_key="late", error="old writer")
         late = store.get(scope=scope, dedup_key="late")
         assert late is not None and late.result is None
+
+
+def test_overlapping_writer_recovers_an_attempt_without_let_old_writer_advance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zdd import diagnostics, routing
+
+    who = os.getpid()
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    routing.publish_active(tmp_path, bind="127.0.0.1", port=41001, pid=who)
+    scope, alternate = "session:fixture", "unkeyed-end:fixture"
+    with OperationStore(tmp_path / "core_v2.db") as old, OperationStore(tmp_path / "core_v2.db") as successor:
+        old.end_writer_route = successor.end_writer_route = tmp_path
+        old.end_writer_port, successor.end_writer_port = 41001, 41002
+        old.acquire(scope=scope, dedup_key="old", kind="end-stop")
+        assert old.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key="old", owner="prior")
+        old.set_end_stop_attempted(scope=scope, dedup_key="old", registration={"launch_id": "original"}, owner="prior")
+        attempted = old.get(scope=scope, dedup_key="old")
+        assert attempted is not None and attempted.result is not None
+        routing.publish_active_with_previous(tmp_path, bind="127.0.0.1", port=41002, pid=who, demote_existing=True)
+
+        with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
+            old.complete_end_stop(scope=scope, dedup_key="old", result={}, owner="prior")
+        with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
+            old.set_end_stop_attempted(scope=scope, dedup_key="old", registration=None, owner="prior")
+        successor.acquire(scope=alternate, dedup_key="competing", kind="end-stop")
+        assert not successor.reserve_end_preparation(
+            scope=alternate, alternate=scope, dedup_key="competing", owner="next",
+        )
+        assert successor.get(scope=scope, dedup_key="old") == attempted
+        assert successor.complete_end_stop(
+            scope=scope, dedup_key="old", result={"state": "stopped"}, expected=attempted.result,
+        )
+        assert not successor.complete_end_stop(
+            scope=scope, dedup_key="old", result={"state": "stopped"}, expected=attempted.result,
+        )
 
 
 def test_acquire_complete_and_idempotent_replay(tmp_path: Path) -> None:

@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any, Callable
 if TYPE_CHECKING:
     from zdd.routing import Endpoint
 
+    from .retirement_store import StoragePublication
+
 
 class ForwardedRouteRefused(RuntimeError):
     """Raised when local daemon publication would overwrite a venue forward."""
@@ -276,22 +278,53 @@ def set_aside_stale_forward(
 
 
 def _retirement_publication_refusal(
-    config_dir: str | Path, active: dict[str, Any] | None, held: Callable[[], bool], database: Path,
+    selection: StoragePublication, active: dict[str, Any] | None, held: Callable[[], bool],
 ) -> str | None:
-    from zdd import process_exit, routing
+    import errno
+    from zdd import process_exit, routing, storage_binding
 
-    from .retirement_store import STORE_UNCONFIRMED, same_retirement_store
+    from .retirement_recovery import recoverable_retirement_state
+    from .retirement_store import STORE_UNCONFIRMED, same_retirement_store, storage_boundary
 
-    raw = active if active is not None else (routing.read_table(config_dir, strict=True) or {}).get("previous")
+    root, database = selection.root, selection.database
+    table = routing.read_table(root, strict=True) or {}
+    raw = active if active is not None else table.get("previous")
     if raw is None:
         return None
     previous = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
-    if previous is None or previous.pid is None or not previous.process_start_time:
+    if previous is None or not isinstance(raw, dict) or active_route_is_forward(raw):
         return STORE_UNCONFIRMED
-    exited = process_exit.observe_original_exit(previous.pid, previous.process_start_time)
-    if not same_retirement_store(database, previous, original_exited=exited):
+    boundary = storage_binding.storage_boundary(table, raw)
+    exited = True
+    enrolled = False
+    if previous.pid is not None and previous.process_start_time:
+        exited = process_exit.observe_original_exit(previous.pid, previous.process_start_time)
+        enrolled = same_retirement_store(database, previous, original_exited=exited)
+        if enrolled and (exited or not held()):
+            return None
+    elif (
+        boundary is not None and previous.pid is None and previous.process_start_time is None
+        and active is not None and previous.client_host in {"127.0.0.1", "::1"}
+    ):
+        try:
+            with socket.create_connection((previous.client_host, previous.port), timeout=.05):
+                return STORE_UNCONFIRMED
+        except OSError as exc:
+            if exc.errno != errno.ECONNREFUSED and getattr(exc, "winerror", None) != 10061:
+                return STORE_UNCONFIRMED
+    else:
         return STORE_UNCONFIRMED
-    return "Exact retirement keeps the current predecessor active" if not exited and held() else None
+    try:
+        if boundary is not None and storage_boundary(root, database) == boundary:
+            if (
+                recoverable_retirement_state(database, allow_deleting=exited)
+                and storage_boundary(root, database) == boundary
+            ):
+                selection.required_boundary = boundary
+                return None
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return "Exact retirement keeps the current predecessor active" if enrolled else STORE_UNCONFIRMED
 
 
 @dataclass(frozen=True)
@@ -420,19 +453,22 @@ class RetirementPublicationRouting:
 
     def publish_active_with_previous_guarded(self, *args: Any, **kwargs: Any) -> Any:
         from .db_end_retirement import source_retirement_admission
+        from .retirement_store import StoragePublication
 
         if self._published:
             return self._wrapped.publish_active_with_previous_guarded(*args, **kwargs)
         if self._preflight is not None and (reason := self._preflight()):
             raise self._wrapped.ActivePublicationRefused(reason)
         prior_guard = kwargs.pop("refuse_current", None)
+        selection = StoragePublication(self._root, self._db)
         with source_retirement_admission(self._db) as held:
             def refuse(active: dict[str, Any] | None) -> str | None:
                 reason = prior_guard(active) if prior_guard is not None else None
-                return reason or _retirement_publication_refusal(self._root, active, held, self._db)
+                return reason or _retirement_publication_refusal(selection, active, held)
 
             # The exact-end path takes the routing lock before touching assignment state.
             kwargs["lock_deadline"] = time.monotonic()
+            kwargs["attest_storage"] = selection.attest
             result = self._wrapped.publish_active_with_previous_guarded(*args, refuse_current=refuse, **kwargs)
             self._published = True
             return result
@@ -457,6 +493,9 @@ def publish_daemon_route_unless_forwarded(
     launches, so any forward seen here was written since and is refused.
     """
     from zdd import routing
+    from .retirement_store import StoragePublication
+
+    selection = StoragePublication(Path(config_dir), source_retirement_db) if source_retirement_db is not None else None
 
     def refuse_forward(active: dict[str, Any] | None) -> str | None:
         if active_route_is_forward(active):
@@ -464,9 +503,9 @@ def publish_daemon_route_unless_forwarded(
         if source_retirement_held is not None:
             from .serving_reconcile import ServingReconcileError
 
-            if source_retirement_db is None:
+            if selection is None:
                 raise ServingReconcileError("retirement store is not bound")
-            if refusal := _retirement_publication_refusal(config_dir, active, source_retirement_held, source_retirement_db):
+            if refusal := _retirement_publication_refusal(selection, active, source_retirement_held):
                 raise ServingReconcileError(refusal)
         from .source_build import is_source_build_version
 
@@ -484,6 +523,7 @@ def publish_daemon_route_unless_forwarded(
             port=port,
             pid=pid,
             version=version,
+            attest_storage=selection.attest if selection is not None else None,
             demote_existing=True,
             expected_active=None,
             refuse_current=refuse_forward,

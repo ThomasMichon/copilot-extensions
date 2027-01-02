@@ -209,7 +209,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         mgr = session_manager_from_config(db, cfg, defer_rehydrate=defer_sessions)
     if independent_source or publish_on_ready or defer_sessions:
         from .session_runtime import bind_exact_end_writer_route
-        bind_exact_end_writer_route(mgr)
+        bind_exact_end_writer_route(mgr, port=getattr(app.state, "bound_port", None))
     app.state.deferred_cold_start = None
     if defer_sessions:
         from .config import config_dir as _root

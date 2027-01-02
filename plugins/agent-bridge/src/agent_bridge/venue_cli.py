@@ -577,14 +577,12 @@ def _cmd_deploy(
             ordinary_predecessor = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
             if ordinary_predecessor is None and isinstance(table.get("previous"), dict):
                 unconfirmed_previous = table["previous"]
-        routing_adapter: Any = None
-        if serving is not None or ordinary_predecessor is not None or unconfirmed_previous is not None:
-            from .routing_state import RetirementPublicationRouting
+        from .routing_state import RetirementPublicationRouting
 
-            routing_adapter = RetirementPublicationRouting(
-                routing, Path(config_dir()), Path(cfg.db_path).expanduser(),
-                preflight=preflight_serving if serving is not None else None,
-            )
+        routing_adapter: Any = RetirementPublicationRouting(
+            routing, Path(config_dir()), Path(cfg.db_path).expanduser(),
+            preflight=preflight_serving if serving is not None else None,
+        )
         if auto_adopt_request is not None:
             from .auto_adopt_gates import revalidate_auto_adopt_request
             from .install_paths import install_dir

@@ -41,7 +41,6 @@ from .legacy_inflight import (
 )
 from .session_lineage import unresolved_launch_origin
 from .session_view import (
-    STATE_TO_STATUS,
     CoreV2SessionRecord,
     CoreV2SessionView,
     SessionRegistryStore,
@@ -411,23 +410,10 @@ class CoreV2SessionFacade(
         from .adopted_reconcile import mark_startup_reattach_pending
         mark_startup_reattach_pending(self)
 
-    def _sync_record(
-        self, snap: SessionSnapshot, *, acp_session_id: str | None = None,
-        background_recovery_enabled: bool | None = None, preserve_ownership: bool = False,
-    ) -> None:
-        from .adopted_reconcile import sync_effective_state
-        eff_state = sync_effective_state(self, snap)
-        preserve_ownership = preserve_ownership or bool(
-            getattr(self._engine.get_actor(snap.session_id), "_preserve_end_ownership", False)
-        )
-        self._registry.update_runtime(
-            snap.session_id, state=eff_state, launch_id=snap.launch_id, last_acked=snap.last_acked,
-            acp_session_id=acp_session_id, background_recovery_enabled=background_recovery_enabled,
-        )
-        self._sync_legacy_db_status(
-            snap.session_id, STATE_TO_STATUS[eff_state].value, acp_session_id=acp_session_id,
-            preserve_ownership=preserve_ownership,
-        )
+    def _sync_record(self, snap: SessionSnapshot, *, acp_session_id: str | None = None,
+                     background_recovery_enabled: bool | None = None, preserve_ownership: bool = False) -> None:
+        from .end_retirement import sync_record
+        sync_record(self, snap, acp_session_id, background_recovery_enabled, preserve_ownership)
 
     async def _connect_driver_if_supported(
         self,

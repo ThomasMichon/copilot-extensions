@@ -189,10 +189,8 @@ def configure_end_launch_birth(
         return await coordinator._run_store(remember, reg)
 
     async def record_retired_birth(reg: HostRegistration) -> HostRegistration | None:
-        from agent_bridge.db_end_retirement import exact_end_writer_admission
-
         def record() -> HostRegistration | None:
-            with exact_end_writer_admission(coordinator._store.end_writer_route):
+            with coordinator._store.end_writer_admission():
                 return remember(reg, retired=True)
 
         return await coordinator._run_store(record)

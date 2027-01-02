@@ -132,14 +132,12 @@ def session_manager_from_config(
         return manager
 
 
-def bind_exact_end_writer_route(manager: SessionManager) -> None:
-    from functools import partial
-
+def bind_exact_end_writer_route(manager: SessionManager, *, port: int | None = None) -> None:
     from .config import config_dir
     from .core_v2.facade import CoreV2SessionFacade
-    from .db_end_retirement import exact_end_writer_admission
 
     if isinstance(manager, CoreV2SessionFacade):
-        root = config_dir()
-        manager.engine._store.end_writer_route = root
-        manager._exact_end_recovery_guard = partial(exact_end_writer_admission, root)
+        store = manager.engine._store
+        store.end_writer_route = config_dir()
+        store.end_writer_port = port
+        manager._exact_end_recovery_guard = store.end_writer_admission

@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from test_runtime_controls import CapturedFixture, configure, listener, publish as publish_fixture
+from test_runtime_restore import captured as captured
 from zdd import process_exit, routing
 
 from agent_bridge.db import Database
@@ -67,6 +69,7 @@ async def test_core_enable_restart_after_enrolled_legacy_writer(
     from agent_bridge.core_v2.actor import SessionState
     from agent_bridge.core_v2.end_retirement import persist_fence
     from agent_bridge.core_v2.facade import CoreV2SessionFacade
+    from agent_bridge.core_v2.operations import OperationStore
     from agent_bridge.db_end_retirement import exact_end_operation_db
     from agent_bridge.models import ServiceConfig
 
@@ -98,11 +101,11 @@ async def test_core_enable_restart_after_enrolled_legacy_writer(
             )
             persist_fence(manager._registry, "held", "stopping")
         if retirement == "receipt":
-            operations = manager.engine._store
-            operations.acquire(scope="session:held", dedup_key="key", kind="end-stop")
-            assert operations.reserve_end_preparation(
-                scope="session:held", alternate="unkeyed-end:held", dedup_key="key", owner="fixture",
-            )
+            with OperationStore(exact_end_operation_db(path)) as operations:
+                operations.acquire(scope="session:held", dedup_key="key", kind="end-stop")
+                assert operations.reserve_end_preparation(
+                    scope="session:held", alternate="unkeyed-end:held", dedup_key="key", owner="fixture",
+                )
 
         def publish() -> tuple[routing.Endpoint, routing.Endpoint | None]:
             result = RetirementPublicationRouting(routing, tmp_path, path).publish_active_with_previous_guarded(
@@ -121,29 +124,35 @@ async def test_core_enable_restart_after_enrolled_legacy_writer(
             assert routing.read_active_endpoint(tmp_path, verify_listener=False) == successor
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("held", [False, True])
-def test_conditional_restart_uses_captured_store_not_caller_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], held: bool,
+async def test_conditional_restart_uses_captured_store_not_caller_config(
+    captured: CapturedFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], held: bool,
 ) -> None:
     import argparse
     import json
     import time
-    from functools import partial
+    from dataclasses import replace
     from types import SimpleNamespace
 
     from agent_bridge import retirement_store, service_process_cli
+    from agent_bridge.runtime_controls import RuntimeControls
     from zdd import diagnostics
     from zdd.conditional import ConditionalCutover, RuntimeAttestation, RuntimeSnapshot
 
-    db = Database(tmp_path / "bridge.db")
-    try:
+    app, origins = configure(captured, monkeypatch)
+    db = cast(Database, app.state.db)
+    with listener() as sock:
         pid = os.getpid()
         monkeypatch.setattr(diagnostics, "process_start_time", lambda who: str(who))
         monkeypatch.setattr(retirement_store, "birth_identity", lambda who: f"fixture:{who}")
-        old = routing.publish_active(tmp_path, bind="127.0.0.1", port=61001, pid=pid, version="0.0.1")
+        monkeypatch.setattr("agent_bridge.runtime_controls.__version__", "0.0.1")
+        controls = RuntimeControls(app, sock, origins)
+        old = replace(controls.endpoint(), generation=1)
+        publish_fixture(origins.config_root, old)
         bind_retirement_store(db, old.port, operations=None)
         if held:
-            db.create_session("held", "held", None, str(tmp_path), "local", "stopped", time.time())
+            db.create_session("held", "held", None, str(origins.config_root), "local", "stopped", time.time())
             assert db.retain_worktree_for_exact_end("held")
         calls: list[str] = []
 
@@ -169,20 +178,21 @@ def test_conditional_restart_uses_captured_store_not_caller_config(
             drain_predecessor=drain,
             undrain_predecessor=lambda _: None,
             adopt_successor=lambda _: {"adopted": True},
-            publication_admission=partial(conditional_retirement_admission, db, operations=None),
+            publication_admission=controls.capture_retirement_admission(),
         )
         request = ConditionalCutover(old, selected_is_newer=lambda *_: True, capture_runtime=lambda _: snapshot)
         args = argparse.Namespace(
             json=True, force=False, recover=False, health_timeout=1, drain_timeout=1, service_action="restart",
         )
         with pytest.raises(SystemExit) as exc:
-            service_process_cli._cmd_service(args, conditional=request, routing_dir=tmp_path)
+            service_process_cli._cmd_service(args, conditional=request, routing_dir=origins.config_root)
         assert exc.value.code == int(held)
-        assert json.loads(capsys.readouterr().out)["ok"] is not held
-        assert ((routing.read_table(tmp_path) or {})["active"] == old.to_dict()) is held
+        outcome = json.loads(capsys.readouterr().out)
+        assert outcome["ok"] is not held
+        if held:
+            assert "Exact retirement keeps the current predecessor active" in outcome["error"]
+        assert ((routing.read_table(origins.config_root) or {})["active"] == old.to_dict()) is held
         assert calls == ([] if held else ["drain", "retire"])
-    finally:
-        db.close()
 
 
 def test_publication_refuses_an_empty_replacement_store_without_changing_the_route(
@@ -347,6 +357,65 @@ def test_same_port_recovery_can_verify_the_crashed_writer_after_successor_enroll
         db.close()
 
 
+@pytest.mark.parametrize("case", ["missing-boundary", "wrong-store", "pidless", "inconsistent", "verified-live"])
+def test_publication_uses_recorded_storage_not_the_missing_predecessor_enrollment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    import errno
+    import time
+
+    from agent_bridge import retirement_store
+    from zdd import diagnostics
+
+    root = tmp_path / "route"
+    root.mkdir()
+    original, incoming = tmp_path / "original" / "bridge.db", tmp_path / "incoming" / "bridge.db"
+    initial, alternate = Database(original), Database(incoming)
+    chosen = alternate if case in {"missing-boundary", "wrong-store"} else initial
+    try:
+        monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+        monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+        old, _ = routing.publish_active_with_previous_guarded(
+            root, bind="127.0.0.1", port=40231, pid=None if case == "pidless" else 301,
+            attest_storage=(
+                (lambda _: retirement_store.storage_boundary(root, original)) if case != "missing-boundary" else None
+            ),
+        )
+        if case in {"missing-boundary", "inconsistent"}:
+            initial.create_session("held", "held", None, str(tmp_path), "local", "stopped", time.time())
+            assert initial.retain_worktree_for_exact_end("held")
+
+        def closed_port(*_args: Any, **_kwargs: Any) -> Any:
+            assert case == "pidless"
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "fixture: no listener")
+
+        monkeypatch.setattr("socket.create_connection", closed_port)
+        monkeypatch.setattr(
+            process_exit, "observe_original_exit", lambda pid, start: case != "verified-live" and (pid, start) == (301, "301"),
+        )
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: 302)
+            bind_retirement_store(chosen, 40232, operations=None)
+
+        def publish() -> None:
+            RetirementPublicationRouting(routing, root, chosen.db_path).publish_active_with_previous_guarded(
+                root, bind="127.0.0.1", port=40232, pid=302, demote_existing=True, expected_active=old,
+            )
+
+        if case in {"pidless", "verified-live"}:
+            publish()
+            assert (routing.read_table(root, strict=True) or {})["active"]["pid"] == 302
+        else:
+            with pytest.raises(routing.ActivePublicationRefused, match=STORE_UNCONFIRMED):
+                publish()
+            assert routing.read_active_endpoint(root, verify_listener=False) == old
+        if case in {"missing-boundary", "inconsistent"}:
+            assert initial.exact_end_worktree_held("held")
+    finally:
+        initial.close()
+        alternate.close()
+
+
 @pytest.mark.parametrize("when", ["before-enrollment", "after-enrollment"])
 def test_record_is_ineligible_after_operation_store_replacement(tmp_path: Path, when: str) -> None:
     from dataclasses import replace
@@ -371,6 +440,79 @@ def test_record_is_ineligible_after_operation_store_replacement(tmp_path: Path, 
             assert not same_retirement_store(original, old)
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("phase", ["stopping", "deleting"])
+def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    import time
+
+    from agent_bridge import retirement_store
+    from agent_bridge.core_v2.actor import SessionState
+    from agent_bridge.core_v2.end_retirement import persist_fence, read_fence
+    from agent_bridge.core_v2.operations import OperationStore
+    from agent_bridge.core_v2.session_view import SessionRegistryStore
+    from agent_bridge.core_v2.transports import TransportUnavailableError
+    from zdd import diagnostics
+
+    root = tmp_path / "route"
+    root.mkdir()
+    path, core_path = tmp_path / "bridge.db", tmp_path / "core_v2.db"
+    legacy, registry = Database(path), SessionRegistryStore(core_path)
+    sid, scope, key = "retained", "session:retained", "stop-key"
+    try:
+        monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+        monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+        monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_: False)
+        with OperationStore(core_path) as old, OperationStore(core_path) as successor:
+            owner, _ = routing.publish_active_with_previous_guarded(
+                root, bind="127.0.0.1", port=40231, pid=os.getpid(),
+                attest_storage=lambda _: retirement_store.storage_boundary(root, path),
+            )
+            bind_retirement_store(legacy, owner.port, operations=old.owner_store_identity)
+            bind_retirement_store(legacy, 40232, operations=successor.owner_store_identity)
+            old.end_writer_route = successor.end_writer_route = root
+            old.end_writer_port, successor.end_writer_port = owner.port, 40232
+            registry.upsert(
+                session_id=sid, venue_id="local", cwd=str(tmp_path), secret_hex="00" * 32,
+                state=SessionState.STOPPED,
+            )
+            legacy.create_session(sid, sid, None, str(tmp_path), "local", "stopped", time.time())
+            assert legacy.reserve_worktree_ownership("held-worktree", sid, now=time.time())
+            old.acquire(scope=scope, dedup_key=key, kind="end-stop")
+            assert old.reserve_end_preparation(scope=scope, alternate=f"unkeyed-end:{sid}", dedup_key=key, owner="old")
+            revision = persist_fence(registry, sid, phase, receipt=(scope, key))
+            assert legacy.retain_worktree_for_exact_end(sid, revision=revision)
+            old.set_end_stop_attempted(scope=scope, dedup_key=key, registration={"launch_id": "initial"}, owner="old")
+            receipt = old.get(scope=scope, dedup_key=key)
+            fence = read_fence(registry, sid)
+
+            def publish() -> None:
+                RetirementPublicationRouting(routing, root, path).publish_active_with_previous_guarded(
+                    root, bind="127.0.0.1", port=40232, pid=os.getpid(), demote_existing=True, expected_active=owner,
+                )
+
+            if phase == "deleting":
+                with pytest.raises(routing.ActivePublicationRefused, match="Exact retirement"):
+                    publish()
+                assert routing.read_active_endpoint(root, verify_listener=False) == owner
+            else:
+                publish()
+                assert (routing.read_table(root, strict=True) or {})["active"]["port"] == 40232
+                with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
+                    old.complete_end_stop(scope=scope, dedup_key=key, result={}, owner="old")
+                successor.acquire(scope=scope, dedup_key="competing", kind="end-stop")
+                assert not successor.reserve_end_preparation(
+                    scope=scope, alternate=f"unkeyed-end:{sid}", dedup_key="competing", owner="next",
+                )
+            assert receipt is not None and receipt == successor.get(scope=scope, dedup_key=key)
+            assert fence is not None and read_fence(registry, sid) == fence
+            assert legacy.exact_end_worktree_held(sid)
+            assert legacy.get_worktree_ownership("held-worktree") is not None
+    finally:
+        registry.close()
+        legacy.close()
 
 
 def test_conditional_check_revisits_retirement_at_publication_under_the_writer_slot(tmp_path: Path) -> None:
