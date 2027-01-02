@@ -131,13 +131,19 @@ def _request_with_floor(
     _on_request: Callable[[], None] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any] | None:
-    from .client import BridgeClientError, BridgeConnectionError, BridgeRouteChanged
+    from .client import BridgeClientError, BridgeConnectionError
     from .client_read_budget import pause, remaining
     from .protocol import HTTP_PROTOCOL_MIN_SUPPORTED, HTTP_PROTOCOL_VERSION
-    from .routing_state import revalidate_client_endpoint
 
     resolve = getattr(client, "_reresolve", None)
-    automatic = getattr(client, "_routing_root", None) is not None
+    revalidate = None
+    route_changes: tuple[type[Exception], ...] = ()
+    if getattr(client, "_routing_root", None) is not None:
+        from .client import BridgeRouteChanged
+        from .routing_state import revalidate_client_endpoint
+
+        revalidate = revalidate_client_endpoint
+        route_changes = (BridgeRouteChanged,)
     pin = kwargs.get("_endpoint")
     deadline = time.monotonic() + getattr(client, "_connect_grace", 0.0)
     allow_retry = kwargs.get("allow_retry", True) and pin is None
@@ -157,12 +163,12 @@ def _request_with_floor(
         client._daemon_proto = None
         if retrying:
             pause(0.5)
-            base = resolve() if resolve and not automatic else None
+            base = resolve() if resolve and revalidate is None else None
             if base:
                 client._base = base.rstrip("/")
         endpoint = client._base if pin is None else pin
         try:
-            route = revalidate_client_endpoint(client, pin, kwargs.get("_route")) if automatic else None
+            route = revalidate(client, pin, kwargs.get("_route")) if revalidate is not None else None
             if route is not None:
                 endpoint = route.base_url
             probe_timeout = getattr(client, "_passive_probe_timeout", None)
@@ -228,7 +234,7 @@ def _request_with_floor(
         except BridgeConnectionError as exc:
             if not allow_retry or time.monotonic() >= deadline or (
                 method not in ("GET", "HEAD")
-                and not isinstance(exc, BridgeRouteChanged)
+                and not isinstance(exc, route_changes)
                 and not connection_refused(exc)
             ):
                 raise
