@@ -1850,6 +1850,8 @@ def test_shell_git_stash_list_ansi_c_nul_truncation_denies(
     prefix = str(gp).replace("\\", "/")
     for cmd in (
         f"git stash list > $'{target}{nul}suffix'",
+        f"git stash list > $'{target}{nul}\\uD800'",
+        f"git stash list > $'{prefix}/notes\\uD800'",
         f"git stash list > $'{prefix}{nul}ignored'/notes.txt",
     ):
         d = guard.decide(_shell(cmd, tmp_path), env={}, home=tmp_path, anchors=anchor)

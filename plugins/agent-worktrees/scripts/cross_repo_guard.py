@@ -173,19 +173,23 @@ def _shell_segments(cmd: str, tool: str) -> list[str]:
     return shell.shell_segments(cmd, tool) if shell is not None else _SHELL_SEP.split(cmd)
 
 
-def _shell_may_write(cmd: str, tool: str, *, _depth: int = 0) -> bool:
-    if _depth > 8 or _WRITE_VERBS.search(cmd):
-        return True
+def _shell_may_write(cmd: str, tool: str) -> bool:
     shell = _shell_helpers()
-    for seg in _shell_segments(cmd, tool):
-        eff = _effective_seg(seg)
-        if _git_targets(eff, "", tool):
+    pending = [cmd]
+    budget = 1024
+    while pending:
+        current = pending.pop()
+        if _WRITE_VERBS.search(current):
             return True
-        if shell is not None and any(
-            _shell_may_write(sub, tool, _depth=_depth + 1)
-            for sub in shell.shell_command_substitutions(eff, tool)
-        ):
-            return True
+        for seg in _shell_segments(current, tool):
+            budget -= 1
+            if budget < 0:
+                return True
+            eff = _effective_seg(seg)
+            if _git_targets(eff, "", tool):
+                return True
+            if shell is not None:
+                pending.extend(shell.shell_command_substitutions(eff, tool))
     return False
 
 
@@ -381,49 +385,44 @@ def _posture_mode(row: dict[str, Any], env: Mapping[str, str], default: str) -> 
 # --- Core evaluation ----------------------------------------------------------
 
 def _shell_hit(cmd: str, cwd: str, guarded: list[dict[str, Any]], *, tool: str = "shell",
-               identity_cache: dict[str, Any] | None = None, _depth: int = 0) -> dict[str, Any] | None:
-    """Return a guarded-repo hit for a shell command that WRITES into a guarded
-    repo, or None. Fires only on a real write target (redirect target /
-    command-position write verb argument / git mutation via ``-C <repo>`` or the
-    cwd), never a path merely mentioned in an assignment, ``cd``, or a quoted
-    data payload (dotfiles#1144)."""
-    if _depth > 8 or not _shell_may_write(cmd, tool):
+               identity_cache: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Return a guarded-repo hit for a shell command that writes into a guarded repo."""
+    if not _shell_may_write(cmd, tool):
         return None
     shell = _shell_helpers()
-    eff_cwd = cwd
     identity_cache = identity_cache if identity_cache is not None else {}
-    for seg in _shell_segments(cmd, tool):
-        seg_hay = os.path.normcase(seg.replace("/", os.sep)) if _IS_WIN else seg
-        eff = _effective_seg(seg)
-        if shell is not None:
-            for sub in shell.shell_command_substitutions(eff, tool):
-                hit = _shell_hit(
-                    sub, eff_cwd, guarded, tool=tool,
-                    identity_cache=identity_cache, _depth=_depth + 1,
-                )
-                if hit is not None:
-                    return hit
-        at_write_cmd = bool(_WRITE_CMD_START.match(eff))
-        targets = shell.literal_write_targets(eff, tool) if shell is not None else []
-        for g in guarded:
-            gp = g.get("path")
-            if not gp:
-                continue
-            reason = _deny_reason(g, "(a shell command writes into it).")
-            if at_write_cmd or ">" in seg_hay:
-                for target in targets:
-                    if cast(ModuleType, _guard_map).matches(_resolve(target, eff_cwd), g, identity_cache=identity_cache):
-                        return {**g, "reason": reason}
-        for git_cwd in _git_targets(eff, eff_cwd, tool):
+    pending: list[tuple[str, str]] = [(cmd, cwd)]
+    budget = 1024
+    while pending:
+        current, eff_cwd = pending.pop()
+        for seg in _shell_segments(current, tool):
+            budget -= 1
+            if budget < 0:
+                return None
+            seg_hay = os.path.normcase(seg.replace("/", os.sep)) if _IS_WIN else seg
+            eff = _effective_seg(seg)
+            if shell is not None:
+                pending.extend((sub, eff_cwd) for sub in reversed(shell.shell_command_substitutions(eff, tool)))
+            at_write_cmd = bool(_WRITE_CMD_START.match(eff))
+            targets = shell.literal_write_targets(eff, tool) if shell is not None else []
             for g in guarded:
                 gp = g.get("path")
-                if gp and cast(ModuleType, _guard_map).matches(git_cwd, g, identity_cache=identity_cache):
-                    return {**g, "reason": _deny_reason(
-                        g, "(a shell command writes into it).")}
-        # Follow an in-command ``cd`` to a resolvable path for later segments.
-        nd = _cd_target(eff, eff_cwd)
-        if nd:
-            eff_cwd = nd
+                if not gp:
+                    continue
+                reason = _deny_reason(g, "(a shell command writes into it).")
+                if at_write_cmd or ">" in seg_hay:
+                    for target in targets:
+                        if cast(ModuleType, _guard_map).matches(_resolve(target, eff_cwd), g, identity_cache=identity_cache):
+                            return {**g, "reason": reason}
+            for git_cwd in _git_targets(eff, eff_cwd, tool):
+                for g in guarded:
+                    gp = g.get("path")
+                    if gp and cast(ModuleType, _guard_map).matches(git_cwd, g, identity_cache=identity_cache):
+                        return {**g, "reason": _deny_reason(
+                            g, "(a shell command writes into it).")}
+            nd = _cd_target(eff, eff_cwd)
+            if nd:
+                eff_cwd = nd
     return None
 
 

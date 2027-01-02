@@ -423,7 +423,7 @@ def _decode_ansi_escape(seg: str, index: int) -> tuple[bytes, int]:
     if esc in {"u", "U"} and (m := re.match(rf"[0-9A-Fa-f]{{1,{4 if esc == 'u' else 8}}}", seg[index + 2:])):
         code = int(m.group(0), 16)
         ch = chr(code) if 0 <= code <= 0x10FFFF else ""
-        return (os.fsencode(ch) if os.name != "nt" else ch.encode("utf-8", "surrogateescape")), index + 2 + len(m.group(0))
+        return ch.encode("utf-8", "surrogatepass"), index + 2 + len(m.group(0))
     if "0" <= esc <= "7" and (m := re.match(r"[0-7]{1,3}", seg[index + 1:])):
         return bytes([int(m.group(0), 8) & 0xFF]), index + 1 + len(m.group(0))
     if esc == "c" and index + 2 < len(seg):
@@ -459,7 +459,7 @@ def git_tokens(
             ansi_buf.clear()
         word = "".join(current)
         if any(0xDC80 <= ord(c) <= 0xDCFF for c in word):
-            raw = os.fsencode(word) if os.name != "nt" else word.encode("utf-8", "surrogateescape")
+            raw = b"".join(bytes([ord(c) - 0xDC00]) if 0xDC80 <= ord(c) <= 0xDCFF else c.encode("utf-8", "surrogatepass") for c in word)
             word = os.fsdecode(raw) if os.name != "nt" else raw.decode("utf-8", "surrogateescape")
         idx = len(tokens)
         tokens.append(word)
@@ -485,7 +485,7 @@ def git_tokens(
                     ansi_buf.extend(decoded)
                 continue
             elif not ansi_truncated:
-                ansi_buf.extend(os.fsencode(char) if os.name != "nt" else char.encode("utf-8", "surrogateescape"))
+                ansi_buf.extend(char.encode("utf-8", "surrogatepass"))
         elif quote:
             if powershell_escapes and quote == "'" and char == "'" and index + 1 < len(seg) and seg[index + 1] == "'":
                 current.append("'")

@@ -130,6 +130,8 @@ def test_shell_git_stash_list_ansi_c_nul_truncation_denies(
     prefix = str(root).replace("\\", "/")
     for cmd in (
         f"git stash list > $'{target}{nul}suffix'",
+        f"git stash list > $'{target}{nul}\\uD800'",
+        f"git stash list > $'{prefix}/notes\\uD800'",
         f"git stash list > $'{prefix}{nul}ignored'/notes.txt",
     ):
         result = guard.decide({
@@ -213,6 +215,31 @@ def test_shell_ansi_c_escaped_apostrophe_does_not_hide_git_mutation(
         "toolArgs": {"command": command.format(root=root)},
     }, env={}, home=tmp_path, guarded_roots=[row])
     assert bool(result and result["permissionDecision"] == "deny") is denied
+
+
+@pytest.mark.parametrize("posture", ["reference", "worktree", "delegated"])
+def test_deeply_nested_command_substitutions_beyond_eight_levels_deny(
+    tmp_path: Path, posture: str,
+) -> None:
+    root = tmp_path / "target"
+    (root / ".git").mkdir(parents=True)
+    row: dict[str, Any] = {
+        "name": "target",
+        "path": str(root),
+        "delegate": "agent-bridge" if posture == "delegated" else "none",
+    }
+    if posture != "delegated":
+        row["posture"] = posture
+    inner = f"git -C '{root}' switch main"
+    cmd = inner
+    for _ in range(10):
+        cmd = f"echo $({cmd})"
+    result = guard.decide({
+        "toolName": "bash",
+        "cwd": str(tmp_path),
+        "toolArgs": {"command": cmd},
+    }, env={}, home=tmp_path, guarded_roots=[row])
+    assert result is not None and result["permissionDecision"] == "deny"
 
 
 def test_worktree_posture_denial_names_operator_base_repo_remediation(tmp_path: Path) -> None:
