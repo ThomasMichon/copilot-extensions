@@ -159,7 +159,10 @@ class TransferOwner(Protocol):
     """
 
     def fence(self, deadline: Deadline) -> ContextManager[None]: ...
-    def observe(self) -> Observation: ...
+    def observe(self, deadline: Deadline) -> Observation:
+        """Bound native readback and all its nested waits by this same deadline."""
+        ...
+
     def authorize(
         self,
         incumbent: Observation,
@@ -222,9 +225,9 @@ class CooperativeTransfer:
         try:
             prepared = bool(
                 channel is not None
-                and self._owner.observe() == self._incumbent
+                and self._observe(self._deadline) == self._incumbent
                 and verify_candidate(channel, self._candidate, self._deadline)
-                and self._owner.observe() == self._incumbent
+                and self._observe(self._deadline) == self._incumbent
             )
         except (OSError, RuntimeError, ValueError):
             prepared = False
@@ -248,12 +251,12 @@ class CooperativeTransfer:
         try:
             with self._owner.fence(self._deadline):
                 if (
-                    self._owner.observe() != self._incumbent
+                    self._observe(self._deadline) != self._incumbent
                     or not verify_candidate(channel, successor, self._deadline)
-                    or self._owner.observe() != self._incumbent
+                    or self._observe(self._deadline) != self._incumbent
                     or self._owner.authorize(self._incumbent, successor, self._deadline)
                     is not True
-                    or self._owner.observe() != self._incumbent
+                    or self._observe(self._deadline) != self._incumbent
                 ):
                     return "refused"
                 self._deadline.remaining()
@@ -268,7 +271,7 @@ class CooperativeTransfer:
                     None,
                     successor.selection,
                 )
-                if self._owner.observe() != published:
+                if self._observe(self._deadline) != published:
                     return "unconfirmed"
                 self._deadline.remaining()
                 if self._owner.open_admission(self._deadline) is not True:
@@ -279,7 +282,7 @@ class CooperativeTransfer:
                     successor.peer,
                     successor.selection,
                 )
-                return "committed" if self._owner.observe() == landed else "unconfirmed"
+                return "committed" if self._observe(self._deadline) == landed else "unconfirmed"
         except (OSError, RuntimeError, ValueError):
             return "unconfirmed" if effects_started else "refused"
 
@@ -289,7 +292,7 @@ class CooperativeTransfer:
         try:
             if (
                 self._owner.transfer_writer(self._deadline) is not True
-                or self._owner.observe() != ready
+                or self._observe(self._deadline) != ready
             ):
                 return False
             read = self._owner.read_primary(successor, self._deadline)
@@ -298,7 +301,7 @@ class CooperativeTransfer:
                 and read.candidate == successor
                 and read.complete_primary is True
                 and read.noninteractive is True
-                and self._owner.observe() == ready
+                and self._observe(self._deadline) == ready
             )
             self._deadline.remaining()
             return verified
@@ -307,7 +310,7 @@ class CooperativeTransfer:
 
     def _abort_transfer(self) -> Verdict:
         recovery = Deadline(_RECOVERY_SECONDS)
-        observed = self._owner.observe()
+        observed = self._observe(recovery)
         original = self._incumbent
         paired = (
             observed.writer == original.writer
@@ -320,7 +323,13 @@ class CooperativeTransfer:
             and observed.selection == original.selection
             and paired
             and self._owner.restore_incumbent(recovery) is True
-            and self._owner.observe() == original
+            and self._observe(recovery) == original
         ):
             return "aborted"
         return "unconfirmed"
+
+    def _observe(self, deadline: Deadline) -> Observation:
+        deadline.remaining()
+        record = self._owner.observe(deadline)
+        deadline.remaining()
+        return record

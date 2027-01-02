@@ -46,6 +46,8 @@ class FixtureOwner:
         self.trace: list[str] = []
         self.locked = False
         self.cancelled = Event()
+        self.recovery_cancelled = Event()
+        self.recovery: Deadline | None = None
 
     @contextmanager
     def fence(self, deadline: Deadline) -> Iterator[None]:
@@ -57,9 +59,19 @@ class FixtureOwner:
         finally:
             self.locked = False
 
-    def observe(self) -> transfer.Observation:
+    def snapshot(self) -> transfer.Observation:
         assert self.route.read_text(encoding="ascii") == self.observed.route.to_spec()
         return self.observed
+
+    def observe(self, deadline: Deadline) -> transfer.Observation:
+        deadline.remaining()
+        if deadline is self.recovery:
+            assert self.locked
+            if self.fail == "stalled_before_restore" or (
+                self.fail == "stalled_after_restore" and self.trace[-1] == "restore"
+            ):
+                self.recovery_cancelled.set()
+        return self.snapshot()
 
     def authorize(
         self,
@@ -92,7 +104,12 @@ class FixtureOwner:
             raise RuntimeError("fixture failure after transfer")
         if self.fail == "transfer_cancelled":
             self.cancelled.set()
-        return self.fail not in {"transfer", "rollback_unknown"}
+        return self.fail not in {
+            "transfer",
+            "rollback_unknown",
+            "stalled_before_restore",
+            "stalled_after_restore",
+        }
 
     def read_primary(
         self,
@@ -131,6 +148,8 @@ class FixtureOwner:
 
     def restore_incumbent(self, deadline: Deadline) -> bool:
         assert self.locked
+        if self.recovery is not None:
+            assert deadline is self.recovery
         deadline.remaining()
         self.trace.append("restore")
         if self.fail == "rollback_unknown":
@@ -237,6 +256,8 @@ def native_channel(
         ("vacant", "aborted", ["transfer", "restore"]),
         ("unknown_writer", "unconfirmed", ["transfer"]),
         ("rollback_unknown", "unconfirmed", ["transfer", "restore"]),
+        ("stalled_before_restore", "unconfirmed", ["transfer"]),
+        ("stalled_after_restore", "unconfirmed", ["transfer", "restore"]),
         ("contradictory", "unconfirmed", ["transfer"]),
         ("missing_primary", "aborted", ["transfer", "read-primary", "restore"]),
         ("foreign_read", "aborted", ["transfer", "read-primary", "restore"]),
@@ -278,6 +299,9 @@ def test_private_prepare_to_commit(
     owner.fail = case
     deadline = Deadline(3, cancelled=owner.cancelled)
     transaction = transfer.CooperativeTransfer(initial, candidate, owner, deadline)
+    if case.startswith("stalled_"):
+        owner.recovery = Deadline(2, cancelled=owner.recovery_cancelled)
+        monkeypatch.setattr(transfer, "Deadline", lambda _timeout: owner.recovery)
 
     def primary() -> tuple[str, tuple[str, str]]:
         if case in ("empty", "unreadable"):
@@ -331,7 +355,7 @@ def test_private_prepare_to_commit(
     try:
         if case == "legacy":
             assert not transaction.stage(None)
-            assert owner.trace == [] and owner.observe() == initial
+            assert owner.trace == [] and owner.snapshot() == initial
             return
         with native_channel(root, server, deadline) as (client, remote):
             with ThreadPoolExecutor(max_workers=1) as worker:
@@ -347,7 +371,7 @@ def test_private_prepare_to_commit(
                 assert transaction.stage(client) is staged
                 response.result(timeout=3)
         assert owner.trace == []
-        assert owner.observe() == initial
+        assert owner.snapshot() == initial
         assert owner.incumbent_lease.held_file_identity() == owner.identity
         if case == "abort":
             transaction.abort()
@@ -367,7 +391,7 @@ def test_private_prepare_to_commit(
                     response.result(timeout=3)
             assert transaction.commit(client) == "refused"
         assert owner.trace == operations
-        assert owner.observe().route == (
+        assert owner.snapshot().route == (
             candidate.endpoint
             if case in {"ready", "early_admit", "publication_receipt"}
             else original_endpoint

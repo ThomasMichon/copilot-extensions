@@ -205,11 +205,11 @@ targets without prompting before the route can change. Incoming admission
 opens separately, after positive route readback while both peers are still
 non-admitting. Before publication, abort recovery requires unambiguous
 custody (including a positively vacant lease) and positive incumbent route,
-writer and admission readback. Recovery has its own bounded budget inside
-the native fence, so a failed pre-publication operation can settle after
-the commit deadline. A lost
-publication receipt is unconfirmed: the transaction cannot be replayed and
-does not try to reverse possibly landed effects. There is no cold fallback.
+writer and admission readback. Recovery and both readbacks share a bounded
+budget inside the native fence, independent of the expired commit deadline.
+A lost publication receipt is unconfirmed: the transaction cannot be
+replayed and does not try to reverse possibly landed effects. There is no
+cold fallback.
 
 The disposable fixtures exercise the native private IPC and shared exclusive
 lease on temporary inputs. No CLI, launcher, installer, or scheduler constructs
