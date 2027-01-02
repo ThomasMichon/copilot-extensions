@@ -336,9 +336,17 @@ def cmd_copilot(
                         started=preparation_started,
                     )
                     raise
-                remote_command = attached_launch_command(
-                    remote_command, cast(str, prepared_context.get("workspace")),
-                )
+                workspace = cast(str, prepared_context.get("workspace"))
+                remote_command = attached_launch_command(remote_command, workspace)
+                if anchor_mode and isinstance(workspace, str):
+                    import shlex
+                    from .container_shims import workspace_base_repo_reconcile_prefix
+
+                    reconcile_cmd = workspace_base_repo_reconcile_prefix(workspace)
+                    if reconcile_cmd:
+                        words = shlex.split(remote_command)
+                        if len(words) == 3 and words[:2] == ["bash", "-lc"]:
+                            remote_command = f"bash -lc {shlex.quote(f'{reconcile_cmd} && {words[2]}')}"
                 if auth_env:
                     remote_command = auth.wrap_manager_shell(remote_command, auth_env, remote_env)
                 elif remote_env:

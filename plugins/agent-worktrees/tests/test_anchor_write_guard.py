@@ -1679,3 +1679,242 @@ def test_anchor_inventory_falsey_shapes_remain_unavailable(tmp_path: Path, secti
                     if item["source"] == str(tmp_path / (section + ".yaml")))
     assert selected["parser"] == "pyyaml"
     assert selected["reason"] == "invalid-" + section + "-shape"
+
+
+# --- git stash read-only allowlist & relative redirect protection -------------
+
+@pytest.mark.parametrize("command", [
+    "git stash list",
+    "git stash list --oneline",
+    "git stash list --oneline -n 5",
+    "git stash list -n5 --stat",
+    'git stash list --format="%gd %gs" --date=short',
+    "git stash show",
+    "git stash show --stat",
+    "git stash show -p stash@{0}",
+    "git stash show --include-untracked 0",
+    'git stash "list"',
+    "git --no-pager stash list",
+    "git stash list 2>&1",
+    "git stash list 2>&-",
+    "git grep '>' README.md",
+])
+def test_shell_git_stash_readonly_from_anchor_cwd_allows(
+    tmp_path: Path, anchor: list[dict[str, str]], command: str,
+) -> None:
+    gp = anchor[0]["path"]
+    assert guard.decide(_shell(command, gp), env={}, home=tmp_path, anchors=anchor) is None
+    if "{" not in command:
+        assert guard.shell_may_mutate(command, "bash") is False
+
+
+def test_shell_git_stash_list_with_dashC_into_anchor_allows(
+    tmp_path: Path, anchor: list[dict[str, str]],
+) -> None:
+    gp = anchor[0]["path"]
+    assert guard.decide(
+        _shell(f'git --no-pager -C "{gp}" stash list --oneline', tmp_path),
+        env={}, home=tmp_path, anchors=anchor,
+    ) is None
+
+
+@pytest.mark.parametrize("command", [
+    "git stash",
+    "git stash push",
+    "git stash push -m wip",
+    "git stash save wip",
+    "git stash pop",
+    "git stash apply",
+    "git stash drop",
+    "git stash clear",
+    "git stash branch feature",
+    "git stash create",
+    "git stash store deadbeef",
+    "git stash -q list",
+    "git stash -- list",
+    "git stash list --output=out.txt",
+    "git stash list --output out.txt",
+    "git stash list -- --output=out.txt",
+    "git stash list --ext-diff",
+    "git stash show --output=out.txt",
+    "git stash show --ext-diff",
+    "git stash show -- --output=out.txt",
+])
+def test_shell_git_stash_mutating_or_unallowlisted_from_anchor_denies(
+    tmp_path: Path, anchor: list[dict[str, str]], command: str,
+) -> None:
+    gp = anchor[0]["path"]
+    d = guard.decide(_shell(command, gp), env={}, home=tmp_path, anchors=anchor)
+    assert d and d["permissionDecision"] == "deny"
+    assert guard.shell_may_mutate(command, "bash") is True
+
+
+@pytest.mark.parametrize("command", [
+    "git stash list > notes.txt",
+    "git stash show >> notes.txt",
+    "git stash list >| notes.txt",
+    "git stash list >& notes.txt",
+    "git stash list &> notes.txt",
+    "git stash list &>> notes.txt",
+    "git stash list > '&notes.txt'",
+    r"git stash list > \&notes.txt",
+    "git stash list >& '1'",
+    "git stash list > '$notes'",
+    r"git stash list > \$notes",
+    "git stash list > $'notes.txt'",
+    "git stash list > $'sub/notes.txt'",
+    "git stash list > '~notes'",
+    "git stash list > '%notes%'",
+    "git stash list > %notes%",
+    "git stash list >\\\n| out.txt",
+    r"printf \>|git reset --hard",
+    "git branch --show-current > branch.txt",
+])
+def test_shell_readonly_git_with_relative_redirect_into_anchor_denies(
+    tmp_path: Path, anchor: list[dict[str, str]], command: str,
+) -> None:
+    gp = anchor[0]["path"]
+    d = guard.decide(_shell(command, gp), env={}, home=tmp_path, anchors=anchor)
+    assert d and d["permissionDecision"] == "deny"
+
+
+def test_shell_cd_into_anchor_then_stash_list_redirect_denies(
+    tmp_path: Path, anchor: list[dict[str, str]],
+) -> None:
+    gp = anchor[0]["path"]
+    d = guard.decide(
+        _shell(f'cd "{gp}" && git stash list > notes.txt', tmp_path),
+        env={}, home=tmp_path, anchors=anchor,
+    )
+    assert d and d["permissionDecision"] == "deny"
+
+
+def test_shell_git_stash_list_redirect_outside_anchor_allows(
+    tmp_path: Path, anchor: list[dict[str, str]],
+) -> None:
+    gp = anchor[0]["path"]
+    outside = tmp_path / "outside.txt"
+    assert guard.decide(
+        _shell(f'git stash list > "{outside}"', gp),
+        env={}, home=tmp_path, anchors=anchor,
+    ) is None
+
+
+def test_shell_git_stash_list_literal_backslash_target_on_posix_denies(
+    tmp_path: Path, anchor: list[dict[str, str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if os.name == "nt":
+        from pathlib import PurePosixPath
+        import posixpath
+
+        gp = "/workspaces/myrepo"
+        posix_anchors = [{"name": "myrepo", "path": gp}]
+        monkeypatch.setattr(guard, "_IS_WIN", False)
+        monkeypatch.setattr(guard.os, "sep", "/")
+        monkeypatch.setattr(guard, "_resolve", lambda p, c: p if posixpath.isabs(p) else posixpath.join(c, p))
+        monkeypatch.setattr(guard, "_canon", posixpath.normpath)
+        monkeypatch.setattr(guard, "find_repo_root", lambda p: PurePosixPath(gp) if p.startswith(gp) else None)
+        monkeypatch.setattr(guard, "is_linked_worktree", lambda _r: False)
+        d = guard.decide(_shell(r"git stash list > '\notes.txt'", gp), env={}, home=tmp_path, anchors=posix_anchors)
+    else:
+        gp = anchor[0]["path"]
+        d = guard.decide(_shell(r"git stash list > '\notes.txt'", gp), env={}, home=tmp_path, anchors=anchor)
+    assert d and d["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("escape", [r"\x2f", r"\057", r"\u002f", r"\U0000002f"])
+def test_shell_git_stash_list_ansi_c_encoded_absolute_target_from_outside_denies(
+    tmp_path: Path, anchor: list[dict[str, str]], escape: str,
+) -> None:
+    gp = anchor[0]["path"]
+    target = str(Path(gp) / "notes.txt").replace("\\", "/")
+    if target.startswith("/"):
+        encoded = escape + target[1:]
+    else:
+        first_hex = f"\\x{ord(target[0]):02x}" if escape == r"\x2f" else (
+            f"\\{ord(target[0]):03o}" if escape == r"\057" else (
+                f"\\u{ord(target[0]):04x}" if escape == r"\u002f" else f"\\U{ord(target[0]):08x}"
+            )
+        )
+        encoded = first_hex + target[1:]
+    d = guard.decide(_shell(f"git stash list > $'{encoded}'", tmp_path), env={}, home=tmp_path, anchors=anchor)
+    assert d and d["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("nul", [r"\0", r"\x00"])
+def test_shell_git_stash_list_ansi_c_nul_truncation_denies(
+    tmp_path: Path, anchor: list[dict[str, str]], nul: str,
+) -> None:
+    gp = anchor[0]["path"]
+    target = str(Path(gp) / "notes.txt").replace("\\", "/")
+    prefix = str(gp).replace("\\", "/")
+    for cmd in (
+        f"git stash list > $'{target}{nul}suffix'",
+        f"git stash list > $'{target}{nul}\\uD800'",
+        f"git stash list > $'{target}{nul}\\c\u00df'",
+        f"git stash list > $'{target}{nul}\\c\u4e2d'",
+        f"git stash list > $'{target}\\c\u0800ignored'",
+        f"git stash list > $'{target}\\c@ignored'",
+        f"git stash list > $'{target}{nul}\\c'suffix",
+        f"git stash list > $'{prefix}/notes\\uD800'",
+        f"git stash list > $'{prefix}/notes\\c\u00df'",
+        f"git stash list > $'{prefix}/notes\\c\u4e2d'",
+        f"git stash list > $'{prefix}{nul}ignored'/notes.txt",
+    ):
+        d = guard.decide(_shell(cmd, tmp_path), env={}, home=tmp_path, anchors=anchor)
+        assert d and d["permissionDecision"] == "deny"
+    # Relative redirect inside the protected anchor with multi-byte \c escapes must also deny.
+    for rel_cmd in (
+        "git stash list > $'notes\\c\u00df'",
+        "git stash list > $'notes\\c\u4e2d'",
+        f"git stash list > $'notes.txt{nul}\\c\u00df'",
+    ):
+        d = guard.decide(_shell(rel_cmd, Path(gp)), env={}, home=tmp_path, anchors=anchor)
+        assert d and d["permissionDecision"] == "deny"
+
+
+def test_shell_git_stash_list_unquoted_posix_backslash_escape_denies(
+    tmp_path: Path, anchor: list[dict[str, str]],
+) -> None:
+    gp = anchor[0]["path"]
+    posix_target = str(Path(gp) / "notes.txt").replace("\\", "/")
+    parts = posix_target.rsplit("/", 1)
+    escaped_target = f"{parts[0]}/n\\otes.txt"
+    d = guard.decide(_shell(f"git stash list > {escaped_target}", tmp_path), env={}, home=tmp_path, anchors=anchor)
+    assert d and d["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("encoded_e", [r"\xc3\xa9", r"\303\251", r"\u00e9", r"\xc3'$'\xa9"])
+def test_shell_git_stash_list_ansi_c_non_ascii_checkout_denies(
+    tmp_path: Path, encoded_e: str,
+) -> None:
+    cafe = _main_checkout(tmp_path, "caf\u00e9")
+    cafe_anchors = [{"name": "cafe", "path": str(cafe)}]
+    target = str(cafe / "notes.txt").replace("\\", "/").replace("\u00e9", encoded_e)
+    d = guard.decide(_shell(f"git stash list > $'{target}'", tmp_path), env={}, home=tmp_path, anchors=cafe_anchors)
+    assert d and d["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize(("command", "denied"), [
+    (r"printf '%s' $'it\'s' | git switch main", True),
+    (r"printf '%s' $'it\'s'; git switch main", True),
+    (r'''printf '%s' $'it\'s' "$(git switch main)"''', True),
+    (r"printf '%s' $'$(git switch main)'", False),
+    (r"printf '%s' $'`git switch main`'", False),
+])
+def test_shell_ansi_c_escaped_apostrophe_does_not_hide_git_mutation(
+    tmp_path: Path, anchor: list[dict[str, str]], command: str, denied: bool,
+) -> None:
+    gp = anchor[0]["path"]
+    d = guard.decide(_shell(command, gp), env={}, home=tmp_path, anchors=anchor)
+    assert bool(d and d["permissionDecision"] == "deny") is denied
+
+
+def test_deny_reason_names_operator_base_repo_remediation(
+    tmp_path: Path, anchor: list[dict[str, str]],
+) -> None:
+    gp = anchor[0]["path"]
+    d = guard.decide(_shell("git switch main", gp), env={}, home=tmp_path, anchors=anchor)
+    assert d and d["permissionDecision"] == "deny"
+    reason = d["permissionDecisionReason"]
+    assert f"agent-worktrees register 'myrepo' --repo-dir '{gp}' --base-repo" in reason

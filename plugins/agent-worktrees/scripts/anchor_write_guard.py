@@ -1,66 +1,13 @@
 #!/usr/bin/env python3
-"""Anchor-write guard -- a Copilot CLI ``preToolUse`` command hook.
+"""Anchor-write guard -- Copilot CLI ``preToolUse`` command hook.
 
-Blocks an agent from writing directly into the **anchor** (the main checkout) of
-a **worktree-class** repo. Such a repo is only ever edited through an
-agent-worktrees *linked worktree* -- committing/editing in the anchor is a latent
-hazard (a stray anchor commit, a dirty anchor that blocks pulls, work that never
-lands through the PR flow). Reading the anchor is fine; **writing** is denied with
-a nudge to create/use a worktree, plus the break-glass escape hatch.
+Blocks writes into the main checkout (``.git`` directory) of a ``class: worktree``
+repo unless adopted in ``base_repo`` mode; linked worktrees (``.git`` file) and
+singleton/reference checkouts always pass. Fails open (exit 0) on ambiguity/error.
 
-It is the third member of the write-routing guard family, complementing:
-  * ``statelessness_guard`` -- blocks personal-state writes INTO a stateless
-    harness (route to the bound knowledge repo).
-  * ``cross_repo_guard`` -- blocks writes INTO an agent-guarded *related* repo
-    (delegate to that repo's own in-repo agent).
-  * ``anchor_write_guard`` (this one) -- blocks writes INTO the *current* repo's
-    anchor when that repo is worktree-class (edit a worktree instead).
-
-Wiring: agent-worktrees' ``hooks.json`` declares a ``preToolUse`` command hook
-that runs this script (deployed to ``~/.agent-worktrees/bin/``). The hook payload
-arrives as JSON on **stdin**; the decision is written as JSON to **stdout**:
-
-    {"permissionDecision": "deny", "permissionDecisionReason": "<nudge>"}
-
-Anything else (empty / an allow) lets the tool proceed.
-
-**How anchor vs. worktree is told apart (robustly).** For a write target, the
-guard finds the nearest enclosing checkout (walks up to ``.git``). A *linked
-worktree* has ``.git`` as a **file** (a gitdir pointer) -- those always pass. The
-*main checkout* has ``.git`` as a **directory**; if that directory is a repo
-registered ``class: worktree`` in ``~/.agent-worktrees/repos.yaml``, the write is
-an anchor edit and is denied. Singleton / reference repos (``.git`` dir but not
-worktree-class -- e.g. SPO.Core) are never blocked.
-
-**Fail-open by construction.** ``preToolUse`` command hooks are fail-closed on a
-non-zero exit (a crash would DENY every tool). So this script wraps everything
-and, on ANY error or ambiguity, emits nothing and exits 0. It only denies on a
-clear write into a confirmed worktree-class anchor. It is cheap: one small
-``repos.yaml`` read (stdlib parse; no subprocess) plus a couple of ``.git``
-stats.
-
-Escape hatches / modes:
-  * ``ANCHOR_WRITE_GUARD=off`` (or 0/false/no) disables it entirely.
-  * ``CROSS_REPO_GUARD=off`` is honored as a shared master kill switch for the
-    write-routing guard family.
-  * ``ANCHOR_WRITE_GUARD_MODE=deny|ask|warn|off`` (default ``deny``) picks the
-    action on a hit.
-  * ``git pull --ff-only`` (and a bare ``git fetch`` alone, which never
-    mutates the working tree) is never blocked on an anchor: git structurally
-    refuses to create a merge commit or apply a configured ``pull.rebase``
-    when a fast-forward isn't possible, so this exact form can never
-    introduce the agent-authored content ("no agent-authored content" is
-    this guard's whole invariant) that a stray edit/commit would. A bare
-    ``git pull`` (no ``--ff-only``) remains blocked like any other write-sub
-    verb -- on a diverged anchor its default merge WOULD create a genuine
-    new local merge commit, or a configured rebase would rewrite existing
-    ones. ``agent-worktrees repos sync <repo>`` is the always-available
-    equivalent (fetch + ``merge --ff-only``, skipping rather than forcing a
-    dirty/diverged/detached checkout) when a plain ``--ff-only`` pull isn't
-    convenient to type.
-  * ``agent-worktrees repos allow-edits <repo> --reason "..."`` opens a
-    time-boxed break-glass (``~/.agent-worktrees/allow-edits.json``) the guard
-    honors.
+Modes/escape hatches: ``ANCHOR_WRITE_GUARD=off``, ``CROSS_REPO_GUARD=off``,
+``ANCHOR_WRITE_GUARD_MODE=deny|ask|warn|off``, ``git pull --ff-only``,
+read-only ``git branch``/``git stash list|show``, and ``allow-edits.json``.
 """
 
 from __future__ import annotations
@@ -118,20 +65,7 @@ _WRITE_VERBS = re.compile(
 
 _IS_WIN = os.name == "nt"
 
-# --- Shell write-into-anchor detection (segment + command-position based) -----
-# The shell heuristic must fire ONLY when an anchor path is an actual *write
-# target*, never when it merely appears in the command text (a ``$var=``
-# assignment, a ``cd`` argument, or a quoted data payload like ``--body`` prose).
-# So we split the command into simple-command *segments* and, per segment, look
-# for: a file redirect whose target is the anchor; a write cmdlet/verb at
-# *command position* (segment start) with the anchor as an argument; or a git
-# mutation targeting the anchor (``-C <anchor>`` or, with no ``-C``, the shell
-# cwd). Fd-dup redirects (``2>&1``) are NOT writes and are excluded.
-
-# A write cmdlet / POSIX verb at the START of a segment (after optional
-# whitespace and one optional opening quote). Command-position is the key: a
-# write verb buried mid-segment (e.g. inside a ``--body`` string) is NOT a
-# command and must not trigger.
+# Segment/command-position write detection (redirects, write cmdlets, git writes).
 _WRITE_CMD_START = re.compile(
     r"""^\s*["']?(?:
         set-content|add-content|out-file|new-item|remove-item|move-item|
@@ -160,25 +94,7 @@ _GIT_TERMINAL_OPTIONS = frozenset({
     "-h", "--help", "-v", "--version", "--html-path", "--man-path",
     "--info-path", "--exec-path",
 })
-# ``pull`` is the one write-sub verb with a narrow, precise exemption: this
-# guard's invariant is "no agent-authored content lands in the anchor" (a
-# stray commit, an edit that never goes through the worktree/PR flow) -- and
-# ``git pull --ff-only`` structurally CANNOT create one: git aborts instead
-# of ever creating a merge commit or invoking a configured ``pull.rebase``
-# when a fast-forward isn't possible. A bare ``git pull`` (no ``--ff-only``)
-# has no such guarantee -- on a diverged anchor its default merge creates a
-# genuine new local merge commit, or a configured rebase rewrites existing
-# ones -- so it remains blocked exactly like every other write-sub verb;
-# ``agent-worktrees repos sync <repo>`` (fetch + ``merge --ff-only``,
-# skipping rather than forcing a dirty/diverged/detached checkout) is the
-# always-available equivalent. ``cross_repo_guard`` keeps its own
-# independent copy of this list (different guard, different repo-delegation
-# reasoning) and is unaffected either way.
-#
-# Leading benign prefixes to strip so a write verb after them is still seen at
-# "command position": env-assignments (``VAR=val``) and wrapper commands
-# (``sudo``, ``env``, ``nohup``, ...). Wrapper *flags* that take a separate arg
-# (e.g. ``sudo -u user``) are a known best-effort gap for this backstop.
+# Strip leading env-assignments and wrapper commands to expose command position.
 _SEG_STRIP = re.compile(
     r"^\s*(?:[A-Za-z_]\w*=(?:\"[^\"]*\"|'[^']*'|\S*)"
     r"|(?:sudo|doas|env|nohup|command|builtin|exec|time|xargs))(?:\s+|$)",
@@ -224,7 +140,7 @@ def _git_invocation(
     """
     import anchor_shell_parser as parser
 
-    tokens = parser.git_tokens(seg, tool)
+    tokens = parser.git_tokens(seg, tool, strip_redirects=True)
     if not tokens:
         return None, [], [], False
     first = tokens[0].lstrip("\"'")
@@ -435,6 +351,8 @@ def shell_may_mutate(command: str, tool: str, *, legacy_writes: re.Pattern[str] 
             subcommand, args, _targets, _overridden = _git_invocation(effective, "", tool)
             if subcommand == "branch" and parser.git_branch_invocation_is_readonly(args):
                 continue
+            if subcommand == "stash" and parser.git_stash_invocation_is_readonly(args):
+                continue
             if (subcommand is None and legacy_writes is not None and legacy_writes.search(segment)) or (subcommand and (
                 subcommand not in parser.GIT_INTRINSIC_NONWRITE_COMMANDS or subcommand == "fetch"
                 or any(arg == "--output" or arg.startswith("--output=") for arg in (args[:args.index("--")] if "--" in args else args))
@@ -455,21 +373,13 @@ _CD_SEG = re.compile(
 
 
 def _cd_target(eff_seg: str, base: str) -> str | None:
-    """If ``eff_seg`` is a command-position ``cd`` to a *resolvable* path, return
-    the new cwd; else None. A path with a shell variable (``$x``/``%x%``/``~``)
-    is unresolvable -> None (so ``cd $a`` never moves the effective cwd)."""
+    """Resolve a command-position ``cd`` target, or None if unresolvable."""
     m = _CD_SEG.match(eff_seg)
     if not m:
         return None
     raw = m.group(1).strip().strip("\"'").rstrip()
     if not raw or "$" in raw or "%" in raw or raw.startswith("~"):
         return None
-    # Normalize BOTH separators to the native os.sep so a Windows-style backslash
-    # subpath (``cd "<anchor>\src"``) resolves as a real subdir of the anchor on
-    # POSIX too -- mirroring _anchor_token's ``[\\/]`` acceptance. Without this a
-    # cd target with a literal backslash reads as one odd path component on Linux
-    # (its parent is not the anchor), so ``cd <anchor>\sub && git write`` slipped
-    # past the effective-cwd tracking.
     raw = raw.replace("\\", os.sep).replace("/", os.sep)
     return raw if os.path.isabs(raw) else os.path.join(base, raw)
 
@@ -624,10 +534,14 @@ def _deny_reason(name: str, path: str) -> str:
         f"the anchor up with its remote (no new commits, no edits)? "
         f"`agent-worktrees repos sync {name}` does a safe fetch + "
         f"`merge --ff-only` (skips a dirty/diverged/detached anchor rather than "
-        f"forcing it) and is exempt from this guard. If a direct anchor "
-        f"edit is genuinely unavoidable (a recovery/bootstrap action), break "
-        f"glass: `agent-worktrees repos allow-edits {name} --reason \"<why>\"` "
-        f"(logged, time-boxed), then retry. (Disable: ANCHOR_WRITE_GUARD=off.)"
+        f"forcing it) and is exempt from this guard. If an operator intentionally "
+        f"provisioned '{path}' as a single-checkout writable workspace (for "
+        f"example, a fleet container or CodeSpace), re-adopt it in base-repo "
+        f"mode: `agent-worktrees register '{name}' --repo-dir '{path}' "
+        f"--base-repo`. If a direct anchor edit is genuinely unavoidable (a "
+        f"recovery/bootstrap action), break glass: `agent-worktrees repos "
+        f"allow-edits {name} --reason \"<why>\"` (logged, time-boxed), then "
+        f"retry. (Disable: ANCHOR_WRITE_GUARD=off.)"
     )
 
 
@@ -715,19 +629,12 @@ def _linked_worktree_git_dir(
 def _shell_hit(
     cmd: str, cwd: str, anchors: list[dict[str, str]], tool: str,
 ) -> dict[str, str] | None:
-    """Return an anchor hit for a shell command that WRITES into an anchor, or
-    None. Fires only on a real write target (redirect target / command-position
-    write verb argument / git mutation via ``-C <anchor>`` or the effective cwd),
-    never a path merely mentioned in an assignment, ``cd``, or a quoted data
-    payload."""
-    # Cheap early-out: no write-ish token anywhere -> definitely a read.
+    """Return an anchor hit for a shell command that writes into an anchor, or None."""
     if not _WRITE_VERBS.search(cmd):
         return None
     import anchor_shell_parser as parser
 
     canon_anchor = {_canon(a["path"]): a for a in anchors if a.get("path")}
-    # Effective cwd -- starts at the tool's cwd and follows in-command ``cd``s so
-    # a repo-scoped git write (no ``-C``) is attributed to the right repo.
     eff_cwd = cwd
     literal_roots = {}
 
@@ -745,42 +652,34 @@ def _shell_hit(
             if is_git else (None, [], [], False)
         )
         git_write = _git_subcommand_is_write(subcmd)
-        # A ``pull`` invocation is exempt from ``git_write`` ONLY when its
-        # actual SUBCOMMAND (not merely the word ``pull`` anywhere in the
-        # segment) is ``pull`` and the
-        # segment also explicitly carries ``--ff-only``. Any other write-sub
-        # verb (or a pull lacking that flag) is untouched.
         is_pull = subcmd == "pull"
         if (
-            git_write
-            and is_pull
-            and _git_effective_ff_mode(git_args) == "--ff-only"
+            git_write and is_pull and _git_effective_ff_mode(git_args) == "--ff-only"
+        ) or (
+            git_write and subcmd == "branch" and parser.git_branch_invocation_is_readonly(git_args)
+        ) or (
+            git_write and subcmd == "stash" and parser.git_stash_invocation_is_readonly(git_args)
         ):
             git_write = False
-        if (
-            git_write
-            and subcmd == "branch"
-            and parser.git_branch_invocation_is_readonly(git_args)
-        ):
-            git_write = False
-        literal_targets = None
-        for a in anchors:
-            gp = a.get("path")
-            if not gp:
-                continue
-            root_str = _canon(gp)
-            tok = _anchor_token(root_str)
-            # 1. A file redirect whose target is the anchor. ``>>?(?!\s*&)``
-            #    excludes fd-dup redirects (``2>&1``, ``1>&2``) -- not writes.
-            redirect = re.search(r">>?(?!\s*&)\s*[\"']?" + tok, seg_hay)
-            # 2. A write cmdlet/verb at COMMAND POSITION with the anchor as an
-            #    argument (e.g. ``Set-Content "<anchor>\x"``, ``rm <anchor>``).
-            if redirect or at_write_cmd and re.search(tok, seg_hay):
-                if literal_targets is None:
-                    literal_targets = [
-                        token.replace("\\", os.sep)
-                        for token in parser.literal_write_targets(eff, tool)
-                    ]
+        # Resolve file redirects and command-position write targets against eff_cwd.
+        literal_targets: list[str] | None = None
+        if at_write_cmd or ">" in seg_hay:
+            literal_targets = []
+            for token in parser.literal_write_targets(eff, tool, skip_expansions=True):
+                if not token:
+                    continue
+                if _IS_WIN:
+                    literal_targets.append(token.replace("\\", os.sep))
+                else:
+                    literal_targets.append(token)
+                    if "\\" in token and not token.startswith("\\"):
+                        literal_targets.append(token.replace("\\", os.sep))
+        if literal_targets:
+            for a in anchors:
+                gp = a.get("path")
+                if not gp:
+                    continue
+                root_str = _canon(gp)
                 for target in literal_targets:
                     resolved = _resolve(target, eff_cwd)
                     canonical = _canon(resolved)
