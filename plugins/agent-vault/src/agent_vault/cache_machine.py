@@ -48,22 +48,33 @@ def enabled(cache: PersistentCache) -> bool:
     return IS_WINDOWS and _path_exists(cache._base_dir / DIRECTORY)
 
 
-def _read(path: Path, security: WindowsSecurity | None = None) -> bytes:
+def file_stamp(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _read(
+    path: Path, security: WindowsSecurity | None = None, *,
+    expected: tuple[int, int, int, int, int] | None = None,
+) -> bytes:
     before = _ordinary(path, directory=False)
+    if expected is not None and file_stamp(before) != expected:
+        raise CacheProtectionError("Protected cache source changed before opening")
     if security is not None:
         _require(path, security, directory=False)
     with path.open("rb") as stream:
         opened = os.fstat(stream.fileno())
         if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
             raise CacheProtectionError("Machine cache location changed while opening")
+        # Windows path stat and descriptor stat can disagree about ctime.
+        if expected is not None and file_stamp(opened)[:4] != expected[:4]:
+            raise CacheProtectionError("Protected cache source changed while opening")
         value = stream.read(MAX_BYTES + 1)
+        if expected is not None and file_stamp(os.fstat(stream.fileno())) != file_stamp(opened):
+            raise CacheProtectionError("Protected cache source changed while reading")
     after = _ordinary(path, directory=False)
     if security is not None:
         _require(path, security, directory=False)
-    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
-    if len(value) > MAX_BYTES or any(
-        getattr(before, field) != getattr(after, field) for field in fields
-    ):
+    if len(value) > MAX_BYTES or file_stamp(before) != file_stamp(after):
         raise CacheProtectionError("Machine cache source changed or exceeds its size limit")
     return value
 

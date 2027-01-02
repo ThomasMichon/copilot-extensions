@@ -185,6 +185,27 @@ protocol. This check neither performs nor authorizes that operation. It never
 invokes the scheduler, ordinary startup, the legacy cold retirement path, or
 an authentication prompt. The normal service management path is unchanged.
 
+### Private preparation of an unpublished peer
+
+The internal `service_cooperative_preparation` protocol is separate from the
+already-serving readiness check. An owner can request a private proof from a
+selected candidate **before** it has a public route or handles credential
+work. The owner supplies the expected process birth and principal, physical
+slot, generation, installation, native context and protected cache scope.
+Both ends use the authenticated native channel, and the reply is bound to a
+fresh challenge. The candidate independently checks its actual selection and
+verifies that it can decrypt the existing selected primary; absence, a
+replica, a synthetic empty store, or a cache or selection change cannot
+qualify. The primary's actual opened file and its final readback must match
+the same file stamp. No credential or cache content enters the frame.
+
+The private exchange only proves preparation. It neither creates a listener
+nor transfers a writer, publishes a route, grants admission, or authorizes a
+replacement. A legacy peer without this protocol cannot participate. The
+disposable native-channel fixtures exercise success, refusal, replay and
+preservation of the incumbent's route and writer. There is no production
+caller or adapter; live continuity and durable recovery remain separate.
+
 Prior generation observers send ordinary pings without the hint or a vault
 context. Those pings use the resident's default database selected at service
 initialization, not another configuration-owner lookup. Local public clients
