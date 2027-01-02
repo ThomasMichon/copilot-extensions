@@ -58,6 +58,7 @@ def _archive_pass(
 
 
 _META_FILES = frozenset({"pyproject.toml", "bundle/core.json", ".github/plugin/marketplace.json"})
+_PATHSPEC_LIMIT = 20_000
 
 
 def _is_meta(path: str) -> bool:
@@ -206,6 +207,17 @@ class _ScopedArchiveIncomplete(Exception):
     pass
 
 
+def _metadata_pathspecs(meta: tuple[str, ...], dirs: set[str]) -> tuple[str, ...] | None:
+    if sum(len(p) + 1 for p in meta) <= _PATHSPEC_LIMIT:
+        return meta
+    # A Git glob matching a directory also includes its contents.
+    if any(_is_meta(p) for p in dirs):
+        return None
+    names = {PurePosixPath(p).name for p in meta}
+    patterns = [f":(glob)**/{name}" for name in ("pyproject.toml", "setup.py") if name in names]
+    return (*patterns, *(p for p in meta if p in _META_FILES and p != "pyproject.toml"))
+
+
 def scoped_archive_paths(
     repository: Path, commit: str, *, project_paths: tuple[str, ...], work_parent: Path, deadline: float,
 ) -> tuple[str, ...] | None:
@@ -222,13 +234,14 @@ def scoped_archive_paths(
         return None
     dirs = {"/".join(parts[:i]) for p in files for parts in (p.split("/"),) for i in range(1, len(parts))}
     meta = tuple(sorted(p for p in files if _is_meta(p)))
-    if not meta or sum(len(p) + 1 for p in meta) > 20_000:
+    selectors = _metadata_pathspecs(meta, dirs)
+    if not selectors:
         return None
     with preparation._private_work_directory(work_parent, "prefetch-") as work:
         tar_p, cat = work / "m.tar", work / "c"
         cat.mkdir()
         try:
-            preparation._archive(repository, commit, tar_p, deadline=deadline, paths=meta)
+            preparation._archive(repository, commit, tar_p, deadline=deadline, paths=selectors)
             preparation._extract_archive(tar_p, cat, deadline=deadline)
             hints = _prefetch_paths(cat, project_paths, meta, deadline)
         except (OSError, ValueError, ArtifactBuildError, PromotionArtifactError, ManifestUnreadable):
@@ -241,7 +254,7 @@ def scoped_archive_paths(
             if item in dirs:
                 kept_dirs.add(item)
     scoped = tuple(sorted(kept))
-    return scoped if scoped and sum(len(p) + 1 for p in scoped) <= 20_000 else None
+    return scoped if scoped and sum(len(p) + 1 for p in scoped) <= _PATHSPEC_LIMIT else None
 
 
 def extract_application(
