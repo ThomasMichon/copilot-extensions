@@ -1,0 +1,13 @@
+{
+  "comment": "Reuse verified registry wheels when Windows enumerates the same trusted certificates in a different order across updates.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
