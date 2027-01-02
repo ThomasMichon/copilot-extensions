@@ -117,6 +117,7 @@ class _QueuedPrompt:
     future: asyncio.Future[dict[str, Any]]
     cancelled_check: Callable[[], bool] | None = None
     on_dispatch: Callable[[], None] | None = None
+    dispatch_gate: asyncio.Lock | None = None
 
 
 async def invoke_driver_turn(driver: SessionDriver, item: _QueuedPrompt) -> dict[str, Any]:
@@ -127,10 +128,18 @@ async def invoke_driver_turn(driver: SessionDriver, item: _QueuedPrompt) -> dict
     kwargs: dict[str, Any] = {"dedup_key": item.dedup_key}
     if "cancelled_check" in params:
         kwargs["cancelled_check"] = item.cancelled_check
+    if "dispatch_gate" in params:
+        kwargs["dispatch_gate"] = item.dispatch_gate
     if "on_dispatch" in params:
         kwargs["on_dispatch"] = item.on_dispatch
     elif item.on_dispatch is not None:
-        item.on_dispatch()
+        if item.dispatch_gate is None:
+            item.on_dispatch()
+        else:
+            async with item.dispatch_gate:
+                if item.cancelled_check is not None and item.cancelled_check():
+                    return {"stop_reason": "interrupted"}
+                item.on_dispatch()
     return await driver.run_turn(item.prompt, **kwargs)
 
 

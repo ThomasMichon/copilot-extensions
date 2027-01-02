@@ -657,12 +657,13 @@ class CoreV2SessionFacade(
         handle = self._turn_handles.get(sid)
         if handle is not None:
             handle.interrupted = True
-            if not handle.dispatched:
-                self._registry.update_turn_status(sid, handle.turn_index, "interrupted")
         async with self._turn_lock_for(sid):
-            cleared = self._registry.clear_pending_prompts(sid) + self._clear_legacy_managed_queue(sid)
-            if cleared > 0:
-                self._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
+            async with self._registry.turn_retirement_gate:
+                if handle is not None and not handle.dispatched:
+                    self._registry.update_turn_status(sid, handle.turn_index, "interrupted")
+                cleared = self._registry.clear_pending_prompts(sid) + self._clear_legacy_managed_queue(sid)
+                if cleared > 0:
+                    self._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
             actor = await self._ensure_actor_for_record(record)
             driver = actor.driver
             client = getattr(driver, "acp_client", None) if driver is not None else None
@@ -672,9 +673,10 @@ class CoreV2SessionFacade(
             await actor.interrupt(force=force_adopted)
             if force_adopted:
                 await self._is_adopted_turn_live(sid, actor)
-            snap = actor.snapshot()
-            self._sync_record(snap)
-            return self._view_from_record(self._require_record(sid), snapshot=snap)
+            async with self._registry.turn_retirement_gate:
+                snap = actor.snapshot()
+                self._sync_record(snap)
+                return self._view_from_record(self._require_record(sid), snapshot=snap)
 
     async def resume_session(
         self, session_id: str, permission_callback: Any | None = None, *,

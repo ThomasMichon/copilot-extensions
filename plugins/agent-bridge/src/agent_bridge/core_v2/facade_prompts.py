@@ -157,8 +157,11 @@ class _FacadePromptsMixin:
         dispatch_cursor = start_evt.id
 
         def _on_dispatch() -> None:
+            from .end_retirement import registry_nowait
+
             nonlocal dispatch_cursor
-            facade._registry.update_turn_status(session_id, turn_index, "dispatched")
+            with registry_nowait(facade._registry):
+                facade._registry.update_turn_status(session_id, turn_index, "dispatched")
             handle.dispatched = True
             dispatch_cursor = event_log.latest_id
 
@@ -168,6 +171,7 @@ class _FacadePromptsMixin:
                 dedup_key=dedup_key,
                 cancelled_check=_is_interrupted,
                 on_dispatch=_on_dispatch,
+                dispatch_gate=facade._registry.turn_retirement_gate,
             )
         except Exception as exc:
             error = str(exc)

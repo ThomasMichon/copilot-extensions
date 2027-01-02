@@ -1345,6 +1345,7 @@ async def test_core_v2_run_turn_background_excludes_pre_dispatch_connect_replay_
                 dedup_key: str | None = None,
                 cancelled_check: Any = None,
                 on_dispatch: Any = None,
+                dispatch_gate: Any = None,
             ) -> dict[str, Any]:
                 # Simulate retained old output replaying during connect() BEFORE _on_dispatch!
                 event_log.append("agent_message", {"text": "STALE_PRE_DISPATCH_TEXT"})
@@ -1381,6 +1382,7 @@ async def test_core_v2_run_turn_background_excludes_pre_dispatch_connect_replay_
                 dedup_key: str | None = None,
                 cancelled_check: Any = None,
                 on_dispatch: Any = None,
+                dispatch_gate: Any = None,
             ) -> dict[str, Any]:
                 event_log.append("agent_message", {"text": "REPLAYED_BEFORE_INTERRUPT"})
                 event_log.append("agent_thought", {"text": "REPLAYED_THOUGHT"})

@@ -683,6 +683,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         retry_failed: bool = False,
         cancelled_check: Callable[[], bool] | None = None,
         on_dispatch: Callable[[], None] | None = None,
+        dispatch_gate: asyncio.Lock | None = None,
     ) -> dict[str, Any]:
         """Submit a prompt to the session's FIFO queue, deduplicating matching keys."""
         if self._closing:
@@ -734,7 +735,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             fut: asyncio.Future[dict[str, Any]] = loop.create_future()
             effective_seq = self._claim_key_admission_seq(seq, dedup_key)
             self._insert_queued(
-                _QueuedPrompt(effective_seq, prompt, dedup_key, fut, cancelled_check, on_dispatch)
+                _QueuedPrompt(effective_seq, prompt, dedup_key, fut, cancelled_check, on_dispatch, dispatch_gate)
             )
             self._ensure_drain_running()
             return await fut

@@ -72,6 +72,9 @@ class SendGate:
                 f"Session {self.session.session_id} turn was stopped before its prompt was sent"
             )
 
+    async def admit(self) -> None:
+        self.check()
+
 
 class teardown_fence:
     """Mark a session as being torn down for the duration of the block.
@@ -220,3 +223,10 @@ def check_send_boundary() -> None:
     gate = _send_gate.get()
     if gate is not None and not gate.spent:
         gate.check()
+
+
+async def admit_send_boundary() -> None:
+    """Wait for pre-wire admission, then spend the gate before enqueueing the prompt."""
+    gate = _send_gate.get()
+    if gate is not None and not gate.spent:
+        await gate.admit()

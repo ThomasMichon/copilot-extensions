@@ -1026,24 +1026,32 @@ async def test_unrelated_turn_settles_after_an_admitted_retirement_write(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt_connect", [False, True])
 async def test_session_route_remains_responsive_during_an_unrelated_terminal_update(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt_connect: bool,
 ) -> None:
     import httpx
     from fastapi import FastAPI
 
     from agent_bridge import elevated
     from agent_bridge.core_v2 import end_retirement
+    from agent_bridge.core_v2.acp_driver import AcpDriverConfig, AcpSessionDriver
     from agent_bridge.core_v2.operations import OperationConflictError
     from agent_bridge.routes import sessions
+    from agent_bridge.turn_admission import admit_send_boundary
 
     facade, db = reopen_facade(_FakeTransport())
     loop = asyncio.get_running_loop()
     running, finish_turn, contended, admitted, timer = [asyncio.Event() for _ in range(5)]
+    connecting, resume_connect, dispatch_ready = [asyncio.Event() for _ in range(3)]
     release = threading.Event()
-    sid, other = "terminal-writer", "unaffected-during-settlement"
+    sid, other, delayed = "terminal-writer", "unaffected-during-settlement", "dispatch-after-connect"
+    delivered: list[str] = []
     turning: asyncio.Task[dict[str, Any]] | None = None
+    connecting_turn: asyncio.Task[dict[str, Any]] | None = None
+    interrupting: asyncio.Task[Any] | None = None
+    observers = AsyncExitStack()
     commit, write = end_retirement.commit_turn_status, facade._registry._write_turn_status
 
     async def delayed_turn(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -1067,11 +1075,34 @@ async def test_session_route_remains_responsive_during_an_unrelated_terminal_upd
                 raise TimeoutError("fixture failed to release the admitted terminal update")
         return result
 
+    async def delayed_connect(**_kwargs: Any) -> str:
+        connecting.set()
+        await resume_connect.wait()
+        return f"acp-{delayed}"
+
+    async def send_after_connect(text: str) -> dict[str, Any]:
+        dispatch_ready.set()
+        await admit_send_boundary()
+        delivered.append(text)
+        return {"stop_reason": "end_turn", "text": "one dispatch"}
+
     try:
         await facade.start_session(session_id=sid, cwd=str(tmp_path))
         other_dir = tmp_path / "unaffected"
         other_dir.mkdir()
         await facade.start_session(session_id=other, cwd=str(other_dir))
+        delayed_dir = tmp_path / "dispatch"
+        delayed_dir.mkdir()
+        await facade.start_session(session_id=delayed, cwd=str(delayed_dir))
+        delayed_actor = facade.engine.get_actor(delayed)
+        assert delayed_actor is not None and isinstance(delayed_actor.driver, _FakeDriver)
+        driver = AcpSessionDriver(delayed_actor.driver.connected, AcpDriverConfig(cwd=str(delayed_dir)))
+        incumbent = await observers.enter_async_context(_running_incumbent())
+        driver._acp_client = incumbent
+        delayed_actor._driver = driver
+        monkeypatch.setattr(driver, "connect", delayed_connect)
+        monkeypatch.setattr(incumbent, "send_prompt", send_after_connect)
+        monkeypatch.setattr(incumbent, "cancel_prompt", AsyncMock())
         actor = facade.engine.get_actor(sid)
         assert actor is not None and actor.driver is not None
         monkeypatch.setattr(actor.driver, "run_turn", delayed_turn)
@@ -1085,6 +1116,9 @@ async def test_session_route_remains_responsive_during_an_unrelated_terminal_upd
         index = await facade.submit_prompt(sid, prompt, dedup_key="terminal-write")
         turning = facade._turn_tasks[sid]
         await asyncio.wait_for(running.wait(), 2)
+        delayed_index = await facade.submit_prompt(delayed, "resume from connect", dedup_key="connect-gate")
+        connecting_turn = facade._turn_tasks[delayed]
+        await asyncio.wait_for(connecting.wait(), 2)
 
         with closing(sqlite3.connect(facade._registry._db_path, isolation_level=None, timeout=0)) as busy:
             busy.execute("BEGIN IMMEDIATE")
@@ -1093,6 +1127,16 @@ async def test_session_route_remains_responsive_during_an_unrelated_terminal_upd
             assert not turning.done()
             busy.rollback()
         await asyncio.wait_for(admitted.wait(), 2)
+        resume_connect.set()
+        await asyncio.wait_for(dispatch_ready.wait(), 1)
+        if interrupt_connect:
+            interrupting = asyncio.create_task(facade.interrupt_turn(delayed))
+
+            async def fenced() -> None:
+                while not facade._turn_handles[delayed].interrupted:
+                    await asyncio.sleep(.01)
+
+            await asyncio.wait_for(fenced(), 1)
         started = loop.time()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as api:
             tick = loop.call_later(.01, timer.set)
@@ -1110,18 +1154,29 @@ async def test_session_route_remains_responsive_during_an_unrelated_terminal_upd
                 await asyncio.wait_for(timer.wait(), 1)
                 assert loop.time() - started < 1 and not turning.done()
                 assert facade._registry.list_turns_by_status(sid, "dispatched")
+                delayed_row, = facade._registry.list_turns_by_status(delayed, "admitted")
+                assert delayed_row["turn_index"] == delayed_index and not delivered
             finally:
                 tick.cancel()
                 release.set()
         await asyncio.wait_for(turning, 2)
         assert facade._registry.list_turns_by_status(sid, "completed")
         assert (db.get_turn(sid, index) or {})["response_text"] == "completed output"
+        connection_result = await asyncio.wait_for(connecting_turn, 2)
+        if interrupting is not None:
+            await asyncio.wait_for(interrupting, 2)
+            assert connection_result["stop_reason"] == "interrupted" and not delivered
+        else:
+            assert delivered == ["resume from connect"]
+        delayed_row, = facade._registry.list_turns_by_status(delayed, "interrupted" if interrupt_connect else "completed")
+        assert delayed_row["turn_index"] == delayed_index
     finally:
         finish_turn.set()
         release.set()
-        if turning is not None:
-            await asyncio.gather(turning, return_exceptions=True)
+        resume_connect.set()
+        await asyncio.gather(*(task for task in (turning, connecting_turn, interrupting) if task is not None), return_exceptions=True)
         await facade.shutdown_core_v2()
+        await observers.aclose()
         db.close()
 
 

@@ -25,17 +25,19 @@ log = logging.getLogger("agent-bridge.core-v2.acp-driver")
 
 
 class _CallbackSendGate(SendGate):
-    """``SendGate`` bridging ``core_v2`` cancellation/dispatch callbacks into ``check_send_boundary()``."""
+    """Keep the Core V2 cancellation and SQLite fences at the final send boundary."""
 
     def __init__(
         self,
         session_id: str,
         cancelled_check: Callable[[], bool] | None,
         on_dispatch: Callable[[], None] | None,
+        dispatch_gate: asyncio.Lock | None,
     ) -> None:
         self._session_id = session_id
         self._cancelled_check = cancelled_check
         self._on_dispatch = on_dispatch
+        self._dispatch_gate = dispatch_gate
         self.closed = False
         self.spent = False
 
@@ -50,6 +52,13 @@ class _CallbackSendGate(SendGate):
             cb = self._on_dispatch
             self._on_dispatch = None
             cb()
+
+    async def admit(self) -> None:
+        if self._dispatch_gate is None:
+            self.check()
+        else:
+            async with self._dispatch_gate:
+                self.check()
 
 AcpClientFactory = Callable[..., Any]
 StreamsOpener = Callable[..., Awaitable[AcpStreams]]
@@ -426,6 +435,7 @@ class AcpSessionDriver:
         dedup_key: str | None = None,
         cancelled_check: Callable[[], bool] | None = None,
         on_dispatch: Callable[[], None] | None = None,
+        dispatch_gate: asyncio.Lock | None = None,
     ) -> dict[str, Any]:
         """Connect (if needed) and execute one ACP prompt turn."""
         if cancelled_check is not None and cancelled_check():
@@ -448,6 +458,7 @@ class AcpSessionDriver:
             self._connected.registration.session_id,
             cancelled_check,
             on_dispatch,
+            dispatch_gate,
         )
         token = _send_gate.set(gate)
         prev_gate = self._active_send_gate
@@ -466,7 +477,7 @@ class AcpSessionDriver:
                 self._active_send_gate = prev_gate
             _send_gate.reset(token)
         if not gate.spent and on_dispatch is not None and not gate.closed:
-            on_dispatch()
+            await gate.admit()
         result: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {"result": raw}
         result.setdefault("acp_session_id", acp_sid)
         result["last_acked"] = self.last_acked
