@@ -8,6 +8,7 @@ from typing import TypeVar
 from single_instance_lease import OperationLockedError
 
 _T = TypeVar("_T")
+REPLAY_PREFLIGHT_RETRY_SECONDS = 0.25
 
 
 class Stage(str, Enum):
@@ -41,16 +42,20 @@ def attributed(stage: Stage, operation: Callable[[], _T]) -> _T:
 def retry_attributed(
     stage: Stage, operation: Callable[[], _T], check: Callable[[], None], *, deadline: float,
 ) -> _T:
+    check()
     while True:
-        check()
         try:
             return operation()
         except OperationLockedError as error:
-            if time.monotonic() >= deadline:
-                if isinstance(error, ObservationLocked):
-                    raise
-                raise ObservationLocked(stage) from None
-            time.sleep(min(.01, max(0, deadline - time.monotonic())))
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(.01, remaining))
+                check()
+                if time.monotonic() < deadline:
+                    continue
+            if isinstance(error, ObservationLocked):
+                raise
+            raise ObservationLocked(stage) from None
 
 
 def stage_label(error: OperationLockedError) -> str:
