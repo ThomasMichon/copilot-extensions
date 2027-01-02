@@ -7,7 +7,7 @@ import hashlib
 import sqlite3
 import stat
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -92,10 +92,20 @@ def bind_retirement_store(db: Database, port: int, *, operations: StoreIdentity 
         )
 
 
-def same_retirement_store(path: Path, owner: Endpoint, *, original_exited: bool = False) -> bool:
-    """Refuse absent, replaced, differently mounted or differently attributed stores."""
-    from contextlib import closing
+def _new_core_has_retirement(path: Path) -> bool:
+    from .core_v2.end_retirement import REGISTRY_RETIREMENT_SELECT
+    from .core_v2.operations import OPERATION_RETIREMENT_SELECT
 
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=.05)) as conn:
+        conn.execute("BEGIN")
+        return (
+            conn.execute(REGISTRY_RETIREMENT_SELECT).fetchone() is not None
+            or conn.execute(OPERATION_RETIREMENT_SELECT).fetchone() is not None
+        )
+
+
+def same_retirement_store(path: Path, owner: Endpoint, *, original_exited: bool = False) -> bool:
+    """Verify every store the predecessor opened before relying on its custody."""
     pid, start = owner.pid, owner.process_start_time
     if not pid or not start or (not original_exited and diagnostics.process_start_time(pid) != start):
         return False
@@ -109,8 +119,14 @@ def same_retirement_store(path: Path, owner: Endpoint, *, original_exited: bool 
                 "WHERE port=? AND pid=? AND start=?",
                 (owner.port, pid, start),
             ).fetchone()
+        if row is None or row[:2] != (name, repr(legacy)):
+            return False
+        if row[2] != repr(operations) and (
+            row[2] != repr(None) or _new_core_has_retirement(exact_end_operation_db(path))
+        ):
+            return False
         return (
-            row is not None and row[:3] == (name, repr(legacy), repr(operations)) and _store_ids(path) == ids
+            _store_ids(path) == ids
             and (original_exited or (row[3] == birth and diagnostics.process_start_time(pid) == start
                                      and birth_identity(pid) == birth))
         )

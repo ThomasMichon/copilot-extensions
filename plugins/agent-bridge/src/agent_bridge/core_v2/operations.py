@@ -26,6 +26,10 @@ from typing import Any, TypeVar
 from .store_identity import owner_read_blocks
 
 _T = TypeVar("_T")
+OPERATION_RETIREMENT_SELECT = (
+    "SELECT 1 FROM v2_operations INDEXED BY idx_v2_end_stop_witness "
+    "WHERE kind='end-stop' AND status='pending' AND result_json IS NOT NULL LIMIT 1"
+)
 
 
 class OperationStatus(str, Enum):
@@ -487,8 +491,7 @@ class OperationStore:
         """Check committed end custody without waiting on the coordinator's writer."""
         return owner_read_blocks(
             self._conn, self._lock, self._db_path, self.owner_store_identity,
-            "SELECT 1 FROM v2_operations INDEXED BY idx_v2_end_stop_witness "
-            "WHERE kind='end-stop' AND status='pending' AND result_json IS NOT NULL LIMIT 1",
+            OPERATION_RETIREMENT_SELECT,
         )
 
     def pending_end_preparation_scopes(self, scopes: list[str]) -> set[str]:

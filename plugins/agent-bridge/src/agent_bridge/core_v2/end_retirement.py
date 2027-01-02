@@ -24,6 +24,7 @@ _BLOCKING = (
     "OR json_type(metadata_json, '$.target.remote_acp.unsupported_contract') IS NOT NULL "
     "ELSE 1 END"
 )
+REGISTRY_RETIREMENT_SELECT = f"SELECT 1 FROM v2_sessions INDEXED BY idx_v2_end_blocking WHERE {_BLOCKING} LIMIT 1"
 _UNSUPPORTED_TARGET = {
     "type": "remote-acp",
     "remote_acp": {"unsupported_contract": "exact_end_retirement"},
@@ -63,7 +64,7 @@ def registry_retirement_blocked(store: SessionRegistryStore) -> bool:
     """Check durable retirement without materializing session history on the route lock."""
     return owner_read_blocks(
         store._conn, store._lock, store._db_path, store.owner_store_identity,
-        f"SELECT 1 FROM v2_sessions INDEXED BY idx_v2_end_blocking WHERE {_BLOCKING} LIMIT 1",
+        REGISTRY_RETIREMENT_SELECT,
     )
 
 

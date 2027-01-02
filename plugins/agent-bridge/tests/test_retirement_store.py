@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from zdd import process_exit, routing
@@ -53,6 +53,72 @@ async def test_passive_open_store_is_bound_before_readiness(
         )
         assert previous == endpoint
         assert (routing.read_table(tmp_path, strict=True) or {})["active"] == successor.to_dict()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("exited", "retirement"), [(False, None), (True, None), (False, "receipt"), (True, "fence")])
+async def test_core_enable_restart_after_enrolled_legacy_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exited: bool, retirement: str | None,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from agent_bridge import app as bridge_app
+    from agent_bridge.agent_registry_resolver import AgentResolver
+    from agent_bridge.core_v2.actor import SessionState
+    from agent_bridge.core_v2.end_retirement import persist_fence
+    from agent_bridge.core_v2.facade import CoreV2SessionFacade
+    from agent_bridge.db_end_retirement import exact_end_operation_db
+    from agent_bridge.models import ServiceConfig
+
+    path = tmp_path / "bridge.db"
+    predecessor = routing.publish_active(tmp_path, bind="127.0.0.1", port=41002, pid=os.getpid())
+    legacy = Database(path)
+    try:
+        bind_retirement_store(legacy, predecessor.port, operations=None)
+        assert not exact_end_operation_db(path).exists() and same_retirement_store(path, predecessor)
+    finally:
+        legacy.close()
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_: exited)
+    monkeypatch.setenv("AGENT_BRIDGE_CORE_V2", "1")
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "absent-projects.yaml"))
+    monkeypatch.setattr(bridge_app, "daemon_resolver", lambda _: AgentResolver({}, {}))
+    monkeypatch.setattr(bridge_app, "_start_credential_relay", AsyncMock())
+    app = bridge_app.create_app(config=ServiceConfig(db_path=str(path), enable_credential_relay=False), token="fixture")
+    app.state.passive = True
+    app.state.bound_port = 41003
+    async with app.router.lifespan_context(app):
+        manager = app.state.session_manager
+        assert isinstance(manager, CoreV2SessionFacade) and manager.core_v2_enabled
+        assert app.state.ready is True and exact_end_operation_db(path).exists()
+        if retirement == "fence":
+            manager._registry.upsert(
+                session_id="held", venue_id="local", cwd=str(tmp_path), secret_hex="00" * 32,
+                state=SessionState.STOPPED,
+            )
+            persist_fence(manager._registry, "held", "stopping")
+        if retirement == "receipt":
+            operations = manager.engine._store
+            operations.acquire(scope="session:held", dedup_key="key", kind="end-stop")
+            assert operations.reserve_end_preparation(
+                scope="session:held", alternate="unkeyed-end:held", dedup_key="key", owner="fixture",
+            )
+
+        def publish() -> tuple[routing.Endpoint, routing.Endpoint | None]:
+            result = RetirementPublicationRouting(routing, tmp_path, path).publish_active_with_previous_guarded(
+                tmp_path, bind="127.0.0.1", port=41003, pid=os.getpid(), demote_existing=True,
+                expected_active=predecessor,
+            )
+            return cast(tuple[routing.Endpoint, routing.Endpoint | None], result)
+
+        if retirement:
+            with pytest.raises(routing.ActivePublicationRefused, match=STORE_UNCONFIRMED):
+                publish()
+            assert routing.read_active_endpoint(tmp_path, verify_listener=False) == predecessor
+        else:
+            successor, previous = publish()
+            assert previous == predecessor
+            assert routing.read_active_endpoint(tmp_path, verify_listener=False) == successor
 
 
 @pytest.mark.parametrize("held", [False, True])
