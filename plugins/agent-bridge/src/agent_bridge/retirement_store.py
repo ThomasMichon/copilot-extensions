@@ -83,11 +83,11 @@ def bind_retirement_store(db: Database, port: int, *, operations: StoreIdentity 
             return
         conn.execute(
             "CREATE TABLE IF NOT EXISTS exact_end_writer_store ("
-            "port INTEGER PRIMARY KEY, pid INTEGER NOT NULL, start TEXT NOT NULL, birth TEXT NOT NULL, "
-            "filename TEXT NOT NULL, legacy TEXT NOT NULL, operations TEXT NOT NULL)"
+            "port INTEGER NOT NULL, pid INTEGER NOT NULL, start TEXT NOT NULL, birth TEXT NOT NULL, "
+            "filename TEXT NOT NULL, legacy TEXT NOT NULL, operations TEXT NOT NULL, PRIMARY KEY (port, pid, start))"
         )
         conn.execute(
-            "INSERT OR REPLACE INTO exact_end_writer_store VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO exact_end_writer_store VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(port, pid, start) DO NOTHING",
             (port, pid, start, birth, name, repr(legacy), repr(observed_id)),
         )
 

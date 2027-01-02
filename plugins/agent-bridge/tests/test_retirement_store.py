@@ -198,6 +198,42 @@ def test_crashed_writer_store_is_required_before_route_repair(tmp_path: Path, mo
         incoming_db.close()
 
 
+def test_same_port_recovery_can_verify_the_crashed_writer_after_successor_enrollment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from agent_bridge import retirement_store
+    from zdd import diagnostics
+
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+    path = tmp_path / "bridge.db"
+    db = Database(path)
+    try:
+        crashed = routing.publish_active(tmp_path, bind="127.0.0.1", port=40232, pid=301, version="old")
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: crashed.pid)
+            bind_retirement_store(db, crashed.port, operations=None)
+        db.create_session("held", "held", None, str(tmp_path), "local", "stopped", time.time())
+        assert db.retain_worktree_for_exact_end("held")
+
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: 302)
+            bind_retirement_store(db, crashed.port, operations=None)
+        monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, start: (pid, start) == (301, "301"))
+
+        successor, _ = RetirementPublicationRouting(routing, tmp_path, path).publish_active_with_previous_guarded(
+            tmp_path, bind="127.0.0.1", port=crashed.port, pid=302, demote_existing=True, expected_active=crashed,
+        )
+        assert routing.read_active_endpoint(tmp_path, verify_listener=False) == successor
+        assert same_retirement_store(path, successor)
+        assert same_retirement_store(path, crashed, original_exited=True)
+        assert db.exact_end_worktree_held("held")
+    finally:
+        db.close()
+
+
 @pytest.mark.parametrize("when", ["before-enrollment", "after-enrollment"])
 def test_record_is_ineligible_after_operation_store_replacement(tmp_path: Path, when: str) -> None:
     from dataclasses import replace
