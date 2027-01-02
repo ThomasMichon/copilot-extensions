@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -483,6 +484,36 @@ else:
     assert [row["number"] for row in pulls if row["facts"] is not None] == [1, 2]
 
 
+def test_snapshot_batch_can_publish_its_result_after_waiting_for_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    now = 100.0
+    deadline = 160.0
+
+    def admitted(_cutoff: float) -> None:
+        nonlocal now
+        now += 5.0
+
+    def child(argv: list[str], *, timeout: float, budget: Any) -> subprocess.CompletedProcess[str]:
+        child_seconds = int(argv[argv.index("--seconds") + 1])
+        outer_stop = min(now + timeout, budget.execution_deadline)
+        # The child starts its clock after startup and then has to emit the result.
+        if now + 1.5 + child_seconds >= outer_stop:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        assert argv[argv.index("--max-credential-requests") + 1] == "64"
+        assert budget.deadline == deadline - 1 and budget.cleanup_reserve == 2
+        return subprocess.CompletedProcess(argv, 0, json.dumps(envelope(native[0], (1,))), "")
+
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(snapshot_batch_native, "time", clock)
+    monkeypatch.setattr(repository_native, "time", clock)
+    monkeypatch.setattr(repository_native, "run_command", child)
+    snapshots, backoff, settled, deferred = snapshot_batch_native.acquire_outcome(
+        binding(tmp_path), (1,), checkpoint=lambda: None, deadline=deadline, on_admitted=admitted,
+    )
+    assert snapshots[1] is not None and backoff is None and settled and not deferred
+
+
 def test_unrepresentable_pr_does_not_poison_valid_siblings_or_reserve_unknown_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
 ) -> None:
@@ -623,7 +654,7 @@ def test_native_cutoff_is_rechecked_after_actual_replay_lock_contention(
     store, owner, _projection, calls, _control = setup(tmp_path, monkeypatch, native)
     selected = binding(tmp_path)
     target = ObservationTarget(selected.account, selected.repo, 1, frozenset())
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 35
     native_clock = [time.monotonic()]
     monkeypatch.setattr(snapshot_batch_state, "monotonic", lambda: native_clock[0])
     attempted = threading.Event()
@@ -645,19 +676,17 @@ def test_native_cutoff_is_rechecked_after_actual_replay_lock_contention(
     assert json.loads(store.path.read_bytes())["github_snapshot_batches"]["scopes"] == []
 
 
-@pytest.mark.parametrize("refusal", ["proven-prelaunch", "opaque-sdk-timeout"])
+@pytest.mark.parametrize("refusal", ["proven-prelaunch", "admission-commit-delay", "opaque-sdk-timeout"])
 def test_only_proven_local_prelaunch_refusal_releases_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, refusal: str,
 ) -> None:
-    from types import SimpleNamespace
-
     from agent_pull_requests import native_command
     from agent_pull_requests.snapshot_batch_observer import _read
     from agent_pull_requests.watch_replay import ObservationTarget
     store, owner, _projection, _calls, _control = setup(tmp_path, monkeypatch, native)
     selected = binding(tmp_path)
     target = ObservationTarget(selected.account, selected.repo, 1, frozenset())
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 35
     entered: list[bool] = []
     def sdk(*_args: Any, **_kwargs: Any) -> Any:
         entered.append(True)
@@ -666,15 +695,28 @@ def test_only_proven_local_prelaunch_refusal_releases_admission(
     monkeypatch.setattr(repository_native, "run_command", native_command.run_observation_command)
     if refusal == "proven-prelaunch":
         monkeypatch.setattr(native_command, "time", SimpleNamespace(monotonic=lambda: deadline + 1))
+    elif refusal == "admission-commit-delay":
+        begin = BatchAdmission.begin
+
+        def reserve_then_age(self: BatchAdmission, *args: Any, **kwargs: Any) -> str | None:
+            operation = begin(self, *args, **kwargs)
+            assert operation is not None
+            monkeypatch.setattr(
+                snapshot_batch_native, "time",
+                SimpleNamespace(monotonic=lambda: deadline - 3 - snapshot_batch_native.MINIMUM_QUERY_SECONDS),
+            )
+            return operation
+
+        monkeypatch.setattr(BatchAdmission, "begin", reserve_then_age)
     assert _read(
         owner, (target,), selected, stopped=threading.Event(),
         expires_at=int(time.time()) + 60, checkpoint=None, deadline=deadline,
     ) == [(target, None)]
-    assert entered == ([] if refusal == "proven-prelaunch" else [True])
+    assert entered == ([True] if refusal == "opaque-sdk-timeout" else [])
     assert selected.repository_identity
     assert BatchAdmission(store).allowed(
         scope(selected.repository_identity), query=False, expires_at=int(time.time()) + 60,
-    ) == (refusal == "proven-prelaunch")
+    ) == (refusal != "opaque-sdk-timeout")
 
 
 @pytest.mark.parametrize("damage", ["none", "ordinary-failure", "attempt", "quota", "completed"])

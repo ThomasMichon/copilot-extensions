@@ -112,10 +112,13 @@ backoff commits before the marker clears and before another query can start.
 Local PR-range and exhausted-budget refusal occurs before that reservation.
 A group serialized late in a cycle inherits the remaining cycle deadline, so a
 query is refused unless at least `MINIMUM_QUERY_SECONDS` (25) of execution
-budget remain, both before reservation and again inside the admission
-transaction after any lock contention; a shorter launch could not settle and
-would retain an unresolved admission. Refused groups are retried by a later
-cycle.
+budget and a two-second native startup/result margin remain. The cutoff is
+checked before reservation and again inside the admission transaction after
+any lock contention. After reservation, the child query budget is recomputed
+from the remaining time without changing the enclosing wall or cleanup
+deadline. If the reservation consumed the minimum budget, it is settled as
+proven prelaunch rather than starting a query. Refused groups are retried by a
+later cycle.
 The existing absolute native execution budget includes settlement/publication
 margin; time spent waiting for admission does not renew the child deadline.
 The native cutoff is checked inside the replay transaction, including after

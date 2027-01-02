@@ -1,0 +1,9 @@
+{
+  "comment": "Leave time for native GitHub snapshot batches to return their result.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}
