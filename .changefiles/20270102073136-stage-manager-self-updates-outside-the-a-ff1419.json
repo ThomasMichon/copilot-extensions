@@ -1,0 +1,9 @@
+{
+  "comment": "Stage Manager self-updates outside the active installation and retain the private footprint until the suite closes.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
