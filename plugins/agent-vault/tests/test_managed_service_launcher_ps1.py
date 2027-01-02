@@ -423,7 +423,7 @@ def _assert_launcher_only_publication(fixture: ServiceFixture, shell: str, tmp_p
                 "function Stop-ScheduledTask { throw 'task stop forbidden' }\n"
                 f"$oldHash='{hashes[launcher]}'\n"
                 "if ($env:FIXTURE_REFUSE -eq 'race') {\n"
-                "  function Get-FileHash {\n"
+                "  function global:Get-FileHash {\n"
                 "    param([string]$LiteralPath, [string]$Algorithm)\n"
                 "    $actual = Microsoft.PowerShell.Utility\\Get-FileHash "
                 "-LiteralPath $LiteralPath -Algorithm $Algorithm\n"
@@ -435,10 +435,11 @@ def _assert_launcher_only_publication(fixture: ServiceFixture, shell: str, tmp_p
                 "}\n"
                 "$expected = if ($env:FIXTURE_REFUSE -eq 'digest') {'0' * 64} else {$oldHash}\n"
                 "$version = if ($env:FIXTURE_REFUSE -eq 'version') {'1.0.0'} else {'2.0.0'}\n"
+                "$preview = @{DryRun = ($env:FIXTURE_REFUSE -eq 'preview')}\n"
                 f"& {_quote(scripts / 'install.ps1')} -Action publish-service-launcher "
                 f"-ExpectedLauncherSha256 $expected -ExpectedResolverSha256 '{hashes[resolver]}' "
                 f"-ExpectedServiceVersion $version -PreparedServiceUv {_quote(fixture.uv)} "
-                f"-ExpectedServiceUvSha256 '{hashes[fixture.uv]}'\n"
+                f"-ExpectedServiceUvSha256 '{hashes[fixture.uv]}' @preview\n"
                 "exit $LASTEXITCODE\n",
                 encoding="utf-8-sig",
             )
@@ -459,6 +460,14 @@ def _assert_launcher_only_publication(fixture: ServiceFixture, shell: str, tmp_p
             assert result.returncode != 0
             assert all(path.read_bytes() == data for path, data in original.items())
             assert sorted(bin_dir.iterdir()) == [resolver]
+            environment["FIXTURE_REFUSE"] = "preview"
+            result = _run(shell, harness, environment)
+            assert result.returncode == 0, result.stderr
+            preview = json.loads(result.stdout)
+            assert preview["State"] == "preview" and preview["ObservedVersion"] == "2.0.0"
+            assert all(path.read_bytes() == data for path, data in original.items())
+            assert sorted(bin_dir.iterdir()) == [resolver]
+            assert not (stable / ".install.lock").exists()
             environment["FIXTURE_REFUSE"] = "race"
             result = _run(shell, harness, environment)
             assert result.returncode != 0
@@ -477,6 +486,8 @@ def _assert_launcher_only_publication(fixture: ServiceFixture, shell: str, tmp_p
             assert report["Version"] == 1
             digest = hashlib.sha256(launcher.read_bytes()).hexdigest()
             assert digest == report["LauncherSha256"].lower()
+            assert report["LauncherSha256"] == preview["LauncherSha256"]
+            assert report["HelperSha256"] == preview["HelperSha256"]
             assert all(path.read_bytes() == original[path] for path in (selector, current, complete))
             assert all((bin_dir / name).read_bytes() == (SCRIPTS / name).read_bytes()
                        for name in ("resolve-runtime.ps1", *SUPPORT))

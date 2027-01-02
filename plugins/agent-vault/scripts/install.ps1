@@ -45,8 +45,7 @@ param(
     [ValidateSet('base', 'ssh', 'federated-relay', 'ssh-federated-relay')]
     [string]$Profile,
 
-    # Preview mode for the 'uninstall' action: print what WOULD be removed
-    # without touching the filesystem or scheduled task.
+    # Preview uninstall or launcher publication without changing installed files.
     [switch]$DryRun,
     [string]$WheelProfile,
     [string]$WheelDirectory,
@@ -69,11 +68,10 @@ if ($env:COPILOT_EXTENSIONS_HUMAN_UTF8 -eq '1') {
     . (Join-Path $PSScriptRoot 'installer-human-output.ps1')
 }
 
-if ($DryRun -and $Action -ne 'uninstall') {
-    throw 'Vault installer -DryRun is supported only for uninstall. No action was performed.'
-}
-
 $launcherOnly = $Action -eq 'publish-service-launcher'
+if ($DryRun -and $Action -notin @('uninstall', 'publish-service-launcher')) {
+    throw 'Vault installer -DryRun is supported only for uninstall and launcher publication. No action was performed.'
+}
 if ($launcherOnly) {
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or
         $InstallDir -or $NoService -or $Force -or $Purge -or $Profile -or $WheelProfile -or
@@ -1418,7 +1416,8 @@ function Publish-RuntimeHelperFile {
 
 function Publish-VaultServiceLauncher {
     param([string]$QualifiedUv, [string]$RuntimeRoot = $InstallDir,
-          [scriptblock]$BeforeWrite, [scriptblock]$AfterHelper, [scriptblock]$Capture)
+          [scriptblock]$BeforeWrite, [scriptblock]$AfterHelper, [scriptblock]$Capture,
+          [switch]$Preview)
     $launcherItem = $null
     try { $launcherItem = Get-Item -LiteralPath $TaskLauncher -Force -ErrorAction Stop }
     catch [System.Management.Automation.ItemNotFoundException] {}
@@ -1479,8 +1478,11 @@ if ($_current -notmatch '^[0-9][a-zA-Z0-9.+_-]{0,127}$') {
     throw 'The current Vault application version is invalid.'
 }
 $_slot = Join-Path $_appRoot ("versions\$_current")
-if ($_py -ine (Join-Path $_slot 'Scripts\python.exe') -and
-    $_py -ine (Join-Path $_slot '.venv\Scripts\python.exe')) {
+$_resolvedPrefix = Split-Path -Parent (Split-Path -Parent $_py)
+if ((Split-Path -Leaf $_resolvedPrefix) -ceq '.venv') {
+    $_resolvedPrefix = Split-Path -Parent $_resolvedPrefix
+}
+if ($_resolvedPrefix -ine $_slot) {
     throw 'The resolver did not select the current Vault application version.'
 }
 '@
@@ -1577,6 +1579,10 @@ $nativeDefaultDirective
 `$_exitCode = `$LASTEXITCODE
 exit `$_exitCode
 "@
+    if ($Preview) {
+        & $BeforeWrite
+        return $launcherBody
+    }
     if ($BeforeWrite) {
         & $BeforeWrite
     } else {
@@ -2427,9 +2433,15 @@ function Invoke-PublishVaultServiceLauncher {
         $env:AGENT_RT_ROOT = $InstallDir
         $AgentRtPy = $null
         . $sourceResolver -TraceMode read-only
-        if ($env:AGENT_RT_ROOT -ine $app -or -not $AgentRtPy -or
-            ($AgentRtPy -ine (Join-Path $slot 'Scripts\python.exe') -and
-             $AgentRtPy -ine (Join-Path $slot '.venv\Scripts\python.exe'))) {
+        if ($env:AGENT_RT_ROOT -ine $app -or -not $AgentRtPy) {
+            throw 'Launcher publication requires the canonical resolver to select the exact application slot.'
+        }
+        $resolvedPrefix = Split-Path -Parent (Split-Path -Parent $AgentRtPy)
+        if ((Split-Path -Leaf $resolvedPrefix) -ceq '.venv') {
+            Assert-VaultLauncherPath $resolvedPrefix -Directory
+            $resolvedPrefix = Split-Path -Parent $resolvedPrefix
+        }
+        if ($resolvedPrefix -ine $slot) {
             throw 'Launcher publication requires the canonical resolver to select the exact application slot.'
         }
         $LinkPython = $AgentRtPy
@@ -2461,6 +2473,22 @@ function Invoke-PublishVaultServiceLauncher {
         throw 'Launcher publication could not verify the selected offline interpreter.'
     }
     $afterHelper = { param([string]$Name) $publishedHelpers[$Name] = $true }
+    if ($DryRun) {
+        $body = Publish-VaultServiceLauncher -QualifiedUv $PreparedServiceUv -RuntimeRoot $app `
+            -BeforeWrite $beforeWrite -Capture $invoke -Preview
+        $encoding = [Text.UTF8Encoding]::new($true)
+        $digest = [Security.Cryptography.SHA256]::Create()
+        try {
+            $bytes = [byte[]]($encoding.GetPreamble() + $encoding.GetBytes($body))
+            $launcherHash = [BitConverter]::ToString($digest.ComputeHash($bytes)).Replace('-', '')
+        } finally { $digest.Dispose() }
+        [pscustomobject]@{
+            Schema = 'agent-vault.windows-launcher-publication'; Version = 1
+            State = 'preview'; ObservedVersion = $ExpectedServiceVersion
+            LauncherSha256 = $launcherHash; HelperSha256 = $sourceHashes
+        } | ConvertTo-Json -Compress
+        return
+    }
     Publish-VaultServiceLauncher -QualifiedUv $PreparedServiceUv -RuntimeRoot $app `
         -BeforeWrite $beforeWrite -AfterHelper $afterHelper -Capture $invoke
     $readbackHashes = [ordered]@{}
@@ -2491,6 +2519,7 @@ function Invoke-PublishVaultServiceLauncher {
 if ($launcherOnly) {
     Assert-VaultLauncherPath $env:USERPROFILE -Directory
     Assert-VaultLauncherPath $InstallDir -Directory
+    if ($DryRun) { Invoke-PublishVaultServiceLauncher; exit 0 }
     $lock = Join-Path $InstallDir '.install.lock'
     if (Test-Path -LiteralPath $lock) { Assert-VaultLauncherPath $lock }
     if (-not (Enter-InstallLock)) { throw 'Could not acquire the Vault installer lock.' }

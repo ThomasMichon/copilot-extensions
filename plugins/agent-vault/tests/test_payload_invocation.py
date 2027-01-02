@@ -37,7 +37,8 @@ def test_vault_schedule_dry_run_refuses_before_installer_entry(tmp_path: Path) -
         env=env, cwd=tmp_path, capture_output=True, text=True, timeout=12, check=False,
     )
     assert result.returncode != 0
-    assert "Vault installer -DryRun is supported only for uninstall" in result.stderr
+    expected = "Vault installer -DryRun is supported only for uninstall and launcher publication"
+    assert expected in result.stderr
     assert not list(root.iterdir())
 
 

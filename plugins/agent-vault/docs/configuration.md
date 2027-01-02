@@ -210,7 +210,8 @@ and expiry behavior.
 
 ## Windows scheduling is separate from activation
 
-The PowerShell installer's `-DryRun` option is only for `uninstall`.
+The PowerShell installer's `-DryRun` option is for `uninstall` and
+`publish-service-launcher`.
 Combining it with `schedule` is refused before any installer action.
 
 ### Refresh an existing Windows service launcher without scheduling
@@ -241,7 +242,10 @@ create service-state directories, read credentials, or query or change the
 scheduled task or serving process. The new launcher requires the current
 application slot; it never launches a legacy or last-known-good fallback.
 
-This is publication, not a preview or serving attestation. If publication is
+Add `-DryRun` to validate the current inputs and report intended file digests
+without taking the publishing lock or modifying installed files. A preview is
+not authority to apply; the action rechecks its inputs at publication time.
+Neither is serving attestation. If publication is
 interrupted, inspect both the launcher and helper hashes before retrying. A
 task action change and a serving-owner transition are separate operations.
 
