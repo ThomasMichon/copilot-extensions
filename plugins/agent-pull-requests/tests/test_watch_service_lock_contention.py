@@ -1,14 +1,16 @@
 """Contention warnings expose the observation stage without lock details."""
 
 import asyncio
+import time
 from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
 from single_instance_lease import OperationLock, OperationLockedError
-from test_native_read_concurrency import service, store as store
+from test_native_read_concurrency import SCOPE, service, store as store
 
-from agent_pull_requests import watch_lock_contention
+from agent_pull_requests import watch_lock_contention, watch_observer
+from agent_pull_requests.watch_contract import PRSnapshot
 from agent_pull_requests.watch_lock_contention import ObservationLocked, Stage, retry_attributed, stage_label
 from agent_pull_requests.watch_replay_store import ReplayStore
 
@@ -41,6 +43,42 @@ def test_real_contention_reports_replay_sweep_and_recovers(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("operation", "busy_attempt"),
+    [("sweep_timeouts", 1), ("observation_targets", 1), ("sweep_timeouts", 2)],
+    ids=["initial-sweep", "target-lookup", "empty-pending-sweep"],
+)
+def test_transient_preflight_contention_completes_the_same_cycle(
+    store: ReplayStore, monkeypatch: pytest.MonkeyPatch, operation: str, busy_attempt: int,
+) -> None:
+    expires_at = int(time.time()) + 5
+    store.execute(SCOPE, "register", {
+        "request_id": "original", "issued_at": time.time(), "number": 1, "until": ("merged",),
+    }, expires_at=expires_at)
+    original: Callable[..., object] = getattr(store, operation)
+    attempts = reads = 0
+
+    def once_contended(*, expires_at: int, checkpoint: Callable[[], None] | None = None) -> object:
+        nonlocal attempts
+        attempts += 1
+        if attempts == busy_attempt:
+            assert reads == 0
+            with OperationLock(store.root / "watch-replay.lock"):
+                return original(expires_at=expires_at, checkpoint=checkpoint)
+        return original(expires_at=expires_at, checkpoint=checkpoint)
+
+    def fetch(*_args: object, **_kwargs: object) -> PRSnapshot:
+        nonlocal reads
+        reads += 1
+        return PRSnapshot(merged=True)
+
+    monkeypatch.setattr(store, operation, once_contended)
+    monkeypatch.setattr(watch_observer, "fetch_snapshot", fetch)
+    result = service(store).observer.cycle(expires_at=expires_at)
+    assert result == {"status": "observed", "observed": 1, "unavailable": 0, "unbound": 0}
+    assert attempts > busy_attempt and reads == 1
+
+
 @pytest.mark.parametrize("already_attributed", [False, True])
 def test_exhausted_retry_attributes_only_unlabelled_contention(
     monkeypatch: pytest.MonkeyPatch, already_attributed: bool,
@@ -67,7 +105,7 @@ def test_exhausted_retry_attributes_only_unlabelled_contention(
         retry_attributed(Stage.INVENTORY_PUBLISH, blocked, lambda: None, deadline=.02)
 
     expected = Stage.REPLAY_PUBLISH if already_attributed else Stage.INVENTORY_PUBLISH
-    assert attempts > 1 and now == .02
+    assert attempts == 2 and now == .02
     assert stage_label(caught.value) == str(caught.value) == expected.value
     if already_attributed:
         assert caught.value is error

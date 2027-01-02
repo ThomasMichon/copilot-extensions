@@ -1,0 +1,9 @@
+{
+  "comment": "Bound local lock retries before pull-request observation.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}
