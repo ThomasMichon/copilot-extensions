@@ -21,15 +21,22 @@ from agent_bridge.routing_state import RetirementPublicationRouting
 
 
 @pytest.mark.asyncio
-async def test_passive_open_store_is_bound_before_readiness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("core_enabled", [True, False])
+async def test_passive_open_store_is_bound_before_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, core_enabled: bool,
+) -> None:
     from unittest.mock import AsyncMock
 
     from agent_bridge import app as bridge_app
     from agent_bridge.agent_registry_resolver import AgentResolver
+    from agent_bridge.core_v2.session_view import SessionRegistryStore
+    from agent_bridge.db_end_retirement import exact_end_operation_db
     from agent_bridge.models import ServiceConfig
-    from zdd import diagnostics
 
     path = tmp_path / "bridge.db"
+    if not core_enabled:
+        SessionRegistryStore(exact_end_operation_db(path)).close()
+    monkeypatch.setenv("AGENT_BRIDGE_CORE_V2", "1" if core_enabled else "0")
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "absent-projects.yaml"))
     monkeypatch.setattr(bridge_app, "daemon_resolver", lambda _: AgentResolver({}, {}))
@@ -39,11 +46,13 @@ async def test_passive_open_store_is_bound_before_readiness(tmp_path: Path, monk
     app.state.bound_port = 41002
     async with app.router.lifespan_context(app):
         assert app.state.ready is True
-        endpoint = routing.Endpoint(
-            bind="127.0.0.1", port=app.state.bound_port, pid=os.getpid(),
-            process_start_time=diagnostics.process_start_time(os.getpid()),
+        assert app.state.session_manager.core_v2_enabled is core_enabled
+        endpoint = routing.publish_active(tmp_path, bind="127.0.0.1", port=41002, pid=os.getpid())
+        successor, previous = RetirementPublicationRouting(routing, tmp_path, path).publish_active_with_previous_guarded(
+            tmp_path, bind="127.0.0.1", port=41003, pid=os.getpid(), demote_existing=True, expected_active=endpoint,
         )
-        assert same_retirement_store(path, endpoint)
+        assert previous == endpoint
+        assert (routing.read_table(tmp_path, strict=True) or {})["active"] == successor.to_dict()
 
 
 @pytest.mark.parametrize("held", [False, True])
@@ -172,6 +181,17 @@ def test_crashed_writer_store_is_required_before_route_repair(tmp_path: Path, mo
         table = routing.read_table(tmp_path, strict=True)
         assert repair_retirement_safe_route(tmp_path, incoming).promoted is None
         assert routing.read_table(tmp_path, strict=True) == table
+
+        def publish(path: Path) -> None:
+            RetirementPublicationRouting(routing, tmp_path, path).publish_active_with_previous_guarded(
+                tmp_path, bind="127.0.0.1", port=40233, pid=303, demote_existing=True, expected_active=crashed,
+            )
+
+        with pytest.raises(routing.ActivePublicationRefused, match=STORE_UNCONFIRMED):
+            publish(incoming)
+        assert routing.read_table(tmp_path, strict=True) == table
+        publish(original)
+        assert (routing.read_table(tmp_path, strict=True) or {})["active"]["port"] == 40233
         assert old_db.exact_end_worktree_held("held")
     finally:
         old_db.close()

@@ -838,15 +838,26 @@ async def test_complete_source_start_serializes_route_publication_with_publicati
     import os
     from contextlib import contextmanager, nullcontext
     from collections.abc import Iterator
-    from agent_bridge import runtime_version, source_start
-    from zdd import routing
+    from agent_bridge import retirement_store, runtime_version, source_start
+    from agent_bridge.db import Database
+    from zdd import process_exit, routing
 
     monkeypatch.setattr(agent_bridge, "__version__", GENERATION)
     monkeypatch.setattr(runtime_version, "__version__", GENERATION)
     monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(tmp_path))
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
     (tmp_path / "current-version").write_text(GENERATION, encoding="utf-8")
-    routing.publish_active(tmp_path, bind="127.0.0.1", port=32000, pid=101, version="old")
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_: False)
+    monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+    old = routing.publish_active(tmp_path, bind="127.0.0.1", port=32000, pid=101, version="old")
+    db = Database(tmp_path / "bridge.db")
+    try:
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: old.pid)
+            retirement_store.bind_retirement_store(db, old.port, operations=None)
+    finally:
+        db.close()
 
     lease_entered: list[Path] = []
 

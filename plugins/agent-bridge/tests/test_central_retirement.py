@@ -122,6 +122,7 @@ def test_unresponsive_predecessor_is_forced_through_native_central_pin(generatio
 def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custody(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retained: bool,
 ) -> None:
+    from agent_bridge import retirement_store
     from agent_bridge.db import Database
     from agent_bridge.routing_state import RetirementPublicationRouting, repair_retirement_safe_route
 
@@ -139,6 +140,11 @@ def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custod
     monkeypatch.setattr(process_exit, "observe_original_exit", observe)
     db = Database(path)
     try:
+        monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+        for endpoint in (older, crashed):
+            with monkeypatch.context() as native_owner:
+                native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: endpoint.pid)
+                retirement_store.bind_retirement_store(db, endpoint.port, operations=None)
         db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
         if retained:
             assert db.retain_worktree_for_exact_end("held")
@@ -570,13 +576,21 @@ def test_successor_health_lost_during_exit_wait_preserves_predecessor(
 def test_exited_successor_with_unchanged_birth_cannot_retire_predecessor(
     generations: Generations, monkeypatch: pytest.MonkeyPatch, shared_database: bool,
 ) -> None:
+    from agent_bridge import retirement_store
     from agent_bridge.central_retirement import retire_predecessor
     from agent_bridge.db import Database
 
     root, old, new, client, calls = generations
     path = root / "bridge.db" if shared_database else None
     if path is not None:
-        Database(path).close()
+        db = Database(path)
+        try:
+            monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"native:{pid}")
+            with monkeypatch.context() as native_owner:
+                native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: old.pid)
+                retirement_store.bind_retirement_store(db, old.port, operations=None)
+        finally:
+            db.close()
     live = True
     released = Mock()
     observed: list[float] = []
@@ -633,24 +647,21 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
     generations: Generations, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     case: str,
 ) -> None:
-    from agent_bridge import __main__ as core, config, venue_cli
+    from agent_bridge import __main__ as core, config, retirement_store, venue_cli
     from agent_bridge import client as client_module
     from agent_bridge.db import Database
 
-    root, _, _, _, calls = generations
+    root, _, current, _, calls = generations
     path = root / "bridge.db"
-    database = Database(path)
-    if case in ("retirement-held", "held-unknown-previous", "held-exited-previous"):
-        database.create_session("held", "held", None, str(root), "local", "idle", time.time())
-        assert database.retain_worktree_for_exact_end("held")
-    database.close()
+    known_writers = [current]
     monkeypatch.setattr(routing, "_listening", lambda _host, port: port != 41003)
     monkeypatch.setattr(routing, "_pid_alive", lambda pid: pid in (101, 202, 303))
     if case == "stale-active":
-        routing.publish_active_with_previous(
+        crashed, _ = routing.publish_active_with_previous(
             root, bind="127.0.0.1", port=41003, pid=404, version="dead",
             process_start_time="404", demote_existing=True,
         )
+        known_writers.append(crashed)
         monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, _birth: pid == 404)
         monkeypatch.setattr(process_exit, "open_process", lambda pid, birth: process_exit.ProcessExitReference(
             pid, birth, lambda _timeout: False, lambda: None,
@@ -664,6 +675,18 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
         routing._atomic_write(routing.routing_table_path(root), {"previous": previous.to_dict()})
         if case == "held-exited-previous":
             monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, birth: (pid, birth) == (202, "202"))
+    database = Database(path)
+    try:
+        monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"native:{pid}")
+        for writer in known_writers:
+            with monkeypatch.context() as native_owner:
+                native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: writer.pid)
+                retirement_store.bind_retirement_store(database, writer.port, operations=None)
+        if case in ("retirement-held", "held-unknown-previous", "held-exited-previous"):
+            database.create_session("held", "held", None, str(root), "local", "idle", time.time())
+            assert database.retain_worktree_for_exact_end("held")
+    finally:
+        database.close()
     monkeypatch.setattr(config, "config_dir", lambda: root)
     monkeypatch.setattr(config, "load_config", lambda: SimpleNamespace(bind="127.0.0.1", db_path=path))
     monkeypatch.setattr(config, "load_or_create_auth_token", lambda: "fixture-token")
@@ -716,6 +739,7 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
             return {
                 "status": "ok", "ready": True, "service": "agent-bridge",
                 "slot": {"pid": 303, "role": "active", "active": active},
+                "credential_relay_ready": True,
             }
 
         def shutdown(self) -> dict[str, Any]:
@@ -728,7 +752,7 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
             pytest.fail("an interrupted no-drain deploy cannot release another drain gate")
 
         def adopt_relay(self) -> dict[str, bool]:
-            if case in ("unknown-previous", "held-exited-previous"):
+            if case == "held-exited-previous":
                 calls.append("relay-unconfirmed")
                 return {"adopted": False}
             assert "request-central" in calls
@@ -749,6 +773,7 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
             return {"reattached": 1}
 
     monkeypatch.setattr(client_module, "BridgeClient", Client)
+    monkeypatch.setattr(core, "_service_health_on_port", lambda *_a, **_kw: Client().health())
     args = core.build_parser().parse_args(["--json", "deploy"])
     if case == "interrupted":
         from agent_procutil import spawn_sync_in_kill_on_close_job
@@ -810,13 +835,14 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
     with pytest.raises(SystemExit) as result:
         venue_cli._cmd_deploy(args)
     outcome = json.loads(capsys.readouterr().out)
-    if case in ("retirement-held", "held-unknown-previous"):
+    if case in ("retirement-held", "unknown-previous", "held-unknown-previous"):
         assert result.value.code != 0 and not outcome["ok"]
-        assert "retirement keeps the current predecessor active" in outcome["error"]
         route = routing.read_table(root) or {}
         if case == "retirement-held":
+            assert "retirement keeps the current predecessor active" in outcome["error"]
             assert route["active"]["pid"] == 202
         else:
+            assert retirement_store.STORE_UNCONFIRMED in outcome["error"]
             assert route.get("active") is None and route["previous"]["pid"] is None
         assert "request-central" not in calls and "relay" not in calls
         return
@@ -830,12 +856,6 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
             assert retained.exact_end_worktree_held("held")
         finally:
             retained.close()
-        return
-    if case == "unknown-previous":
-        assert outcome["retirement_pending"]
-        assert outcome["predecessor_cleanup"]["exit_confirmed"] is False
-        assert calls == ["relay-unconfirmed"]
-        assert outcome["old_port"] is None
         return
     assert outcome["old_port"] == 41002
     assert outcome["predecessor_cleanup"] == {"exit_confirmed": True, "forced": True}

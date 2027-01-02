@@ -288,11 +288,10 @@ def _retirement_publication_refusal(
     previous = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
     if previous is None or previous.pid is None or not previous.process_start_time:
         return STORE_UNCONFIRMED
-    if process_exit.observe_original_exit(previous.pid, previous.process_start_time):
-        return None
-    if not same_retirement_store(database, previous):
+    exited = process_exit.observe_original_exit(previous.pid, previous.process_start_time)
+    if not same_retirement_store(database, previous, original_exited=exited):
         return STORE_UNCONFIRMED
-    return "Exact retirement keeps the current predecessor active" if held() else None
+    return "Exact retirement keeps the current predecessor active" if not exited and held() else None
 
 
 @dataclass(frozen=True)

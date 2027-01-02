@@ -17,6 +17,12 @@ if TYPE_CHECKING:
 
 _FENCE = "exact_end_transport_fence"
 _DELETING = f"CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.{_FENCE}.phase') END = 'deleting'"
+_BLOCKING = (
+    "CASE WHEN json_valid(metadata_json) THEN "
+    f"json_type(metadata_json) != 'object' OR json_type(metadata_json, '$.{_FENCE}') IS NOT NULL "
+    "OR json_type(metadata_json, '$.target.remote_acp.unsupported_contract') IS NOT NULL "
+    "ELSE 1 END"
+)
 _UNSUPPORTED_TARGET = {
     "type": "remote-acp",
     "remote_acp": {"unsupported_contract": "exact_end_retirement"},
@@ -49,6 +55,7 @@ def deleting_records(store: SessionRegistryStore) -> list[CoreV2SessionRecord]:
 
 def init_end_retirement_index(conn: sqlite3.Connection) -> None:
     conn.execute(f"CREATE INDEX IF NOT EXISTS idx_v2_end_deleting ON v2_sessions(session_id) WHERE {_DELETING}")
+    conn.execute(f"CREATE INDEX IF NOT EXISTS idx_v2_end_blocking ON v2_sessions(session_id) WHERE {_BLOCKING}")
 
 
 def registry_retirement_blocked(store: SessionRegistryStore) -> bool:
@@ -57,11 +64,7 @@ def registry_retirement_blocked(store: SessionRegistryStore) -> bool:
     try:
         with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=.05)) as reader:
             return reader.execute(
-                "SELECT 1 FROM v2_sessions WHERE CASE WHEN json_valid(metadata_json) THEN "
-                "json_type(metadata_json) != 'object' OR json_type(metadata_json, ?) IS NOT NULL "
-                "OR json_type(metadata_json, '$.target.remote_acp.unsupported_contract') IS NOT NULL "
-                "ELSE 1 END LIMIT 1",
-                (f"$.{_FENCE}",),
+                f"SELECT 1 FROM v2_sessions INDEXED BY idx_v2_end_blocking WHERE {_BLOCKING} LIMIT 1",
             ).fetchone() is not None
     except sqlite3.Error:
         return True
