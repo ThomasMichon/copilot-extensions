@@ -2055,6 +2055,63 @@ async def test_awaited_launch_origin_cannot_dispatch_after_detach_or_cancellatio
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route_changed", [False, True])
+async def test_paused_launch_cannot_record_an_origin_after_retirement_fence(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, route_changed: bool,
+) -> None:
+    import os
+
+    from zdd import routing
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "paused-before-origin"
+    route = tmp_path / "route"
+    route.mkdir()
+    routing.publish_active(route, bind="127.0.0.1", port=41001, pid=os.getpid())
+    store = facade.engine._store
+    store.end_writer_route, store.end_writer_port = route, 41001
+    record = facade._registry.upsert(
+        session_id=sid, venue_id=transport.venue_id, cwd=str(tmp_path), secret_hex="00",
+    )
+    actor = await facade._ensure_actor_for_record(record)
+    retain = actor._record_launch_origin
+    assert retain is not None
+
+    async def paused(launch_id: str) -> bool:
+        entered.set()
+        await release.wait()
+        return await retain(launch_id)
+
+    actor._record_launch_origin = paused
+    launch = asyncio.create_task(actor.ensure())
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        if route_changed:
+            routing.publish_active(route, bind="127.0.0.1", port=41002, pid=os.getpid())
+        successor_registry = SessionRegistryStore(tmp_path / "registry.db")
+        try:
+            persist_fence(successor_registry, sid, "deleting")
+        finally:
+            successor_registry.close()
+        release.set()
+        with pytest.raises(TransportUnavailableError, match="launch-origin-unconfirmed"):
+            await launch
+        assert transport.launch_calls == 0
+        assert facade._require_record(sid).exact_end_phase == "deleting"
+        assert facade._registry._conn.execute(
+            "SELECT launch_id FROM v2_owned_launch_origins WHERE session_id=?", (sid,),
+        ).fetchone() is None
+    finally:
+        release.set()
+        await asyncio.gather(launch, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize("mode", ["timeout-end", "timeout-resume", "prefork", "ambiguous-reply"])
 async def test_known_unsent_launch_leaves_no_origin_after_reopen(
@@ -2879,7 +2936,10 @@ async def test_owned_launch_origin_is_durable_before_an_unacknowledged_dispatch(
             assert not task.done() and registry.get("unrelated-session") is None
             assert registry._conn.execute("PRAGMA synchronous").fetchone()[0] == sync
             write = next(i for i, stmt in enumerate(statements) if stmt.startswith("INSERT") and table in stmt)
-            assert statements[write - 1] == "PRAGMA synchronous=FULL"
+            if table == "v2_owned_launch_origins":
+                assert statements[write - 2:write] == ["PRAGMA synchronous=FULL", "BEGIN IMMEDIATE"]
+            else:
+                assert statements[write - 1] == "PRAGMA synchronous=FULL"
         finally:
             release.set()
 

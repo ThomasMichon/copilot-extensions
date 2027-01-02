@@ -94,19 +94,26 @@ def configure_end_launch_birth(
     uri = registry._db_path.absolute().as_uri() + "?mode=rw"
 
     def own_launch(launch_id: str) -> bool:
+        from .end_retirement import REGISTRY_RETIREMENT_PREDICATE
+
         try:
             with closing(_open_custody_db(uri)) as conn:
                 conn.execute("PRAGMA synchronous=FULL")
-                return conn.execute(
-                    "INSERT INTO v2_owned_launch_origins AS o SELECT ?, ?, ?, ? "
-                    "WHERE EXISTS (SELECT 1 FROM v2_sessions WHERE session_id=? AND created_at=? AND venue_id=?) "
-                    "ON CONFLICT(session_id) DO UPDATE SET launch_id=excluded.launch_id "
-                    "WHERE o.created_at=excluded.created_at AND o.venue_id=excluded.venue_id "
-                    "AND EXISTS (SELECT 1 FROM v2_launch_lineage l "
-                    "WHERE l.session_id=o.session_id AND l.launch_id=o.launch_id)",
-                    (sid, launch_id, created, venue, sid, created, venue),
-                ).rowcount == 1
-        except sqlite3.Error:
+                conn.execute("BEGIN IMMEDIATE")
+                with coordinator._store.end_writer_admission():
+                    inserted = conn.execute(
+                        "INSERT INTO v2_owned_launch_origins AS o SELECT ?, ?, ?, ? "
+                        "WHERE EXISTS (SELECT 1 FROM v2_sessions WHERE session_id=? AND created_at=? AND venue_id=? "
+                        f"AND NOT ({REGISTRY_RETIREMENT_PREDICATE})) "
+                        "ON CONFLICT(session_id) DO UPDATE SET launch_id=excluded.launch_id "
+                        "WHERE o.created_at=excluded.created_at AND o.venue_id=excluded.venue_id "
+                        "AND EXISTS (SELECT 1 FROM v2_launch_lineage l "
+                        "WHERE l.session_id=o.session_id AND l.launch_id=o.launch_id)",
+                        (sid, launch_id, created, venue, sid, created, venue),
+                    ).rowcount == 1
+                    conn.commit()
+                    return inserted
+        except (sqlite3.Error, TransportUnavailableError, TimeoutError):
             log.warning("Owned launch origin could not be retained", exc_info=True)
             return False
 

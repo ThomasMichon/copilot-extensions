@@ -22,13 +22,13 @@ if TYPE_CHECKING:
 
 _FENCE = "exact_end_transport_fence"
 _DELETING = f"CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.{_FENCE}.phase') END = 'deleting'"
-_BLOCKING = (
+REGISTRY_RETIREMENT_PREDICATE = (
     "CASE WHEN json_valid(metadata_json) THEN "
     f"json_type(metadata_json) != 'object' OR json_type(metadata_json, '$.{_FENCE}') IS NOT NULL "
     "OR json_type(metadata_json, '$.target.remote_acp.unsupported_contract') IS NOT NULL "
     "ELSE 1 END"
 )
-REGISTRY_RETIREMENT_ROWS = f"FROM v2_sessions INDEXED BY idx_v2_end_blocking WHERE {_BLOCKING}"
+REGISTRY_RETIREMENT_ROWS = f"FROM v2_sessions INDEXED BY idx_v2_end_blocking WHERE {REGISTRY_RETIREMENT_PREDICATE}"
 REGISTRY_RETIREMENT_SELECT = f"SELECT 1 {REGISTRY_RETIREMENT_ROWS} LIMIT 1"
 _UNSUPPORTED_TARGET = {
     "type": "remote-acp",
@@ -149,7 +149,10 @@ def deleting_records(store: SessionRegistryStore) -> list[CoreV2SessionRecord]:
 
 def init_end_retirement_index(conn: sqlite3.Connection) -> None:
     conn.execute(f"CREATE INDEX IF NOT EXISTS idx_v2_end_deleting ON v2_sessions(session_id) WHERE {_DELETING}")
-    conn.execute(f"CREATE INDEX IF NOT EXISTS idx_v2_end_blocking ON v2_sessions(session_id) WHERE {_BLOCKING}")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_v2_end_blocking ON v2_sessions(session_id) "
+        f"WHERE {REGISTRY_RETIREMENT_PREDICATE}"
+    )
 
 
 def registry_retirement_blocked(store: SessionRegistryStore) -> bool:
