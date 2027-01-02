@@ -132,13 +132,17 @@ def _qualify_pinned_cleanup(
     first: InstanceCleanupResult | None = None
     try:
         bind_instance(receipt, child.pid)
+        (lease,) = inspect_instances(registry)
+        hard_expiry = float(lease["hard_deadline"])
+        lease_wait = max(0.0, hard_expiry - time.time() + 0.05)
+        assert lease_wait <= 1.1
+        time.sleep(lease_wait)
+        assert time.time() >= hard_expiry
         (row,) = inspect_instances(registry)
         birth = row["birth"]
         assert row["pid"] == str(child.pid)
         assert row["state"] == "bound"
-        lease_wait = max(0.0, float(row["deadline"]) - time.time() + 0.05)
-        assert lease_wait <= 1.1
-        time.sleep(lease_wait)
+        assert float(row["hard_deadline"]) == hard_expiry
 
         def open_process(access: int, inherit: bool, pid: int) -> int:
             assert access == daemon_broker._PROCESS_ACCESS
