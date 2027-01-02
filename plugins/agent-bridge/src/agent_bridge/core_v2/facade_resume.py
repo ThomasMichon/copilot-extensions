@@ -693,11 +693,13 @@ class _FacadeResumeMixin:
         actor._on_passive_retry = lambda: mark_passive_retry(facade, actor)
 
     def exact_end_cutover_blocked(self) -> bool:
+        from .end_retirement import registry_retirement_blocked
+
         facade = cast("CoreV2SessionFacade", self)
         return (
             bool(facade.__dict__.get("_exact_end_fence_counts"))
             or facade._engine._coordinator.has_pending_end_stop()
-            or any(record.exact_end_phase is not None for record in facade._registry.list_all())
+            or registry_retirement_blocked(facade._registry)
             or facade._engine._store.has_retirement_witness()
         )
 

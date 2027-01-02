@@ -26,17 +26,28 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize("source_start", [False, True])
+@pytest.mark.parametrize("store_evidence", ["not-required", "bound", "missing"])
 def test_native_central_retirement_preserves_child_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_start: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store_evidence: str,
 ) -> None:
     from agent_bridge import service_process_cli
     from agent_bridge.central_retirement import retire_predecessor
     from agent_bridge.db import Database
 
     receipt = tmp_path / "processes.json"
+    authority_db = tmp_path / "bridge.db" if store_evidence != "not-required" else None
+    enrollment = ""
+    if store_evidence == "bound":
+        enrollment = (
+            "from agent_bridge.db import Database;"
+            "from agent_bridge.retirement_store import bind_retirement_store;"
+            "store=Database(sys.argv[2]);bind_retirement_store(store,41001,operations=None);"
+        )
+    elif authority_db is not None:
+        Database(authority_db).close()
     script = (
         "import json,os,pathlib,subprocess,sys;"
+        + enrollment +
         "child=subprocess.Popen([sys.executable,'-c',"
         "'import os,sys;print(os.getpid(),flush=True);sys.stdin.buffer.read()'],"
         "stdin=sys.stdin,stdout=subprocess.PIPE,text=True);"
@@ -46,7 +57,7 @@ def test_native_central_retirement_preserves_child_identity(
         "pending.replace(receipt);sys.stdin.buffer.read()"
     )
     process, job = spawn_sync_in_kill_on_close_job(
-        [sys.executable, "-c", script, str(receipt)],
+        [sys.executable, "-c", script, str(receipt), str(authority_db or "")],
         require_job=os.name == "nt", allow_breakaway=False,
         stdin=subprocess.PIPE,
     )
@@ -79,13 +90,15 @@ def test_native_central_retirement_preserves_child_identity(
             },
             shutdown=shutdown,
         )
-        authority_db = tmp_path / "bridge.db" if source_start else None
-        if authority_db is not None:
-            Database(authority_db).close()
         outcome = retire_predecessor(
             Path(tmp_path), old, current, make_client=lambda _: client, graceful_timeout=.01,
             source_retirement_db=authority_db,
         )
+        if store_evidence == "missing":
+            assert outcome["exit_confirmed"] is False
+            assert outcome["detail"] == "predecessor retirement store could not be verified"
+            assert process.poll() is None and not child.exited()
+            return
         assert outcome == {"exit_confirmed": True, "forced": True}
         process.wait(timeout=5)
         assert old.pid is not None and old.process_start_time is not None

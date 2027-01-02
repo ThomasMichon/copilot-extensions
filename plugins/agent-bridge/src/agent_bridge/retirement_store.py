@@ -92,26 +92,27 @@ def bind_retirement_store(db: Database, port: int, *, operations: StoreIdentity 
         )
 
 
-def same_retirement_store(path: Path, owner: Endpoint) -> bool:
+def same_retirement_store(path: Path, owner: Endpoint, *, original_exited: bool = False) -> bool:
     """Refuse absent, replaced, differently mounted or differently attributed stores."""
     from contextlib import closing
 
     pid, start = owner.pid, owner.process_start_time
-    if not pid or not start or diagnostics.process_start_time(pid) != start:
+    if not pid or not start or (not original_exited and diagnostics.process_start_time(pid) != start):
         return False
     try:
         ids = _store_ids(path)
         name, legacy, operations = ids
-        birth = birth_identity(pid)
+        birth = None if original_exited else birth_identity(pid)
         with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=.05)) as conn:
             row = conn.execute(
-                "SELECT filename, legacy, operations FROM exact_end_writer_store "
-                "WHERE port=? AND pid=? AND start=? AND birth=?",
-                (owner.port, pid, start, birth),
+                "SELECT filename, legacy, operations, birth FROM exact_end_writer_store "
+                "WHERE port=? AND pid=? AND start=?",
+                (owner.port, pid, start),
             ).fetchone()
         return (
-            row == (name, repr(legacy), repr(operations)) and _store_ids(path) == ids
-            and diagnostics.process_start_time(pid) == start and birth_identity(pid) == birth
+            row is not None and row[:3] == (name, repr(legacy), repr(operations)) and _store_ids(path) == ids
+            and (original_exited or (row[3] == birth and diagnostics.process_start_time(pid) == start
+                                     and birth_identity(pid) == birth))
         )
     except (OSError, RuntimeError, sqlite3.Error, ValueError):
         return False

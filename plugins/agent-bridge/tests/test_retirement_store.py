@@ -20,6 +20,32 @@ from agent_bridge.retirement_store import (
 from agent_bridge.routing_state import RetirementPublicationRouting
 
 
+@pytest.mark.asyncio
+async def test_passive_open_store_is_bound_before_readiness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from agent_bridge import app as bridge_app
+    from agent_bridge.agent_registry_resolver import AgentResolver
+    from agent_bridge.models import ServiceConfig
+    from zdd import diagnostics
+
+    path = tmp_path / "bridge.db"
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "absent-projects.yaml"))
+    monkeypatch.setattr(bridge_app, "daemon_resolver", lambda _: AgentResolver({}, {}))
+    monkeypatch.setattr(bridge_app, "_start_credential_relay", AsyncMock())
+    app = bridge_app.create_app(config=ServiceConfig(db_path=str(path), enable_credential_relay=False), token="fixture")
+    app.state.passive = True
+    app.state.bound_port = 41002
+    async with app.router.lifespan_context(app):
+        assert app.state.ready is True
+        endpoint = routing.Endpoint(
+            bind="127.0.0.1", port=app.state.bound_port, pid=os.getpid(),
+            process_start_time=diagnostics.process_start_time(os.getpid()),
+        )
+        assert same_retirement_store(path, endpoint)
+
+
 @pytest.mark.parametrize("held", [False, True])
 def test_conditional_restart_uses_captured_store_not_caller_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], held: bool,
@@ -112,6 +138,44 @@ def test_publication_refuses_an_empty_replacement_store_without_changing_the_rou
     finally:
         incumbent.close()
         successor_db.close()
+
+
+def test_crashed_writer_store_is_required_before_route_repair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from agent_bridge import retirement_store
+    from agent_bridge.routing_state import repair_retirement_safe_route
+    from zdd import diagnostics
+
+    original, incoming = tmp_path / "old" / "bridge.db", tmp_path / "new" / "bridge.db"
+    old_db, incoming_db = Database(original), Database(incoming)
+    try:
+        monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+        monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+        previous = routing.publish_active(tmp_path, bind="127.0.0.1", port=40231, pid=301, version="previous")
+        crashed, _ = routing.publish_active_with_previous(
+            tmp_path, bind="127.0.0.1", port=40232, pid=302, version="crashed", demote_existing=True,
+        )
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: crashed.pid)
+            bind_retirement_store(old_db, crashed.port, operations=None)
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: previous.pid)
+            bind_retirement_store(incoming_db, previous.port, operations=None)
+        old_db.create_session("held", "held", None, str(tmp_path), "local", "stopped", time.time())
+        assert old_db.retain_worktree_for_exact_end("held")
+        monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_: True)
+        monkeypatch.setattr(process_exit, "open_process", lambda pid, birth: process_exit.ProcessExitReference(
+            pid, birth, lambda _: False, lambda: None,
+        ))
+        monkeypatch.setattr(routing, "_listening", lambda _host, port: port == previous.port)
+        table = routing.read_table(tmp_path, strict=True)
+        assert repair_retirement_safe_route(tmp_path, incoming).promoted is None
+        assert routing.read_table(tmp_path, strict=True) == table
+        assert old_db.exact_end_worktree_held("held")
+    finally:
+        old_db.close()
+        incoming_db.close()
 
 
 @pytest.mark.parametrize("when", ["before-enrollment", "after-enrollment"])

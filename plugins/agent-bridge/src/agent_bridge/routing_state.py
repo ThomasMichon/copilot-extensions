@@ -308,6 +308,7 @@ def repair_retirement_safe_route(
     import time
     from zdd import process_exit, routing
     from .db_end_retirement import source_retirement_admission
+    from .retirement_store import same_retirement_store
 
     def listening(endpoint: Endpoint) -> bool:
         if deadline is None:
@@ -380,7 +381,12 @@ def repair_retirement_safe_route(
                 # Never wait for another route owner while holding the SQLite writer slot.
                 with routing.routing_lock(root, deadline=time.monotonic()):
                     current = routing.read_table(root, strict=True) or {}
-                    if current != snapshot or held():
+                    if (
+                        current != snapshot
+                        or (active is not None and not same_retirement_store(database, active, original_exited=True))
+                        or (live_previous is not None and not same_retirement_store(database, live_previous))
+                        or held()
+                    ):
                         return RouteRepair(current)
                     healing = routing._reap_stale_active_unlocked(
                         root, service="agent-bridge",

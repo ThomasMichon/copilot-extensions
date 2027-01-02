@@ -213,6 +213,7 @@ def test_stale_route_repair_probes_before_writer_lock_and_compares_snapshot(
     import sqlite3
     from concurrent.futures import ThreadPoolExecutor
 
+    from agent_bridge import retirement_store
     from agent_bridge.db import Database
     from agent_bridge.routing_state import repair_retirement_safe_route
 
@@ -243,6 +244,11 @@ def test_stale_route_repair_probes_before_writer_lock_and_compares_snapshot(
     monkeypatch.setattr(routing, "_listening", listening)
     db = Database(path)
     try:
+        monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+        for endpoint in (older, crashed):
+            with monkeypatch.context() as native_owner:
+                native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: endpoint.pid)
+                retirement_store.bind_retirement_store(db, endpoint.port, operations=None)
         if race == "lock-contended":
             with ThreadPoolExecutor(max_workers=1) as pool:
                 with routing.routing_lock(tmp_path, deadline=time.monotonic() + 1):

@@ -12,6 +12,8 @@ stop/start pair directly.
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -31,7 +33,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def test_service_restart_parses_deploy_style_flags():
+def test_service_restart_parses_deploy_style_flags() -> None:
     parser = _build_parser()
     args = parser.parse_args(
         ["service", "restart", "--force", "--health-timeout", "30", "--json"]
@@ -41,7 +43,7 @@ def test_service_restart_parses_deploy_style_flags():
     assert args.json is True
 
 
-def test_service_restart_calls_cmd_deploy_not_raw_stop_start(monkeypatch):
+def test_service_restart_calls_cmd_deploy_not_raw_stop_start(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
     # `_cmd_service` resolves the daemon lifecycle helpers via
     # `core = _core()` (`agent_bridge.__main__`), not the module-level
@@ -51,7 +53,7 @@ def test_service_restart_calls_cmd_deploy_not_raw_stop_start(monkeypatch):
     monkeypatch.setattr(core, "_service_stop", lambda: calls.append("stop"))
     monkeypatch.setattr(core, "_service_start", lambda: calls.append("start"))
 
-    def fake_cmd_deploy(args):
+    def fake_cmd_deploy(args: argparse.Namespace) -> None:
         calls.append("deploy")
         # _cmd_deploy always exits explicitly -- match that contract.
         raise SystemExit(0)
@@ -68,7 +70,7 @@ def test_service_restart_calls_cmd_deploy_not_raw_stop_start(monkeypatch):
     assert calls == ["deploy"]
 
 
-def test_service_restart_args_have_every_attribute_cmd_deploy_reads():
+def test_service_restart_args_have_every_attribute_cmd_deploy_reads() -> None:
     # `_cmd_deploy` accesses `.json` directly (not via getattr) in several
     # branches; a restart-built Namespace missing it would AttributeError
     # deep inside a real cutover instead of failing this cheap parse check.
@@ -82,7 +84,7 @@ def test_service_restart_args_have_every_attribute_cmd_deploy_reads():
         assert hasattr(args, attr), f"service restart args missing .{attr}"
 
 
-def test_service_restart_json_does_not_shadow_global_json():
+def test_service_restart_json_does_not_shadow_global_json() -> None:
     # Regression guard, same class as
     # test_session_selection.py's
     # test_global_json_flag_survives_into_resume_namespace: a subparser that
@@ -110,7 +112,7 @@ def test_service_restart_json_does_not_shadow_global_json():
     assert args.json is True
 
 
-def test_service_restart_does_not_expose_recover():
+def test_service_restart_does_not_expose_recover() -> None:
     # `--recover` is a deploy-only maintenance mode: `_cmd_deploy` exits
     # immediately after healing a prior aborted cutover, *without* starting
     # a new one. Exposing it on `restart` would let
@@ -126,7 +128,7 @@ def test_service_restart_does_not_expose_recover():
     assert getattr(args, "recover", False) is False
 
 
-def test_deploy_still_exposes_recover():
+def test_deploy_still_exposes_recover() -> None:
     # The shared flag helper must not have dropped `--recover` from `deploy`
     # itself while excluding it from `restart`.
     parser = argparse.ArgumentParser()
@@ -137,8 +139,8 @@ def test_deploy_still_exposes_recover():
 
 
 def test_deploy_json_output_is_not_corrupted_by_recovery_messages(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     # Regression guard: `_cmd_deploy --json` (now also reachable via
     # `service restart --json`, since Phase 1 routes restart through it)
     # used to print "[>] Recovered a prior aborted cutover: ..." /
@@ -149,6 +151,8 @@ def test_deploy_json_output_is_not_corrupted_by_recovery_messages(
     # must now surface as `steps` entries inside the one JSON object
     # instead of separate prints.
     from agent_bridge import config as agent_bridge_config
+    from agent_bridge import serving_reconcile
+    from agent_bridge.client import BridgeClient
     from zdd import breadcrumb as zdd_breadcrumb
     from zdd import cutover as zdd_cutover
     from zdd import routing as zdd_routing
@@ -159,11 +163,12 @@ def test_deploy_json_output_is_not_corrupted_by_recovery_messages(
     monkeypatch.setattr(
         agent_bridge_config,
         "load_config",
-        lambda: argparse.Namespace(bind="127.0.0.1"),
+        lambda: argparse.Namespace(bind="127.0.0.1", db_path=str(cfg_dir / "bridge.db")),
     )
     monkeypatch.setattr(
         agent_bridge_config, "load_or_create_auth_token", lambda: "tok"
     )
+    monkeypatch.setattr(core, "_active_endpoint_is_forward", lambda: False)
     monkeypatch.setattr(zdd_breadcrumb, "read_breadcrumb", lambda _cfg: None)
     monkeypatch.setattr(
         zdd_breadcrumb,
@@ -175,17 +180,19 @@ def test_deploy_json_output_is_not_corrupted_by_recovery_messages(
         "_reap_abandoned_passive",
         lambda *a, **k: {"reaped": True, "pid": 4242},
     )
-    monkeypatch.setattr(
-        zdd_routing, "read_active_endpoint", lambda *a, **k: None
-    )
+    successor = zdd_routing.Endpoint(bind="127.0.0.1", port=4321, pid=4243)
+    monkeypatch.setattr(zdd_routing, "read_active_endpoint", lambda *a, **k: successor)
+    monkeypatch.setattr(core, "_reconcile_service_marker", lambda *a: None)
+    monkeypatch.setattr(BridgeClient, "_request", lambda *a, **k: {})
+    monkeypatch.setattr(serving_reconcile, "verify_cutover_relay", lambda *a, **k: None)
 
     fake_result = zdd_cutover.CutoverResult(ok=True, new_port=4321, steps=["spawned passive"])
 
     class FakeOrchestrator:
-        def __init__(self, *args, **kwargs):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
             pass
 
-        def run(self, **kwargs):
+        def run(self, **kwargs: Any) -> zdd_cutover.CutoverResult:
             return fake_result
 
     monkeypatch.setattr(zdd_cutover, "CutoverOrchestrator", FakeOrchestrator)
@@ -195,7 +202,6 @@ def test_deploy_json_output_is_not_corrupted_by_recovery_messages(
 
     with pytest.raises(SystemExit) as excinfo:
         venue_cli._cmd_deploy(args)
-    assert excinfo.value.code == 0
 
     out = capsys.readouterr().out
     import json
@@ -205,6 +211,6 @@ def test_deploy_json_output_is_not_corrupted_by_recovery_messages(
     # JSON itself -- json.loads(out) fails outright if anything else got
     # printed to stdout ahead of (or after) the payload.
     payload = json.loads(out)
-    assert payload["ok"] is True
+    assert excinfo.value.code == 0 and payload["ok"] is True, payload
     assert "recovered a prior aborted cutover" in " ".join(payload["steps"])
     assert "reaped an abandoned never-promoted passive" in " ".join(payload["steps"])

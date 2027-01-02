@@ -369,6 +369,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 start_worktree_cache(app, resolver, cfg, governance)
 
                 if independent_source or defer_sessions or not cfg.enable_credential_relay:
+                    if defer_sessions:
+                        await asyncio.to_thread(bind_runtime_retirement_store, db, app.state.bound_port, mgr)
                     await _start_credential_relay(app, start_listener=False)
                     log.info(
                         "TCP credential relay deferred or disabled for this daemon; "

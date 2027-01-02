@@ -51,6 +51,22 @@ def init_end_retirement_index(conn: sqlite3.Connection) -> None:
     conn.execute(f"CREATE INDEX IF NOT EXISTS idx_v2_end_deleting ON v2_sessions(session_id) WHERE {_DELETING}")
 
 
+def registry_retirement_blocked(store: SessionRegistryStore) -> bool:
+    """Check durable retirement without materializing session history on the route lock."""
+    uri = store._db_path.absolute().as_uri() + "?mode=ro"
+    try:
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=.05)) as reader:
+            return reader.execute(
+                "SELECT 1 FROM v2_sessions WHERE CASE WHEN json_valid(metadata_json) THEN "
+                "json_type(metadata_json) != 'object' OR json_type(metadata_json, ?) IS NOT NULL "
+                "OR json_type(metadata_json, '$.target.remote_acp.unsupported_contract') IS NOT NULL "
+                "ELSE 1 END LIMIT 1",
+                (f"$.{_FENCE}",),
+            ).fetchone() is not None
+    except sqlite3.Error:
+        return True
+
+
 def wake_released_end_drains(facade: CoreV2SessionFacade, sid: str, *, released: bool = False) -> None:
     pending: set[str] = facade.__dict__.setdefault("_released_end_drains", set())
     if released:
