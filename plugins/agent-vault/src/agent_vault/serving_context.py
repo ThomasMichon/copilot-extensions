@@ -15,7 +15,7 @@ from agent_procutil import no_window_kwargs
 from agent_procutil.footprint import APPS_DIRNAME, SUITE_DIRNAME
 
 from . import config
-from .cache import cache_enabled_state, get_cache
+from .cache import cache_enabled_state, configured_cache_dir, get_cache
 from .cache_protection import inspect, inspect_scoped_primary
 
 
@@ -168,7 +168,13 @@ def verify_scoped_primary(
     context = _native_context()
     if context != expected_context:
         raise ServingContextError("context_mismatch", "Vault preparation context does not match")
-    scope = inspect_scoped_primary(get_cache(), expected_scope=expected_scope)
+    cache = get_cache()
+    root = cache._root_dir
+    if not root.is_absolute() or configured_cache_dir() != root:
+        raise ServingContextError("cache_context_changed", "Vault preparation cache changed")
+    scope = inspect_scoped_primary(cache, expected_scope=expected_scope)
+    if configured_cache_dir() != root:
+        raise ServingContextError("cache_context_changed", "Vault preparation cache changed")
     if scope is None:
         raise ServingContextError(
             "cache_primary_unreadable", "Vault cannot prove its selected primary protected cache",

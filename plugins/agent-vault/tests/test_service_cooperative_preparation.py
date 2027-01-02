@@ -30,7 +30,7 @@ from agent_vault import (
     serving_context,
 )
 from agent_vault import service_cooperative_preparation as preparation
-from agent_vault.cache import CACHE_ENABLE_ENV, PersistentCache
+from agent_vault.cache import CACHE_DIR_ENV, CACHE_ENABLE_ENV, PersistentCache
 from agent_vault.cache_dpapi import CacheProtectionError
 from agent_vault.service_handoff import peer_identity
 
@@ -89,6 +89,7 @@ def native_channel(
         "missing_cipher",
         "unreadable",
         "disabled_during_read",
+        "root_changed_during_read",
         "removed_during_read",
         "replaced_during_read",
         "removed_key_during_read",
@@ -145,6 +146,7 @@ def test_private_preparation_keeps_incumbent_intact(
 
     monkeypatch.setenv(config.INSTALLATION_ID_ENV, "fixture")
     monkeypatch.setenv(CACHE_ENABLE_ENV, "1")
+    monkeypatch.setenv(CACHE_DIR_ENV, str(root))
     monkeypatch.setattr(config, "home_dir", lambda: root)
     monkeypatch.setattr(service_generation, "home_dir", lambda: root)
     monkeypatch.setattr(service_generation, "PROCESS_SLOT", slot)
@@ -174,6 +176,8 @@ def test_private_preparation_keeps_incumbent_intact(
             reads.append((instance._base_dir, raw))
             if case == "disabled_during_read":
                 monkeypatch.setenv(CACHE_ENABLE_ENV, "0")
+            elif case == "root_changed_during_read":
+                monkeypatch.setenv(CACHE_DIR_ENV, str(alternate))
             elif case == "removed_during_read":
                 cache_file.unlink()
             elif case == "replaced_during_read":
@@ -280,6 +284,8 @@ def test_private_preparation_keeps_incumbent_intact(
         if case in {"wrong_scope", "wrong_context"}:
             assert opened == []
             assert reads == []
+        if case == "root_changed_during_read":
+            assert opened == [cache_file, key_file]
         if case == "ready":
             assert reads == [(primary, b"fixture-encrypted-store")]
         assert route.read_bytes() == b'{"fixture":"incumbent"}'

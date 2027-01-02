@@ -62,6 +62,12 @@ def default_cache_dir() -> Path:
     return default_config_path().parent / "cache"
 
 
+def configured_cache_dir() -> Path:
+    """Resolve the configured cache root without accessing protected files."""
+    override = os.environ.get(CACHE_DIR_ENV)
+    return Path(override) if override else default_cache_dir()
+
+
 def cache_enabled_state() -> bool | None:
     """Return True/False for confirmed cache enablement, or None when native config is unavailable."""
     explicit = os.environ.get(CACHE_ENABLE_ENV)
@@ -90,12 +96,7 @@ class PersistentCache:
     """
 
     def __init__(self, base_dir: str | Path | None = None) -> None:
-        if base_dir is not None:
-            base = Path(base_dir)
-        elif os.environ.get(CACHE_DIR_ENV):
-            base = Path(os.environ[CACHE_DIR_ENV])
-        else:
-            base = default_cache_dir()
+        base = Path(base_dir) if base_dir is not None else configured_cache_dir()
         self._root_dir = base
         self._base_dir = base
         self._fernet: DpapiCacheCipher | Fernet | None = None
