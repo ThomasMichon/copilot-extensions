@@ -1,0 +1,9 @@
+{
+  "comment": "dtssh host no longer passes the installing shell's GIT_EXEC_PATH to SSH sessions; a bundled git without the https helper broke git over SSH.",
+  "changes": [
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    }
+  ]
+}
