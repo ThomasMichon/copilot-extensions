@@ -515,6 +515,7 @@ def install(
     """
     from update_driver import participant_environment
     from .application_install_phase import run_phase
+    from ._windows_paths import strip_extended_path
 
     installer, shell = prepared if prepared is not None else _preflight(applications)
     if not stage and any(not app.prepared for app in applications):
@@ -609,8 +610,12 @@ def install(
                 remaining()
                 _verify_copy(application.slot, application)
                 entry = application.slot / "bin" / ("setup.ps1" if os.name == "nt" else "setup.sh")
+                # PowerShell's -File authorization check rejects extended Windows paths.
+                script = strip_extended_path(entry)
+                if script != entry and not script.samefile(entry):
+                    raise ValueError("Setup script path does not identify the verified slot entry")
                 command = (
-                    [shell, "-NoProfile", "-File", str(entry)] if os.name == "nt"
+                    [shell, "-NoProfile", "-File", str(script)] if os.name == "nt"
                     else [shell, str(entry)]
                 )
                 if staging:
