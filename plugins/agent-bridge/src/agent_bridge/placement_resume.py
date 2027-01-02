@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from .db_core import LIVE_SESSION_STALE_SECONDS, live_session_is_fresh
 
 if TYPE_CHECKING:
+    import sqlite3
+
     from .session_manager import SessionManager
 
 
@@ -117,6 +119,7 @@ def prepare_managed_session_canonical_dirs(
 ) -> dict[str, frozenset[str]]:
     """Resolve canonical checkout/realpath keys OUTSIDE DB locks for uncached legacy managed sessions
     and any persisted session lying beneath ``target_keys`` (detecting topology changes)."""
+    from .db_end_retirement import retirement_held_sql
     from .placement_admission import _dir_keys, lexical_path_key
 
     if db is None:
@@ -149,6 +152,7 @@ def prepare_managed_session_canonical_dirs(
             "AND json_extract(config_json, '$.placement_reactivated') = 1))) "
             "OR runtime_custody_json IS NOT NULL "
             f"OR ({retained_pred}) "
+            f"OR {retirement_held_sql('')} "
             "OR EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id "
             "AND turns.runtime_custody_json IS NOT NULL)"
             ") "
@@ -303,6 +307,42 @@ async def prepare_local_launch_guarded(
     return prepared
 
 
+def _require_resume_retirement_clear(
+    conn: sqlite3.Connection, *, session_id: str, worktree_id: str | None,
+    ownership_keys: tuple[str | None, str | None, str | None], dir_keys: frozenset[str],
+    managed_overrides: dict[str, frozenset[str]],
+) -> None:
+    from .db_end_retirement import retirement_held_sql
+    from .placement_admission import PlacementAdmissionError, lexical_path_key
+
+    retained = retirement_held_sql()
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='exact_end_legacy_guard'",
+    ).fetchone() is not None:
+        retained = f"({retained} OR EXISTS (SELECT 1 FROM exact_end_legacy_guard g WHERE g.session_id=s.id))"
+    for row in conn.execute(
+        "SELECT s.id, s.target_dir, "
+        "CASE WHEN json_valid(s.config_json) THEN json_extract(s.config_json, '$.placement_dir') END AS pdir, "
+        "CASE WHEN json_valid(s.target_json) THEN json_extract(s.target_json, '$.worktree_id') END AS wid, "
+        "EXISTS (SELECT 1 FROM worktree_ownership w WHERE w.session_id=s.id AND w.worktree_id IN (?,?,?)) AS owns "
+        f"FROM sessions s WHERE {retained} AND (s.id=? OR s.target_type='local')",
+        (*ownership_keys, session_id),
+    ):
+        held_dirs = {
+            key for key in (lexical_path_key(row["target_dir"]), lexical_path_key(row["pdir"])) if key is not None
+        } | set(managed_overrides.get(row["id"], ()))
+        if row["id"] == session_id:
+            raise PlacementAdmissionError(
+                "worktree-retirement-pending", "Finish the exact end before resuming the session",
+                existing_session_id=session_id,
+            )
+        if row["owns"] or (worktree_id and row["wid"] == worktree_id) or held_dirs & dir_keys:
+            raise PlacementAdmissionError(
+                "worktree-retirement-pending", "Finish the exact end before resuming into the held placement",
+                worktree_id=worktree_id, existing_session_id=row["id"],
+            )
+
+
 def restore_placement_ownership_for_resume(
     manager: SessionManager,
     session: Any,
@@ -310,7 +350,7 @@ def restore_placement_ownership_for_resume(
     now: float | None = None,
 ) -> None:
     """Atomically verify no competing CLI occupies a local placement and restore its reservation."""
-    from .db_end_retirement import retirement_held, retirement_held_sql
+    from .db_end_retirement import retirement_held_sql
     from .placement_admission import (
         PlacementAdmissionError,
         _dir_keys,
@@ -369,10 +409,10 @@ def restore_placement_ownership_for_resume(
     canonical_dir = canonical_placement_dir(effective_dir) if effective_dir else None
     stored_canonical = canonical_placement_dir(placement_dir) if placement_dir else None
     dir_keys = _dir_keys(effective_dir) | (_dir_keys(placement_dir) if placement_dir else frozenset())
-    canon_dir_owner = dir_ownership_key(canonical_dir) if canonical_dir and not allow_additional else None
+    canon_dir_owner = dir_ownership_key(canonical_dir) if canonical_dir else None
     stored_dir_owner = (
         dir_ownership_key(stored_canonical)
-        if stored_canonical and stored_canonical != canonical_dir and not allow_additional
+        if stored_canonical and stored_canonical != canonical_dir
         else None
     )
     local_host = _manager_local_machine(manager)
@@ -391,11 +431,11 @@ def restore_placement_ownership_for_resume(
         if sid
     }
     with manager.db._runtime_transaction(write=True, membership=True) as conn:
-        if retirement_held(conn, session_id=session.session_id):
-            raise PlacementAdmissionError(
-                "worktree-retirement-pending", "Finish the exact end before resuming the session",
-                existing_session_id=session.session_id,
-            )
+        _require_resume_retirement_clear(
+            conn, session_id=session.session_id, worktree_id=worktree_id,
+            ownership_keys=(worktree_id, canon_dir_owner, stored_dir_owner),
+            dir_keys=dir_keys, managed_overrides=managed_overrides,
+        )
         if not allow_additional and (worktree_id or dir_keys):
             for lrow in _live_session_rows(conn):
                 lrow_dict = dict(lrow)
