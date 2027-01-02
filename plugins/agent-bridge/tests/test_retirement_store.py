@@ -388,7 +388,9 @@ def test_same_port_recovery_can_verify_the_crashed_writer_after_successor_enroll
         db.close()
 
 
-@pytest.mark.parametrize("case", ["missing-boundary", "wrong-store", "pidless", "inconsistent", "verified-live"])
+@pytest.mark.parametrize("case", [
+    "missing-boundary", "missing-after-clean-exit", "wrong-store", "pidless", "inconsistent", "verified-live",
+])
 def test_publication_uses_recorded_storage_not_the_missing_predecessor_enrollment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
@@ -402,17 +404,19 @@ def test_publication_uses_recorded_storage_not_the_missing_predecessor_enrollmen
     root.mkdir()
     original, incoming = tmp_path / "original" / "bridge.db", tmp_path / "incoming" / "bridge.db"
     initial, alternate = Database(original), Database(incoming)
-    chosen = alternate if case in {"missing-boundary", "wrong-store"} else initial
+    missing = case in {"missing-boundary", "missing-after-clean-exit"}
+    chosen = alternate if missing or case == "wrong-store" else initial
     try:
         monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
         monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
         old, _ = routing.publish_active_with_previous_guarded(
             root, bind="127.0.0.1", port=40231, pid=None if case == "pidless" else 301,
-            attest_storage=(
-                (lambda _: retirement_store.storage_boundary(root, original)) if case != "missing-boundary" else None
-            ),
+            attest_storage=None if missing else lambda _: retirement_store.storage_boundary(root, original),
         )
-        if case in {"missing-boundary", "inconsistent"}:
+        clean_exit = case == "missing-after-clean-exit"
+        if clean_exit:
+            assert routing.clear_if_owner(root, 301)
+        if missing or case == "inconsistent":
             initial.create_session("held", "held", None, str(tmp_path), "local", "stopped", time.time())
             assert initial.retain_worktree_for_exact_end("held")
 
@@ -430,7 +434,7 @@ def test_publication_uses_recorded_storage_not_the_missing_predecessor_enrollmen
 
         def publish() -> None:
             RetirementPublicationRouting(routing, root, chosen.db_path).publish_active_with_previous_guarded(
-                root, bind="127.0.0.1", port=40232, pid=302, demote_existing=True, expected_active=old,
+                root, bind="127.0.0.1", port=40232, pid=302, demote_existing=True, expected_active=None if clean_exit else old,
             )
 
         if case in {"pidless", "verified-live"}:
@@ -439,8 +443,12 @@ def test_publication_uses_recorded_storage_not_the_missing_predecessor_enrollmen
         else:
             with pytest.raises(routing.ActivePublicationRefused, match=STORE_UNCONFIRMED):
                 publish()
-            assert routing.read_active_endpoint(root, verify_listener=False) == old
-        if case in {"missing-boundary", "inconsistent"}:
+            if clean_exit:
+                table = routing.read_table(root, strict=True)
+                assert table is not None and table.get("active") is None and table["previous"] == old.to_dict()
+            else:
+                assert routing.read_active_endpoint(root, verify_listener=False) == old
+        if missing or case == "inconsistent":
             assert initial.exact_end_worktree_held("held")
     finally:
         initial.close()

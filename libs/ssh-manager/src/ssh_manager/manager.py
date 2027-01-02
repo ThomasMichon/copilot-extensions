@@ -506,14 +506,15 @@ class ConnectionManager:
     ) -> CommandResult:
         """Run a command over the multiplexed (or direct) SSH connection.
 
-        When ``input_bytes`` is given it is written to the remote command's
-        stdin instead of embedding large payloads in the command line.
-
+        ``input_bytes`` is written to remote stdin. With ``before_input``, the
+        remote command must wait for a valid complete payload before acting.
         Returns a CommandResult with stdout, stderr, exit code, and
         timeout status. Does not raise on nonzero exit -- call
         result.check() if you want exceptions. ``redact_diagnostics``: see the
         class docstring; the result itself is returned as-is.
         """
+        if before_input is not None and input_bytes is None:
+            raise ValueError("before_input requires input_bytes")
         redact = redact_diagnostics
         if host not in self._connections:
             raise RuntimeError(

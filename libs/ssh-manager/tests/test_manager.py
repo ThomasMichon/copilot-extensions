@@ -531,6 +531,24 @@ class TestConnectionManagerDirect:
         await manager.disconnect("no-such-host")
 
     @pytest.mark.asyncio
+    async def test_guarded_exec_without_input_refuses_before_spawn(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ssh_manager import manager as manager_module
+
+        manager = ConnectionManager(platform=win_platform)
+        await manager.ensure_connected("test-host", source)
+        spawn, admit = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(manager_module, "create_ssh_subprocess", spawn)
+        try:
+            with pytest.raises(ValueError, match="before_input requires input_bytes"):
+                await manager.exec_command("test-host", "fixture", before_input=admit)
+            spawn.assert_not_called()
+            admit.assert_not_called()
+        finally:
+            await manager.disconnect("test-host")
+
+    @pytest.mark.asyncio
     async def test_guarded_exec_writes_input_once_after_admission(
         self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
