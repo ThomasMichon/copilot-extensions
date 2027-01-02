@@ -414,6 +414,33 @@ def test_dev_acquisition_refuses_unavailable_main_instead_of_reusing_stale_seed(
     assert not git(checkout, "status", "--porcelain=v1", "--ignored")
 
 
+@pytest.fixture
+def owned_checkout(repository: tuple[Path, str, str]) -> tuple[Path, str, dict[str, str]]:
+    repo, release, _ = repository
+    owner = {"schema": "worktree-manager.runtime-source", "repo": str(repo.parent / "origin")}
+    git(repo, "remote", "add", "origin", owner["repo"])
+    (repo / ".git" / "runtime-source-owner.json").write_text(json.dumps(owner), encoding="utf-8")
+    return repo, release, owner
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length checkout paths")
+def test_extended_manager_root_accepts_git_toplevel(
+    owned_checkout: tuple[Path, str, dict[str, str]],
+) -> None:
+    repo, release, owner = owned_checkout
+    extended = Path("\\\\?\\" + str(repo.resolve()).removeprefix("\\\\?\\"))
+    assert source._validate(extended, owner) == release
+
+
+def test_refuse_different_git_toplevel(
+    owned_checkout: tuple[Path, str, dict[str, str]],
+) -> None:
+    repo, _, owner = owned_checkout
+    git(repo, "config", "core.worktree", str(repo.parent))
+    with pytest.raises(source.SourceAcquisitionError, match="exact standalone root"):
+        source._validate(repo, owner)
+
+
 @pytest.mark.parametrize("kind", ["tracked", "untracked", "ignored", "origin", "owner"])
 def test_invalid_incumbent_source_is_refused_without_repair(
     repository: tuple[Path, str, str], tmp_path: Path, kind: str,
