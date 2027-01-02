@@ -1,0 +1,9 @@
+{
+  "comment": "Allow Windows keyed workspace cleanup probes to use up to 60 seconds within the remaining round budget.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
