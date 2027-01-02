@@ -5345,6 +5345,71 @@ async def test_startup_receipt_staging_does_not_hold_the_routing_lock_or_commit_
 
 
 @pytest.mark.asyncio
+async def test_unknown_receipt_reporting_never_holds_route_admission_or_writes_history(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from zdd import diagnostics, routing
+
+    from agent_bridge.core_v2 import startup_history
+    from agent_bridge.core_v2.end_startup import mark_startup_receipt_debt, reconcile_startup_receipts
+
+    facade, db = reopen_facade(_FakeTransport())
+    sid = "unknown-diagnostics-after-settlement"
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    messages: list[tuple[int, str]] = []
+
+    def report(_message: str, count: int, session_id: str) -> None:
+        messages.append((count, session_id))
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(3):
+            raise TimeoutError("fixture failed to release the diagnostic logger")
+
+    worker: asyncio.Task[None] | None = None
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        for prompt in ("first delivered", "second delivered"):
+            facade._registry.allocate_turn_index(sid, prompt=prompt, initial_status="dispatched")
+        record = facade._require_record(sid)
+        mark_startup_receipt_debt(facade, [record])
+        journal = facade._event_log_for(sid)
+        append = Mock(side_effect=AssertionError("recovery diagnostics must not write the journal"))
+        monkeypatch.setattr(journal, "append", append)
+        monkeypatch.setattr(startup_history, "log", SimpleNamespace(info=report))
+        monkeypatch.setattr(startup_history, "_PAGE_TIMEOUT", 2)
+        monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+        route = tmp_path / "synthetic-route"
+        previous = routing.publish_active(route, bind="127.0.0.1", port=9281, pid=os.getpid())
+        facade.engine._store.end_writer_route = route
+        facade.engine._store.end_writer_port = previous.port
+        assert await reconcile_startup_receipts(
+            facade, record, restore_progress=False, timeout=1, is_current=lambda: True,
+        )
+        worker = facade.__dict__["_startup_history_tasks"][sid][1]
+        await asyncio.wait_for(entered.wait(), 1)
+        assert len(facade._registry.list_turns_by_status(sid, "unknown_interrupted")) == 2
+        assert sid not in facade.__dict__["_startup_receipt_debt"] and not facade._turn_lock_for(sid).locked()
+        successor, _ = await asyncio.wait_for(asyncio.to_thread(
+            routing.publish_active_with_previous_guarded, route, bind="127.0.0.1", port=9282, pid=os.getpid(),
+            expected_active=previous, lock_deadline=time.monotonic() + .25,
+        ), 1)
+        assert not worker.done() and successor.generation > previous.generation
+        release.set()
+        await asyncio.wait_for(worker, 1)
+        assert messages == [(2, sid)]
+        append.assert_not_called()
+    finally:
+        release.set()
+        if worker is not None:
+            await asyncio.gather(worker, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("initial", ["dispatched", "admitted"])
 @pytest.mark.parametrize("other_pending", [False, True])
 async def test_startup_receipt_recovery_does_not_override_an_outcome_written_after_census(

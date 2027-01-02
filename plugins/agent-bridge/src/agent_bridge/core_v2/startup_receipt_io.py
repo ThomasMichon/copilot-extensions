@@ -38,6 +38,7 @@ class ReceiptObservation:
 @dataclass(frozen=True)
 class ReceiptPlan:
     turns: list[ReceiptObservation]
+    unknown: int
 
 
 def pending_receipt_committed(db: Database, sid: str, key: str | None) -> bool:
@@ -86,7 +87,7 @@ def _read_plan(
                 turn["turn_index"], status, turn["created_at"], turn["prompt"], turn["dedup_key"],
                 needs_change, outcome,
             ))
-    return ReceiptPlan(turns)
+    return ReceiptPlan(turns, sum(turn.outcome == "unknown_interrupted" for turn in turns))
 
 
 def _apply_receipts(

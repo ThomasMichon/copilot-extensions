@@ -396,8 +396,7 @@ async def reconcile_startup_receipts_locked(
     if startup_receipts_owed(facade, record):
         facade.__dict__["_startup_receipt_debt"].pop(sid, None)
     if current:
-        unknown = [(turn.index, turn.key) for turn in plan.turns if turn.outcome == "unknown_interrupted"]
-        schedule_startup_history(facade, record, restore_progress=restore_progress, unknown=unknown)
+        schedule_startup_history(facade, record, restore_progress=restore_progress, unknown=plan.unknown)
     if interrupted:
         raise asyncio.CancelledError
     return current

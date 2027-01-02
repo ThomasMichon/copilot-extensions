@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TypeVar
-
-from agent_bridge.events import EventLog
-from agent_bridge.session_host.index_writer import held_wait
 
 from .dormant_progress import _progress_page
 from .store_identity import verify_open_store
 
 if TYPE_CHECKING:
     from agent_bridge.db import Database
+    from agent_bridge.events import EventLog
 
     from .facade import CoreV2SessionFacade
     from .session_view import CoreV2SessionRecord
@@ -22,6 +21,7 @@ if TYPE_CHECKING:
 _PAGE_TIMEOUT = .25
 _T = TypeVar("_T")
 _Stamp = tuple[float, str, str | None, int]
+log = logging.getLogger("agent-bridge.core-v2.resume")
 
 
 def _stamp(facade: CoreV2SessionFacade, record: CoreV2SessionRecord) -> _Stamp:
@@ -50,23 +50,9 @@ def _cached_page(
     return continuity, floor, after, progress
 
 
-def _diagnostic_log(db: Database | None, record: CoreV2SessionRecord) -> EventLog | None:
-    sid = record.session_id
-    if db is None:
-        return EventLog()
-    if db.get_session(sid) is None:
-        return None
-    target = record.metadata.get("target")
-    worktree = target.get("worktree_id") if isinstance(target, dict) else None
-    return EventLog.from_db(
-        db, sid, acp_session_id=record.acp_session_id,
-        worktree_id=worktree if isinstance(worktree, str) else None,
-    )
-
-
 def schedule_startup_history(
     facade: CoreV2SessionFacade, record: CoreV2SessionRecord, *,
-    restore_progress: bool = True, unknown: list[tuple[int, str | None]] | None = None,
+    restore_progress: bool = True, unknown: int = 0,
 ) -> None:
     """Project bounded pages in the background without holding the turn lock or reattach lease."""
     if facade._closed or (not restore_progress and not unknown):
@@ -119,36 +105,21 @@ def schedule_startup_history(
                 **(saved if isinstance(saved, dict) else {}), **markers, **facade._progress.get(sid, {}),
             }
 
-    async def diagnostics() -> None:
-        if not unknown:
-            return
-        log = facade._event_logs.get(sid) or await read(_diagnostic_log, db, record)
-        if log is None or current() is None:
-            return
-        event_log = facade._event_logs.setdefault(sid, log)
-
-        def append() -> None:
-            with facade._engine._store.end_writer_admission():
-                if current() is None:
-                    return
-                for index, key in unknown:
-                    event_log.append("turn_recovery_unknown", {"turn_index": index, "dedup_key": key})
-
-        result, interrupted = await held_wait(append)
-        if interrupted:
-            raise asyncio.CancelledError
-        result.result()
-
     async def run() -> None:
         async with slots:
             if current() is None:
                 return
+            if unknown:
+                # The durable turn status is authoritative; reporting it must not write the event journal.
+                try:
+                    await read(log.info, "Startup recovery marked %d turns unknown for %s", unknown, sid)
+                except (asyncio.TimeoutError, OSError):
+                    pass
             if restore_progress:
                 try:
                     await project()
                 except (asyncio.TimeoutError, OSError, sqlite3.Error):
                     pass
-            await diagnostics()
 
     def done(task: asyncio.Task[None]) -> None:
         if tasks.get(sid) == (stamp, task):

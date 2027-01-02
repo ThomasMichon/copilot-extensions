@@ -568,6 +568,9 @@ verifying the original store boundary and its durable state. An attempted stop
 is reconciled from that evidence without sending another stop. If the store
 cannot be verified, publication remains blocked rather than treating an empty
 replacement store as evidence that no hold exists.
+Startup records an unconfirmed dispatched turn as unknown rather than
+replaying it. A diagnostic summary does not append to the retained event
+journal or hold route publication.
 Stopped established conversations recover strictly; failed attachment without
 actual host-absence evidence retains its gate. No shutdown, forced takeover,
 host kill or production rollout is introduced by acquisition.
