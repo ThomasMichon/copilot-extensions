@@ -14,7 +14,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -183,7 +183,9 @@ class PersistentCache:
 
         return _read(path) if enabled(self) else path.read_bytes()
 
-    def _get_fernet(self, *, readonly: bool = False) -> DpapiCacheCipher | Fernet | None:
+    def _get_fernet(
+        self, *, readonly: bool = False, read_key: Callable[[Path], bytes] | None = None,
+    ) -> DpapiCacheCipher | Fernet | None:
         if self._fernet is not None and not readonly:
             return self._fernet
         if not self._crypto_available():
@@ -214,7 +216,7 @@ class PersistentCache:
         if not readonly:
             self._base_dir.mkdir(parents=True, exist_ok=True)
         if _path_exists(self._key_file):
-            blob = self._read_input(self._key_file)
+            blob = (read_key or self._read_input)(self._key_file)
             if kek.is_wrapped(blob):
                 if readonly and not IS_WINDOWS and blob.startswith(kek.WRAP_MAGIC + b"D"):
                     raise CacheProtectionError("cache key requires an unavailable Windows wrapping backend")

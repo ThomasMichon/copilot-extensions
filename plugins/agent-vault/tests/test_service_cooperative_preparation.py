@@ -5,11 +5,12 @@ from __future__ import annotations
 import os
 import sys
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from typing import Literal, Protocol
 
 import pytest
@@ -21,6 +22,7 @@ from zdd.private_receiver import GuardedChannel
 from agent_vault import cache_machine, cache_recovery, config, service_generation, serving_context
 from agent_vault import service_cooperative_preparation as preparation
 from agent_vault.cache import CACHE_ENABLE_ENV, PersistentCache
+from agent_vault.cache_dpapi import CacheProtectionError
 from agent_vault.service_handoff import peer_identity
 
 
@@ -79,6 +81,9 @@ def native_channel(
         "disabled_during_read",
         "removed_during_read",
         "replaced_during_read",
+        "removed_key_during_read",
+        "replaced_key_during_read",
+        "keyless_primary",
         "changed_selection",
         "expired",
         "legacy_peer",
@@ -107,6 +112,7 @@ def test_private_preparation_keeps_incumbent_intact(
         (location / "credential-cache.enc").write_bytes(b"fixture-encrypted-store")
         (location / "credential-cache.key").write_bytes(b"fixture-key")
     cache_file = primary / "credential-cache.enc"
+    key_file = primary / "credential-cache.key"
 
     monkeypatch.setenv(config.INSTALLATION_ID_ENV, "fixture")
     monkeypatch.setenv(CACHE_ENABLE_ENV, "1")
@@ -137,19 +143,33 @@ def test_private_preparation_keeps_incumbent_intact(
                 replacement = primary / "replacement"
                 replacement.write_bytes(b"different-fixture-store")
                 replacement.replace(cache_file)
+            elif case == "removed_key_during_read":
+                key_file.unlink()
+            elif case == "replaced_key_during_read":
+                replacement = primary / "key-replacement"
+                replacement.write_bytes(b"different-fixture-key")
+                replacement.replace(key_file)
             elif case == "changed_selection":
                 selector.write_text("different", encoding="ascii")
             elif case == "expired":
                 cancelled.set()
             return b"not-json" if case == "unreadable" else b'{"v":1,"entries":{}}'
 
-    monkeypatch.setattr(
-        instance, "_get_fernet", lambda **_: None if case == "missing_cipher" else Cipher()
-    )
+    def get_cipher(*, readonly: bool, read_key: Callable[[Path], bytes]) -> Cipher | None:
+        assert readonly
+        if case == "missing_cipher":
+            return None
+        if case != "keyless_primary":
+            assert read_key(instance._key_file) == b"fixture-key"
+        return Cipher()
+
+    monkeypatch.setattr(instance, "_get_fernet", get_cipher)
     monkeypatch.setattr(cache_machine, "read_store", lambda *_: pytest.fail("replica was read"))
     monkeypatch.setattr(instance, "_write_key", lambda *_: pytest.fail("primary key was written"))
     if case == "no_primary":
         cache_file.unlink()
+    if case == "keyless_primary":
+        key_file.unlink()
     peer = peer_identity(os.getpid())
     target = preparation.PreparationTarget(
         PeerIdentity(peer.pid + 1, peer.start_time, peer.principal)
@@ -193,7 +213,7 @@ def test_private_preparation_keeps_incumbent_intact(
             else:
                 with ThreadPoolExecutor(max_workers=1) as worker:
                     response = worker.submit(respond, candidate)
-                    expected = case in {"ready", "replayed_reply"}
+                    expected = case in {"ready", "replayed_reply", "keyless_primary"}
                     assert preparation.prepare(caller, target, deadline) is expected
                     assert response.result(timeout=3) is expected
         if case == "replayed_reply":
@@ -220,3 +240,35 @@ def test_private_preparation_keeps_incumbent_intact(
             SingleInstance(root, service="fixture-writer").acquire()
     finally:
         incumbent.release()
+
+
+@pytest.mark.parametrize("descriptor_changes", [False, True])
+def test_bound_read_compares_ctime_only_within_the_same_stat_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    descriptor_changes: bool,
+) -> None:
+    primary = tmp_path / "fixture-primary"
+    primary.write_bytes(b"fixture-encrypted-store")
+    expected = cache_machine.file_stamp(primary.lstat())
+    actual_fstat = os.fstat
+    reads = 0
+
+    def fstat(descriptor: int) -> SimpleNamespace:
+        nonlocal reads
+        info = actual_fstat(descriptor)
+        reads += 1
+        return SimpleNamespace(
+            st_dev=info.st_dev,
+            st_ino=info.st_ino,
+            st_size=info.st_size,
+            st_mtime_ns=info.st_mtime_ns,
+            st_ctime_ns=expected[4] + (reads if descriptor_changes else 1),
+        )
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    if descriptor_changes:
+        with pytest.raises(CacheProtectionError, match="changed while reading"):
+            cache_machine._read(primary, expected=expected)
+    else:
+        assert cache_machine._read(primary, expected=expected) == b"fixture-encrypted-store"

@@ -65,10 +65,11 @@ def _read(
         opened = os.fstat(stream.fileno())
         if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
             raise CacheProtectionError("Machine cache location changed while opening")
-        if expected is not None and file_stamp(opened) != expected:
+        # Windows path stat and descriptor stat can disagree about ctime.
+        if expected is not None and file_stamp(opened)[:4] != expected[:4]:
             raise CacheProtectionError("Protected cache source changed while opening")
         value = stream.read(MAX_BYTES + 1)
-        if expected is not None and file_stamp(os.fstat(stream.fileno())) != expected:
+        if expected is not None and file_stamp(os.fstat(stream.fileno())) != file_stamp(opened):
             raise CacheProtectionError("Protected cache source changed while reading")
     after = _ordinary(path, directory=False)
     if security is not None:
