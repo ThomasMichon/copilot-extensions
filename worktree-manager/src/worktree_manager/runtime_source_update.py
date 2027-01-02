@@ -17,7 +17,7 @@ from typing import Any
 
 from . import application_footprints
 from . import engine_client as ec
-from .runtime_application_update import MANAGER_SELF_UPDATE_BUDGET_S
+from .runtime_application_update import MANAGER_SELF_UPDATE_BUDGET_S, _acquisition_root
 from .runtime_source import ResolvedSource, SourceAcquisitionError, _git, acquire
 from .runtime_source_config import RuntimeSource, configured_source
 from .runtime_source_prepare import (
@@ -557,6 +557,7 @@ def prepare_suite(
     recovered_marketplace: Path | None = None
     recovered_lifecycle_deadline: float | None = None
     recovery_stack = ExitStack()
+    manager_staging = ExitStack()
     try:
         def _heal_interrupted_mirror() -> bool:
             nonlocal healed_mirror, recovered_source, recovered_marketplace, recovered_lifecycle_deadline
@@ -872,13 +873,18 @@ def prepare_suite(
                             }
                             if reuse_root is not None:
                                 fp_kwargs["reuse_root"] = reuse_root
+                            # Suite output lives inside the installation that Manager must replace.
+                            stage = manager_staging.enter_context(
+                                _acquisition_root(wm_resolved_root, disposable=True)
+                            )
                             fp = prepare_footprint(
-                                selected_tool, resolved, output / "manager-footprint",
+                                selected_tool, resolved, stage / "manager-footprint",
                                 **fp_kwargs,
                             )
                             manager_prepared_footprint = (fp, resolved.commit, resolved.tree, manager_deadline)
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, TimeoutError) as error:
                         manager_preparation_error = f"Manager application update failed: {error}"
+        recovery_stack.close()
         if all_runtimes_current:
             return PreparedSuite(
                 list(arguments),
@@ -892,6 +898,7 @@ def prepare_suite(
                 manager_already_current=manager_already_current,
                 manager_prepared_footprint=manager_prepared_footprint,
                 manager_preparation_error=manager_preparation_error,
+                _custody=manager_staging.pop_all() if manager_prepared_footprint else None,
             )
         forwarded_args = append_skip_modules(arguments, skip_unchanged)
         records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in to_prepare}
@@ -911,6 +918,10 @@ def prepare_suite(
             manager_already_current=manager_already_current,
             manager_prepared_footprint=manager_prepared_footprint,
             manager_preparation_error=manager_preparation_error,
+            _custody=manager_staging.pop_all() if manager_prepared_footprint else None,
         )
     finally:
-        recovery_stack.close()
+        try:
+            recovery_stack.close()
+        finally:
+            manager_staging.close()

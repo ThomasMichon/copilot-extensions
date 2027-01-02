@@ -848,6 +848,7 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
         deadline: float, reuse_root: Path | None = None, **_kw: Any,
     ) -> Path:
         manager_fp_calls.append((resolved.commit, deadline, reuse_root))
+        (output / "footprint").mkdir(parents=True)
         return output / "footprint"
 
     @contextmanager
@@ -903,6 +904,10 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
     assert suite_changed.manager_prepared_footprint is not None
     fp, commit, tree, mgr_dl = suite_changed.manager_prepared_footprint
     assert commit == c3 and tree == t3 and fp.name == "footprint"
+    with suite_changed:
+        assert fp.is_dir()
+        assert not fp.resolve().is_relative_to(wm_root.resolve())
+    assert not fp.exists()
     assert mgr_dl == clock[0] + runtime_application_update.MANAGER_SELF_UPDATE_BUDGET_S
     assert prepared_calls == [(("agent-bridge", "agent-worktrees"), expected_suite_deadline)]
     assert manager_fp_calls == [(c3, mgr_dl, apps_reuse_dir.resolve())]
@@ -1009,6 +1014,7 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
     assert acq_exit_checked["ok"] is True
     assert suite_exit_ok.manager_prepared_footprint is not None
     assert suite_exit_ok.manager_preparation_error is None
+    suite_exit_ok.close()
 
     # 6b. Recovered source from _heal_interrupted_mirror() also receives the full lifecycle deadline
     #     so recovery_stack.close() succeeds after managed + Manager work outlasts SUITE_PREPARATION_FLOOR_S.
@@ -1045,6 +1051,7 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
     assert acq_exit_checked["ok"] is True
     assert suite_recovered_ok.manager_prepared_footprint is not None
     assert suite_recovered_ok.manager_preparation_error is None
+    suite_recovered_ok.close()
 
 
 def test_reconcile_reused_bridge_invokes_slot_source_start_with_install_dir(
