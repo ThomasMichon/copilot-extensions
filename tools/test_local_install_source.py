@@ -16,7 +16,6 @@ import time
 import zipfile
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -4237,20 +4236,22 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     assert unbound.returncode != 0 and not unbound.stdout
     (slot / ".fixture-missing-ownership").rename(owner)
 
-    retire_owner = source.engine.ShortApplicationSlot(root, version)
-    retire = partial(retire_owner.retire_unpublished, prepared_app)
+    from installer_engine_short_slot import artifact_owner
+
+    artifacts = artifact_owner(root, prepared_app)
+    retire_owner = artifacts.ShortApplicationSlot(runtime, root, version)
+    retire = retire_owner.retire_unpublished
     cleanup_receipt = tmp_path / "short-cleanup.json"
     deadline = time.monotonic() + 60
     with pytest.raises(ValueError, match="external prepared application"):
-        retire_owner.retire_unpublished(slot, binding, cleanup_receipt, deadline=deadline)
+        source.engine.open_short_slot(runtime, root, version, slot)
     foreign_owner = tmp_path / "foreign-owner"
     (foreign_owner / "runtime").mkdir(parents=True)
     (foreign_owner / "runtime" / artifact_helper.name).write_text(
         'raise AssertionError("unverified owner code must not execute")\n', encoding="utf-8",
     )
     with pytest.raises(ValueError, match="artifact owner is unverified"):
-        retire_owner.retire_unpublished(foreign_owner, binding, cleanup_receipt, deadline=deadline)
-    artifacts = retire_owner._artifacts(prepared_app)
+        source.engine.open_short_slot(runtime, root, version, foreign_owner)
     assert _module_path(artifacts).samefile(artifact_helper)
     if os.name != "nt":
         root.chmod(0o770)
@@ -4293,12 +4294,40 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
         retire(binding, cleanup_receipt, deadline=deadline)
     (slot / "unsealed-artifact").unlink()
     assert not cleanup_receipt.exists() and receipt.read_bytes() == before
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    original_publish = publication._publish_receipt
+    uncommitted_cleanup = tmp_path / "uncommitted-cleanup.json"
+    synced = []
+    original_sync = artifacts._sync_directory
+
+    def record_sync(path: Path, owner: ModuleType) -> None:
+        original_sync(path, owner)
+        synced.append((path, slot.exists()))
+
+    def interrupt_issuer(staged: Path, target: Path) -> None:
+        if target.name == retire_owner.retirement_record.name:
+            assert synced == [(tmp_path, True)]
+            raise PermissionError("fixture issuance interrupted")
+        original_publish(staged, target)
+
+    with monkeypatch.context() as issuing:
+        issuing.setattr(publication, "_publish_receipt", interrupt_issuer)
+        issuing.setattr(artifacts, "_sync_directory", record_sync)
+        with pytest.raises(PermissionError, match="fixture issuance interrupted"):
+            retire(binding, uncommitted_cleanup, deadline=deadline)
+    assert not list(root.glob(".retirement-*"))
+    assert uncommitted_cleanup.is_file() and seal.is_file() and receipt.read_bytes() == before
+    with pytest.raises(ValueError, match="receipt was not issued"):
+        retire(binding, uncommitted_cleanup, deadline=deadline)
+
     with monkeypatch.context() as external:
         external.setattr(sys, "_base_executable", str(tmp_path / "unrelated-base"), raising=False)
+        external.setattr(artifacts, "_sync_directory", record_sync)
         original_unlink = Path.unlink
 
         def interrupt(path: Path, *args: Any, **kwargs: Any) -> None:
             if path.name == "runtime-source.json":
+                assert synced[-3:] == [(tmp_path, True), (root, True), (slot.parent, True)]
                 raise PermissionError("fixture removal interrupted")
             original_unlink(path, *args, **kwargs)
 
@@ -4315,7 +4344,6 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
                 retire(binding, cleanup_receipt, deadline=deadline)
         finally:
             copied_cleanup.replace(cleanup_receipt)
-        publication = runtime._runtime_component("versioned_runtime_publication")
         original_state = publication.state_path
 
         def replace_after_preflight(path: Path, **kwargs: Any) -> object:
@@ -4336,6 +4364,7 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
 
         def interrupt_settlement(path: Path, *args: Any, **kwargs: Any) -> None:
             if path.name == retire_owner.retirement_record.name:
+                assert synced[-1] == (slot.parent, False)
                 raise PermissionError("fixture settlement interrupted")
             original_unlink(path, *args, **kwargs)
 
@@ -4382,7 +4411,7 @@ def test_short_application_budget_counts_windows_working_directory_and_payload_p
     application_adapter: SimpleNamespace,
 ) -> None:
     from pathlib import PureWindowsPath
-    from installer_engine_short_slot import check_windows_paths
+    from runtime_application_artifacts import check_windows_paths
 
     check_windows_paths(PureWindowsPath("C:/applications") / ("x" * 190))
     with pytest.raises(ValueError, match="limit 259"):

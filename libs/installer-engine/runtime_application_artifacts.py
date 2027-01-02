@@ -4,26 +4,23 @@ The installer owns admission, quiescence and publication custody.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import asdict, astuple
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import stat
 import sys
 import time
 from types import ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import Any, cast
 
 from installer_dependency_config import native_retained_path
 from installer_wheel_inputs import _inspect_row_list
-
-if TYPE_CHECKING:
-    from installer_engine_short_slot import ShortApplicationSlot
 
 INVENTORY = ".application-artifacts.json"
 _CONTROLS = (INVENTORY, ".install-complete.json", "install-success.json")
@@ -202,8 +199,8 @@ def _tree(slot: Path, deadline: float, *, include_controls: bool = False) -> dic
 
 
 def _write_once(
-    path: Path, record: dict[str, Any], deadline: float, *, create: Callable[[Path], int] | None = None,
-) -> None:
+    path: Path, record: dict[str, Any], deadline: float, *, publication: ModuleType | None = None,
+) -> Any:
     _deadline(deadline)
     _plain(path.parent)
     content = json.dumps(record, sort_keys=True, separators=(",", ":")).encode() + b"\n"
@@ -211,12 +208,42 @@ def _write_once(
         raise ValueError("application artifact record exceeds its byte bound")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     native = _native(path)
-    fd = create(native) if create else os.open(native, flags, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(content)
-        stream.flush()
-        os.fsync(stream.fileno())
+    staged: Path | None = None
+    expected = None
+    if publication is None:
+        fd = os.open(native, flags, 0o600)
+    else:
+        fd, name = publication._temporary_file(native.parent, ".retirement-")
+        staged = Path(name)
+    created = os.fstat(fd)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+            if publication is not None:
+                expected = publication.state_fd(fd, max_bytes=len(content))
+                if expected.digest != hashlib.sha256(content).hexdigest():
+                    raise RuntimeError("Staged retirement record changed.")
+        if publication is not None and staged is not None:
+            def state(name: Path) -> Any:
+                return publication.state_path(name, private=True, max_bytes=len(content))
+
+            if state(staged) != expected:
+                raise RuntimeError("Staged retirement record changed before publication.")
+            _deadline(deadline)
+            publication._publish_receipt(staged, native)
+            if state(native) != expected:
+                raise RuntimeError("Published retirement record changed.")
+    finally:
+        if staged is not None:
+            try:
+                if os.path.samestat(staged.lstat(), created):
+                    staged.unlink()
+            except FileNotFoundError:
+                pass
     _deadline(deadline)
+    return expected
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -286,7 +313,8 @@ def _pending(slot: Path, paths: tuple[Path, ...], deadline: float) -> dict[str, 
 def prepare_cleanup(
     slot: Path, binding: dict[str, str], receipt: Path, *, deadline: float,
     pending_artifacts: tuple[Path, ...] = (), logical_version: str | None = None,
-) -> None:
+    _publication: ModuleType | None = None,
+) -> Any:
     """Receipt original objects; their owner must settle excluded transient files."""
     expected = _base(slot, binding, deadline, logical_version, "artifacts")
     _plain(slot)
@@ -314,12 +342,12 @@ def prepare_cleanup(
         entries[name] = _state(path, deadline)
     if not receipt.is_absolute() or ".." in receipt.parts or receipt.is_relative_to(slot):
         raise ValueError("application cleanup receipt must be outside its candidate")
-    receipt.parent.mkdir(parents=True, exist_ok=True)
-    _plain(receipt.parent)
-    _write_once(receipt, {
+    if _publication is None:
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+    return _write_once(receipt, {
         **expected, "schema": "installer-engine.application-cleanup",
         "directory": inventory["directory"], "entries": entries,
-    }, deadline)
+    }, deadline, publication=_publication)
 
 
 def remove_from_receipt(
@@ -363,7 +391,179 @@ def remove_from_receipt(
     _deadline(deadline)
 
 
-def retire_unpublished(
+def check_windows_paths(slot: PureWindowsPath) -> None:
+    for path, limit in (
+        (slot, 258),
+        (slot / ".venv" / "Scripts" / "python.exe", 259),
+        (slot / "install.ps1", 259),
+    ):
+        length = len(str(path).encode("utf-16-le")) // 2
+        if length > limit:
+            raise ValueError(
+                f"Application candidate path is {length} UTF-16 units (limit {limit}); "
+                "select a shorter application root."
+            )
+
+
+class ShortApplicationSlot:
+    def __init__(self, runtime: ModuleType, root: Path, version: str) -> None:
+        if not re.search(r"\.profile\.[0-9a-f]{16}$", version):
+            raise ValueError("Short staging requires an exact Source/profile generation.")
+        self.runtime, self.root, self.version = runtime, root, version
+        self.reader = runtime._runtime_component("_short_runtime_slot")
+        name: str = self.reader.short_runtime_name(version)
+        self.path: Path = runtime.versions_root(root) / name
+        self.retirement_record = root / f".retirement-{name}.json"
+        self.native: Callable[[Path], Path] = runtime._runtime_component("versioned_runtime_construction").native_path
+        self.created: tuple[int, int] | None = None
+        if os.name == "nt":
+            check_windows_paths(PureWindowsPath(self.path))
+
+    def _stat(self, path: Path) -> os.stat_result | None:
+        try:
+            return self.native(path).lstat()
+        except FileNotFoundError:
+            return None
+
+    def _ordinary(self, path: Path) -> os.stat_result | None:
+        info = self._stat(path)
+        if info is not None and (not stat.S_ISDIR(info.st_mode) or _indirect(info)):
+            raise ValueError("Application candidate requires ordinary slot directories.")
+        return info
+
+    def _selector(self, name: str) -> str | None:
+        path = self.root / name
+        info = self._stat(path)
+        if info is None:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 256 or _indirect(info):
+            raise ValueError("Short staging requires ordinary runtime selectors.")
+        read: Callable[[Path], str] = self.runtime._runtime_component("versioned_runtime_publication").read_selector
+        value = read(path).strip()
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._+-]{0,253}[A-Za-z0-9])?", value):
+            raise ValueError("Short staging requires a logical version in each existing selector.")
+        return value
+
+    def _guard(self) -> None:
+        runtime, root = self.runtime, self.root
+        self._ordinary(root)
+        self._ordinary(self.path.parent)
+        if self._stat(runtime.version_dir(root, self.version)) is not None:
+            raise ValueError("A full-name application slot already owns this generation.")
+        selected = tuple(self._selector(name) for name in (runtime.CURRENT_VERSION_FILE, runtime.LAST_KNOWN_GOOD_FILE))
+        if any(v and self.version.casefold() == v.casefold() for v in selected):
+            raise ValueError("An existing selector names the short candidate generation.")
+        if runtime.list_versions(root) and not any(
+            v and self._ordinary(runtime.version_dir(root, v))
+            and runtime.is_complete(root, v) and runtime.slot_python(root, v)
+            for v in selected
+        ):
+            raise ValueError("Short staging requires an exact selection for incumbent runtimes.")
+
+    def _admission(self, payload_hash: str, *, building: bool = False) -> str:
+        runtime = self.runtime
+        self._guard()
+        info = self._ordinary(self.path)
+        if info is None and not building:
+            return cast(str, runtime.ADMIT_CONSTRUCT)
+        if (
+            info is None
+            or building and self.created != (info.st_dev, info.st_ino)
+            or self.reader.find_short_runtime_slot(self.path.parent, self.version) != self.path
+        ):
+            raise ValueError("Application candidate no longer matches its short ownership binding.")
+        decision: str = runtime._check_admission_at(self.path, self.version, payload_hash=payload_hash)
+        if decision == runtime.ADMIT_CONSTRUCT and not building:
+            return cast(str, runtime.ADMIT_HEALTH_REPAIR_REQUIRED)
+        return decision
+
+    def admission(self, payload_hash: str) -> str:
+        return self._admission(payload_hash)
+
+    def create(self) -> Path:
+        with self.runtime._publication_lease(self.root):
+            self._guard()
+            if self._stat(self.retirement_record) is not None:
+                raise ValueError("Short staging requires settlement of its prior retirement.")
+            mkdir = self.runtime._runtime_component("versioned_runtime_identity").mkdir_private
+            mkdir(self.path.parent, exist_ok=True)
+            self._ordinary(self.path.parent)
+            mkdir(self.path)
+            info = self._ordinary(self.path)
+            assert info is not None
+            self.created = (info.st_dev, info.st_ino)
+            receipt = self.path / self.reader.SHORT_RUNTIME_OWNERSHIP_FILE
+            with self.native(receipt).open("xb") as stream:
+                stream.write(json.dumps({
+                    "schema": "copilot-extensions.runtime-slot-ownership", "version": 1,
+                    "runtime": {"version": self.version, "root": str(self.path)},
+                }, sort_keys=True).encode("utf-8") + b"\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            if self.reader.find_short_runtime_slot(self.path.parent, self.version) != self.path:
+                raise ValueError("New application candidate ownership did not validate.")
+            return self.path
+
+    def complete(self, payload_hash: str) -> None:
+        self.runtime._mark_complete_at(
+            self.root, self.version, self.path, payload_hash=payload_hash,
+            admission=lambda: self._admission(payload_hash, building=True),
+        )
+
+    def seal(self, binding: dict[str, str], *, deadline: float) -> None:
+        if self._admission(binding["payload_hash"], building=True) != self.runtime.ADMIT_CONSTRUCT:
+            raise RuntimeError("Short staging can only seal its unfinished construction.")
+        self.runtime._runtime_component("versioned_runtime_publication").prepare_retained_generation(self.path)
+        seal_inventory(self.path, binding, deadline=deadline, logical_version=self.version)
+
+    def retire_unpublished(self, binding: dict[str, str], receipt: Path, *, deadline: float) -> None:
+        _retire_unpublished(self, self.runtime, binding, receipt, deadline=deadline)
+
+    @contextmanager
+    def retain(self, payload_hash: str, timeout: float) -> Iterator[tuple[Path, int]]:
+        with self.runtime._kernel_lease(
+            self.root, self.version, kind="retention", shared=True, timeout=timeout,
+        ) as descriptor:
+            if self.admission(payload_hash) != self.runtime.ADMIT_REUSE:
+                raise ValueError("Short application candidate is not complete and reusable.")
+            yield self.path, descriptor
+
+
+def _sync_directory(path: Path, publication: ModuleType) -> None:
+    _plain(path)
+    native = _native(path)
+    before = native.lstat()
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = publication._selector_kernel(ctypes, wintypes)
+        flush = kernel.FlushFileBuffers
+        flush.argtypes, flush.restype = [wintypes.HANDLE], wintypes.BOOL
+        # Open the directory itself, without access to the containing volume.
+        handle = kernel.CreateFileW(str(native), 0x40000000, 0x7, None, 3, 0x02200000, None)
+        error = getattr(ctypes, "WinError")
+        if handle == wintypes.HANDLE(-1).value:
+            raise error()
+        try:
+            if not flush(handle):
+                raise error()
+        finally:
+            kernel.CloseHandle(handle)
+    else:
+        fd = os.open(native, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            if not os.path.samestat(before, os.fstat(fd)):
+                raise RuntimeError("Retirement directory changed before syncing.")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    after = native.lstat()
+    if _indirect(after) or not os.path.samestat(before, after):
+        raise RuntimeError("Retirement directory changed while syncing.")
+
+
+def _retire_unpublished(
     candidate: ShortApplicationSlot, runtime: ModuleType, binding: dict[str, str],
     receipt: Path, *, deadline: float,
 ) -> None:
@@ -422,20 +622,29 @@ def retire_unpublished(
                 != runtime.ADMIT_REUSE
             ):
                 raise ValueError("Short application retirement requires exact completed construction.")
-            prepare_cleanup(slot, binding, receipt, deadline=deadline, logical_version=version)
-        receipt_state = state(receipt, _MAX_RECORD_BYTES)
+            receipt_state = prepare_cleanup(
+                slot, binding, receipt, deadline=deadline, logical_version=version, _publication=publication,
+            )
+        else:
+            receipt_state = state(receipt, _MAX_RECORD_BYTES)
         if receipt_state is None:
             raise ValueError("Issued short retirement receipt is missing.")
         evidence = {"receipt": str(receipt), "state": asdict(receipt_state)}
         if issued_state is None:
-            _write_once(issued, evidence, deadline, create=publication._created_file)
-            issued_state = state(issued, 4096)
+            _sync_directory(receipt.parent, publication)
+            if state(receipt, _MAX_RECORD_BYTES) != receipt_state:
+                raise ValueError("Short retirement requires its original issued receipt.")
+            issued_state = _write_once(issued, evidence, deadline, publication=publication)
         if issued_state is None or _record(issued, deadline, physical=issued_state) != evidence:
             raise ValueError("Short retirement requires its original issued receipt.")
+        for parent in (root, slot.parent):
+            _sync_directory(parent, publication)
         unselected()
         remove_from_receipt(
             slot, binding, receipt, deadline=deadline, logical_version=version, _physical=receipt_state,
         )
         if state(issued, 4096) != issued_state or os.path.lexists(_native(slot)):
             raise RuntimeError("Short retirement changed before settlement.")
+        _sync_directory(slot.parent, publication)
         _native(issued).unlink()
+        _sync_directory(root, publication)
