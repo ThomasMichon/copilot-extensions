@@ -671,6 +671,66 @@ async def test_failed_registry_commit_never_reopens_a_legacy_deleted_end(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["ended", "split", "changed"])
+async def test_history_parent_insert_rechecks_core_custody_after_the_legacy_probe(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    from agent_bridge.core_v2.end_retirement import commit_end_retirement
+
+    facade, db = reopen_facade(_FakeTransport())
+    sid = "stale-history-parent"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        await facade.stop_session(sid, force=True, reap_host=True, allow_background_recovery=False)
+        stale = facade._require_record(sid)
+        assert stale.exact_end_phase is None and db.get_session(sid) is not None
+        if outcome == "changed":
+            db.delete_session(sid)
+        else:
+            assert facade._retain_end_worktree(sid)
+        if outcome == "split":
+            facade._registry._conn.execute(
+                "CREATE TRIGGER pause_retirement BEFORE DELETE ON v2_sessions "
+                "BEGIN SELECT RAISE(ABORT, 'fixture: registry commit failed'); END"
+            )
+        lookup, create = db.get_session, db.create_session
+
+        def change_before_insert(*args: Any, **kwargs: Any) -> None:
+            facade._registry.merge_metadata(sid, {"name": "new history name"})
+            create(*args, **kwargs)
+
+        def finish_before_legacy_probe(session_id: str) -> dict[str, Any] | None:
+            assert session_id == sid
+            if outcome == "split":
+                with pytest.raises(sqlite3.IntegrityError, match="registry commit failed"):
+                    commit_end_retirement(facade, facade._require_record(sid))
+            else:
+                commit_end_retirement(facade, facade._require_record(sid))
+            return lookup(sid)
+
+        with monkeypatch.context() as patch:
+            if outcome == "changed":
+                patch.setattr(db, "create_session", change_before_insert)
+            else:
+                patch.setattr(db, "get_session", finish_before_legacy_probe)
+            facade._ensure_db_session_row(db, stale, sid)
+        assert db.get_session(sid) is None
+        if outcome == "split":
+            assert facade._require_record(sid).exact_end_phase == "deleting"
+            facade._registry._conn.execute("DROP TRIGGER pause_retirement")
+            commit_end_retirement(facade, facade._require_record(sid))
+        if outcome == "changed":
+            facade._ensure_db_session_row(db, facade._require_record(sid), sid)
+            assert (db.get_session(sid) or {})["name"] == "new history name"
+        else:
+            assert facade._registry.is_ended(sid)
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_unforced_delete_without_incumbent_keeps_host_and_queues(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path,

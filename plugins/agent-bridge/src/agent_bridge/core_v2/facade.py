@@ -9,7 +9,6 @@ sessions across both default-on flips and rollbacks.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 import logging
 import os
@@ -168,48 +167,6 @@ class CoreV2SessionFacade(
         ):
             return db
         return None
-
-    def _ensure_db_session_row(self, db: Any, record: CoreV2SessionRecord | None, session_id: str) -> None:
-        get_sess = getattr(db, "get_session", None)
-        create_sess = getattr(db, "create_session", None)
-        if not (callable(get_sess) and callable(create_sess)):
-            return
-        if get_sess(session_id) is not None:
-            return
-        if record is None or record.exact_end_phase in ("deleting", "unqualified"):
-            return
-        from .session_view import STATE_TO_STATUS, deserialize_spawn_target
-
-        meta = record.metadata
-        target = deserialize_spawn_target(meta.get("target"), record.cwd)
-        # Mark core_v2 ownership on the history-parent row so legacy rehydration
-        # and GC never mutate or prune v2-owned transcripts while EventLog stays durable.
-        venue = dict(target.venue) if isinstance(target.venue, dict) else {}
-        venue["_core_v2_owned"] = True
-        target.venue = venue
-        raw_name = meta.get("name")
-        name = str(raw_name) if isinstance(raw_name, str) and raw_name else session_id
-        raw_agent = meta.get("agent_name")
-        agent_name = str(raw_agent) if isinstance(raw_agent, str) and raw_agent else None
-        raw_caller = meta.get("caller_id")
-        caller_id = str(raw_caller) if isinstance(raw_caller, str) and raw_caller else None
-        raw_csid = meta.get("caller_session_id")
-        caller_session_id = str(raw_csid) if isinstance(raw_csid, str) and raw_csid else None
-        with contextlib.suppress(Exception):
-            create_sess(
-                session_id,
-                name,
-                agent_name,
-                record.cwd,
-                target.type,
-                STATE_TO_STATUS[record.state].value,
-                record.created_at,
-                target_json=target.to_json(),
-                caller_id=caller_id,
-                caller_session_id=caller_session_id,
-                acp_session_id=record.acp_session_id,
-                background_recovery_enabled=record.background_recovery_enabled,
-            )
 
     def _event_log_for(self, session_id: str) -> EventLog:
         existing = self._event_logs.get(session_id)
