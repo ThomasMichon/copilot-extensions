@@ -373,21 +373,13 @@ _CD_SEG = re.compile(
 
 
 def _cd_target(eff_seg: str, base: str) -> str | None:
-    """If ``eff_seg`` is a command-position ``cd`` to a *resolvable* path, return
-    the new cwd; else None. A path with a shell variable (``$x``/``%x%``/``~``)
-    is unresolvable -> None (so ``cd $a`` never moves the effective cwd)."""
+    """Resolve a command-position ``cd`` target, or None if unresolvable."""
     m = _CD_SEG.match(eff_seg)
     if not m:
         return None
     raw = m.group(1).strip().strip("\"'").rstrip()
     if not raw or "$" in raw or "%" in raw or raw.startswith("~"):
         return None
-    # Normalize BOTH separators to the native os.sep so a Windows-style backslash
-    # subpath (``cd "<anchor>\src"``) resolves as a real subdir of the anchor on
-    # POSIX too -- mirroring _anchor_token's ``[\\/]`` acceptance. Without this a
-    # cd target with a literal backslash reads as one odd path component on Linux
-    # (its parent is not the anchor), so ``cd <anchor>\sub && git write`` slipped
-    # past the effective-cwd tracking.
     raw = raw.replace("\\", os.sep).replace("/", os.sep)
     return raw if os.path.isabs(raw) else os.path.join(base, raw)
 
@@ -662,27 +654,14 @@ def _shell_hit(
         git_write = _git_subcommand_is_write(subcmd)
         is_pull = subcmd == "pull"
         if (
-            git_write
-            and is_pull
-            and _git_effective_ff_mode(git_args) == "--ff-only"
+            git_write and is_pull and _git_effective_ff_mode(git_args) == "--ff-only"
+        ) or (
+            git_write and subcmd == "branch" and parser.git_branch_invocation_is_readonly(git_args)
+        ) or (
+            git_write and subcmd == "stash" and parser.git_stash_invocation_is_readonly(git_args)
         ):
             git_write = False
-        if (
-            git_write
-            and subcmd == "branch"
-            and parser.git_branch_invocation_is_readonly(git_args)
-        ):
-            git_write = False
-        if (
-            git_write
-            and subcmd == "stash"
-            and parser.git_stash_invocation_is_readonly(git_args)
-        ):
-            git_write = False
-        # 1. File redirects (``>>?(?!\s*&)`` excludes fd-dup ``2>&1``) and
-        # 2. Write cmdlets/verbs at command position. Resolve literal targets
-        #    against ``eff_cwd`` so relative redirects (e.g. ``git stash list > f``)
-        #    are caught independently of whether the command's verb is read-only.
+        # Resolve file redirects and command-position write targets against eff_cwd.
         literal_targets: list[str] | None = None
         if at_write_cmd or ">" in seg_hay:
             literal_targets = []

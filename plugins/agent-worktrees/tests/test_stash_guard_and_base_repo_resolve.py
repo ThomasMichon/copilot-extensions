@@ -164,6 +164,56 @@ def test_shell_git_stash_list_unquoted_posix_backslash_escape_denies(
     assert result is not None and result["permissionDecision"] == "deny"
 
 
+@pytest.mark.parametrize("encoded_e", [r"\xc3\xa9", r"\303\251", r"\u00e9"])
+@pytest.mark.parametrize("posture", ["reference", "worktree", "delegated"])
+def test_shell_git_stash_list_ansi_c_non_ascii_checkout_denies(
+    tmp_path: Path, encoded_e: str, posture: str,
+) -> None:
+    root = tmp_path / "caf\u00e9"
+    (root / ".git").mkdir(parents=True)
+    row: dict[str, Any] = {
+        "name": "cafe",
+        "path": str(root),
+        "delegate": "agent-bridge" if posture == "delegated" else "none",
+    }
+    if posture != "delegated":
+        row["posture"] = posture
+    target = str(root / "notes.txt").replace("\\", "/").replace("\u00e9", encoded_e)
+    result = guard.decide({
+        "toolName": "bash",
+        "cwd": str(tmp_path),
+        "toolArgs": {"command": f"git stash list > $'{target}'"},
+    }, env={}, home=tmp_path, guarded_roots=[row])
+    assert result is not None and result["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize(("command", "denied"), [
+    (r"printf '%s' $'it\'s' | git switch main", True),
+    (r"printf '%s' $'it\'s'; git -C '{root}' switch main", True),
+    (r'''printf '%s' $'it\'s' "$(git -C '{root}' switch main)"''', True),
+    (r"printf '%s' $'$(git switch main)'", False),
+])
+@pytest.mark.parametrize("posture", ["reference", "worktree", "delegated"])
+def test_shell_ansi_c_escaped_apostrophe_does_not_hide_git_mutation(
+    tmp_path: Path, command: str, denied: bool, posture: str,
+) -> None:
+    root = tmp_path / "target"
+    (root / ".git").mkdir(parents=True)
+    row: dict[str, Any] = {
+        "name": "target",
+        "path": str(root),
+        "delegate": "agent-bridge" if posture == "delegated" else "none",
+    }
+    if posture != "delegated":
+        row["posture"] = posture
+    result = guard.decide({
+        "toolName": "bash",
+        "cwd": str(root),
+        "toolArgs": {"command": command.format(root=root)},
+    }, env={}, home=tmp_path, guarded_roots=[row])
+    assert bool(result and result["permissionDecision"] == "deny") is denied
+
+
 def test_worktree_posture_denial_names_operator_base_repo_remediation(tmp_path: Path) -> None:
     root = tmp_path / "target"
     (root / ".git").mkdir(parents=True)

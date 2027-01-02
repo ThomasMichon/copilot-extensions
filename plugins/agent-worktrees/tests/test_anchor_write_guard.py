@@ -1867,6 +1867,31 @@ def test_shell_git_stash_list_unquoted_posix_backslash_escape_denies(
     assert d and d["permissionDecision"] == "deny"
 
 
+@pytest.mark.parametrize("encoded_e", [r"\xc3\xa9", r"\303\251", r"\u00e9"])
+def test_shell_git_stash_list_ansi_c_non_ascii_checkout_denies(
+    tmp_path: Path, encoded_e: str,
+) -> None:
+    cafe = _main_checkout(tmp_path, "caf\u00e9")
+    cafe_anchors = [{"name": "cafe", "path": str(cafe)}]
+    target = str(cafe / "notes.txt").replace("\\", "/").replace("\u00e9", encoded_e)
+    d = guard.decide(_shell(f"git stash list > $'{target}'", tmp_path), env={}, home=tmp_path, anchors=cafe_anchors)
+    assert d and d["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize(("command", "denied"), [
+    (r"printf '%s' $'it\'s' | git switch main", True),
+    (r"printf '%s' $'it\'s'; git switch main", True),
+    (r'''printf '%s' $'it\'s' "$(git switch main)"''', True),
+    (r"printf '%s' $'$(git switch main)'", False),
+])
+def test_shell_ansi_c_escaped_apostrophe_does_not_hide_git_mutation(
+    tmp_path: Path, anchor: list[dict[str, str]], command: str, denied: bool,
+) -> None:
+    gp = anchor[0]["path"]
+    d = guard.decide(_shell(command, gp), env={}, home=tmp_path, anchors=anchor)
+    assert bool(d and d["permissionDecision"] == "deny") is denied
+
+
 def test_deny_reason_names_operator_base_repo_remediation(
     tmp_path: Path, anchor: list[dict[str, str]],
 ) -> None:
