@@ -150,6 +150,8 @@ def configure_end_launch_birth(
         )
         try:
             with closing(_open_custody_db(uri)) as conn:
+                if retired:
+                    conn.execute("PRAGMA busy_timeout=0")
                 recorded = _read_launch_birth(conn, record, reg.launch_id)
                 if recorded is not None:
                     return recorded if not retired or recorded == proof else None

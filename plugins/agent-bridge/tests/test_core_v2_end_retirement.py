@@ -3331,6 +3331,42 @@ async def test_first_owned_birth_write_failure_defers_attach_until_same_launch_r
 
 
 @pytest.mark.asyncio
+async def test_retired_birth_contention_does_not_hold_the_route_lock(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    import os
+    from zdd import routing
+
+    from agent_bridge.core_v2.session_lineage import retained_launch_birth
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "retired-birth-contended"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        original = transport.registrations[sid]
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None and actor._remember_retired_birth is not None
+        route = tmp_path / "routing"
+        selected = routing.publish_active(route, bind="127.0.0.1", port=41003, pid=os.getpid())
+        facade.engine._store.end_writer_route, facade.engine._store.end_writer_port = route, selected.port
+        facade._registry._conn.execute("DELETE FROM v2_verified_launch_births WHERE session_id=?", (sid,))
+        with closing(sqlite3.connect(facade._registry._db_path, isolation_level=None, timeout=0)) as busy:
+            busy.execute("BEGIN IMMEDIATE")
+            with pytest.raises(TransportUnavailableError, match="launch-birth-unconfirmed"):
+                await asyncio.wait_for(actor._remember_retired_birth(original), 1)
+            with routing.routing_lock(route, deadline=time.monotonic()):
+                assert routing.read_active_endpoint(route, verify_listener=False) == selected
+                assert retained_launch_birth(facade._registry, facade._require_record(sid), original.launch_id) is None
+            busy.rollback()
+        assert await actor._remember_retired_birth(original) == replace(original, remote_port=0)
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_empty_census_cannot_end_unpublished_launch_origin_after_restart(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -4468,6 +4504,31 @@ async def test_absent_startup_reattach_rolls_back_unbound_local_placement(
         assert db.get_worktree_ownership(worktree) is None
         row = db.get_session(sid)
         assert row is not None and row["status"] == "stopped"
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_status_legacy_fallback_checks_each_core_index_only_once(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2.facade_ops import session_for_status
+
+    facade, db = reopen_facade(_FakeTransport())
+    sid, legacy = "legacy-status", object()
+    by_id = Mock(wraps=facade._registry.get)
+    by_acp = Mock(wraps=facade._registry.get_by_acp_session_id)
+    fallback = Mock(return_value=legacy)
+    try:
+        monkeypatch.setattr(facade._registry, "get", by_id)
+        monkeypatch.setattr(facade._registry, "get_by_acp_session_id", by_acp)
+        monkeypatch.setattr(facade.legacy_manager, "get_session", fallback)
+        assert session_for_status(facade, sid) is legacy
+        by_id.assert_called_once_with(sid)
+        by_acp.assert_called_once_with(sid)
+        fallback.assert_called_once_with(sid)
     finally:
         await facade.shutdown_core_v2()
         db.close()

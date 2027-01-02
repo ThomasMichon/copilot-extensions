@@ -723,14 +723,13 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
 
     def launch_fixture(argv: list[str], **_kwargs: Any) -> Candidate:
         candidate = Candidate()
-        if case == "held-exited-previous":
-            incoming_db = Database(path)
-            try:
-                with monkeypatch.context() as native_owner:
-                    native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: candidate.pid)
-                    retirement_store.bind_retirement_store(incoming_db, int(argv[argv.index("--port") + 1]), operations=operations)
-            finally:
-                incoming_db.close()
+        incoming_db = Database(path)
+        try:
+            with monkeypatch.context() as native_owner:
+                native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: candidate.pid)
+                retirement_store.bind_retirement_store(incoming_db, int(argv[argv.index("--port") + 1]), operations=operations)
+        finally:
+            incoming_db.close()
         return candidate
 
     monkeypatch.setattr(core, "_launch_bridge_daemon", launch_fixture)

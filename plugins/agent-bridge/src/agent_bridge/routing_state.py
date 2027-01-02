@@ -299,17 +299,21 @@ def _retirement_publication_refusal(
     enrolled = False
     if previous.pid is not None and previous.process_start_time:
         exited = process_exit.observe_original_exit(previous.pid, previous.process_start_time)
+        try:
+            expected_boundary = storage_boundary(root, database)
+        except (OSError, ValueError):
+            return STORE_UNCONFIRMED
         enrolled = same_retirement_store(database, previous, original_exited=exited)
-        if enrolled and exited:
+        if enrolled and (exited or not held()):
             try:
-                expected_boundary = storage_boundary(root, database)
-                if not recoverable_retirement_state(database) or storage_boundary(root, database) != expected_boundary:
-                    return "Exact retirement state could not be verified"
+                if (
+                    (exited and not recoverable_retirement_state(database))
+                    or storage_boundary(root, database) != expected_boundary
+                ):
+                    return "Exact retirement state could not be verified" if exited else STORE_UNCONFIRMED
                 selection.required_boundary = expected_boundary
             except (OSError, ValueError):
                 return STORE_UNCONFIRMED
-            return None
-        if enrolled and not held():
             return None
     elif (
         boundary is not None and previous.pid is None and previous.process_start_time is None

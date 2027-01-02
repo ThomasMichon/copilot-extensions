@@ -660,6 +660,7 @@ async def test_source_adopts_tcp_relay_only_after_fresh_start_or_predecessor_exi
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, predecessor: bool,
 ) -> None:
     from agent_bridge import app as app_module, runtime_version, source_start
+    from agent_bridge.db import Database
     monkeypatch.setattr(agent_bridge, "__version__", GENERATION)
     monkeypatch.setattr(runtime_version, "__version__", GENERATION)
     monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(tmp_path))
@@ -687,10 +688,11 @@ async def test_source_adopts_tcp_relay_only_after_fresh_start_or_predecessor_exi
         calls.append("relay")
 
     monkeypatch.setattr(app_module, "_retire_previous_daemon", retire)
+    config = _source_config(tmp_path, relay=True)
+    db = Database(config.db_path)
     app = _app(
         uvicorn_server=SimpleNamespace(started=True, should_exit=False),
-        ready=True, shutting_down=False, bound_port=32001,
-        config=_source_config(tmp_path, relay=True),
+        ready=True, shutting_down=False, bound_port=32001, config=config, db=db,
         session_manager=SimpleNamespace(_generation_id="new", reattach_session_hosts=reattach),
         adopt_relay=adopt_relay,
     )
@@ -705,7 +707,10 @@ async def test_source_adopts_tcp_relay_only_after_fresh_start_or_predecessor_exi
             assert calls == ["relay"]
     finally:
         exited.set()
-        await asyncio.wait_for(task, 5)
+        try:
+            await asyncio.wait_for(task, 5)
+        finally:
+            db.close()
     assert calls == (["retire", "relay", "reattach"] if predecessor else ["relay"])
 
 
@@ -715,6 +720,7 @@ async def test_source_retries_host_attachment_after_native_exit_without_stopping
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reattach_error: bool,
 ) -> None:
     from agent_bridge import app as app_module, runtime_version, source_start
+    from agent_bridge.db import Database
     from zdd import routing
 
     monkeypatch.setattr(agent_bridge, "__version__", GENERATION)
@@ -741,15 +747,19 @@ async def test_source_retries_host_attachment_after_native_exit_without_stopping
         app.state.cold_recovery_ready = True
 
     monkeypatch.setattr(app_module, "_retire_previous_daemon", retire)
+    config = _source_config(tmp_path, relay=False)
+    db = Database(config.db_path)
     app = _app(
         uvicorn_server=SimpleNamespace(started=True, should_exit=False),
-        ready=True, shutting_down=False, bound_port=32001,
-        config=_source_config(tmp_path, relay=False),
+        ready=True, shutting_down=False, bound_port=32001, config=config, db=db,
         session_manager=SimpleNamespace(_generation_id="new", reattach_session_hosts=reattach),
     )
     published = asyncio.Event()
     initial = asyncio.create_task(asyncio.sleep(0))
-    await source_start.complete_source_start(app, published, initial)
+    try:
+        await source_start.complete_source_start(app, published, initial)
+    finally:
+        db.close()
     assert calls == ["retire", "reattach"]
     assert published.is_set() and app.state.cold_recovery_ready
     assert not app.state.uvicorn_server.should_exit
@@ -768,8 +778,10 @@ async def test_source_publication_preserves_a_held_predecessor_until_native_exit
 
     from agent_bridge import app as app_module, runtime_version, source_start
     from agent_bridge.core_v2.operations import OperationStore
+    from agent_bridge.core_v2.session_view import SessionRegistryStore
     from agent_bridge.db import Database
     from agent_bridge.db_end_retirement import exact_end_operation_db
+    from test_retirement_store import retain_fixture_deletion
     from zdd import process_exit, routing
 
     monkeypatch.setattr(agent_bridge, "__version__", GENERATION)
@@ -778,7 +790,7 @@ async def test_source_publication_preserves_a_held_predecessor_until_native_exit
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
     (tmp_path / "current-version").write_text(GENERATION, encoding="utf-8")
     native_start = diagnostics.process_start_time
-    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: "101" if pid == 101 else native_start(pid))
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid) if pid in (101, 202) else native_start(pid))
     old = routing.publish_active(
         tmp_path, bind="127.0.0.1", port=32000, pid=101, version="old", process_start_time="101",
     )
@@ -791,9 +803,11 @@ async def test_source_publication_preserves_a_held_predecessor_until_native_exit
         operations: StoreIdentity | None = None
         db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
         if custody == "hold":
-            assert db.retain_worktree_for_exact_end("held")
+            operations = retain_fixture_deletion(db, "held")
         else:
-            with OperationStore(exact_end_operation_db(config.db_path)) as store:
+            operation_db = exact_end_operation_db(config.db_path)
+            SessionRegistryStore(operation_db).close()
+            with OperationStore(operation_db) as store:
                 operations = store.owner_store_identity
                 scope = "session:held"
                 store.acquire(scope=scope, dedup_key="key", kind="end-stop")
@@ -801,6 +815,7 @@ async def test_source_publication_preserves_a_held_predecessor_until_native_exit
                     scope=scope, alternate="unkeyed-end:held", dedup_key="key", owner="incumbent",
                 )
         monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+        monkeypatch.setattr(retirement_store, "operation_owner_identity", lambda _: operations)
         with monkeypatch.context() as native_owner:
             native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: 101)
             retirement_store.bind_retirement_store(db, old.port, operations=operations)
@@ -812,6 +827,9 @@ async def test_source_publication_preserves_a_held_predecessor_until_native_exit
         monkeypatch.setattr(process_exit, "observe_original_exit", proof)
         if ordinary:
             monkeypatch.setattr(source_start, "_check_ordinary_selection", lambda *_: None)
+            with monkeypatch.context() as native_owner:
+                native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: 202)
+                retirement_store.bind_retirement_store(db, 32001, operations=operations)
 
             def publish_ordinary() -> tuple[Endpoint, Endpoint | None]:
                 return source_start._publish_selected_route(
@@ -831,7 +849,7 @@ async def test_source_publication_preserves_a_held_predecessor_until_native_exit
         monkeypatch.setattr(app_module, "_retire_previous_daemon", retirement)
         app = _app(
             uvicorn_server=SimpleNamespace(started=True, should_exit=False),
-            ready=True, shutting_down=False, bound_port=32001, config=config,
+            ready=True, shutting_down=False, bound_port=32001, config=config, db=db,
             session_manager=SimpleNamespace(_generation_id="new"),
         )
         published = asyncio.Event()
@@ -874,6 +892,9 @@ async def test_complete_source_start_serializes_route_publication_with_publicati
         with monkeypatch.context() as native_owner:
             native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: old.pid)
             retirement_store.bind_retirement_store(db, old.port, operations=None)
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: 203)
+            retirement_store.bind_retirement_store(db, 32003, operations=None)
     finally:
         db.close()
 

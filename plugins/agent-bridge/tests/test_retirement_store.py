@@ -59,6 +59,7 @@ async def test_passive_open_store_is_bound_before_readiness(
     from agent_bridge.core_v2.session_view import SessionRegistryStore
     from agent_bridge.db_end_retirement import exact_end_operation_db
     from agent_bridge.models import ServiceConfig
+    from agent_bridge.retirement_store import operation_owner_identity
 
     path = tmp_path / "bridge.db"
     if not core_enabled:
@@ -74,9 +75,10 @@ async def test_passive_open_store_is_bound_before_readiness(
     async with app.router.lifespan_context(app):
         assert app.state.ready is True
         assert app.state.session_manager.core_v2_enabled is core_enabled
-        endpoint = routing.publish_active(tmp_path, bind="127.0.0.1", port=41002, pid=os.getpid())
+        bind_retirement_store(app.state.db, 41001, operations=operation_owner_identity(app.state.session_manager))
+        endpoint = routing.publish_active(tmp_path, bind="127.0.0.1", port=41001, pid=os.getpid())
         successor, previous = RetirementPublicationRouting(routing, tmp_path, path).publish_active_with_previous_guarded(
-            tmp_path, bind="127.0.0.1", port=41003, pid=os.getpid(), demote_existing=True, expected_active=endpoint,
+            tmp_path, bind="127.0.0.1", port=41002, pid=os.getpid(), demote_existing=True, expected_active=endpoint,
         )
         assert previous == endpoint
         assert (routing.read_table(tmp_path, strict=True) or {})["active"] == successor.to_dict()
@@ -243,6 +245,14 @@ def test_publication_refuses_an_empty_replacement_store_without_changing_the_rou
         with pytest.raises(routing.ActivePublicationRefused, match=STORE_UNCONFIRMED):
             publish(incoming)
         assert routing.read_table(tmp_path, strict=True) == table
+        with pytest.raises(routing.ActivePublicationRefused, match="incoming retirement store"):
+            publish(original)
+        assert routing.read_table(tmp_path, strict=True) == table
+        bind_retirement_store(successor_db, 40232, operations=None)
+        with pytest.raises(routing.ActivePublicationRefused, match="incoming retirement store"):
+            publish(original)
+        assert routing.read_table(tmp_path, strict=True) == table
+        bind_retirement_store(incumbent, 40232, operations=None)
         publish(original)
         assert (routing.read_table(tmp_path, strict=True) or {})["active"]["version"] == "new"
     finally:

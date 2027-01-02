@@ -658,9 +658,14 @@ class CoreV2SessionFacade(
                     ws_counts_fin[reserved_ws_key] = rem_ws
             self._active_v2_starts -= 1
 
-    def get_session(self, session_id: str, *, exact: bool = False) -> Any:
+    def get_session(self, session_id: str, *, exact: bool = False, restore_dormant_progress: bool = False) -> Any:
         record = self._resolve_v2_record(session_id, exact=exact)
         if record is not None:
+            if restore_dormant_progress and record.session_id not in self._progress:
+                from .end_startup import dormant_startup_session
+
+                if dormant_startup_session(record):
+                    self._restore_progress_from_events(record.session_id)
             return self._view_from_record(record)
         legacy_get = self._legacy.get_session
         found = (

@@ -23,13 +23,10 @@ _monotonic = time.monotonic
 
 
 def session_for_status(manager: Any, session_id: str) -> Any:
-    from .end_startup import dormant_startup_session
     from .facade import CoreV2SessionFacade
 
-    if isinstance(manager, CoreV2SessionFacade) and (record := manager._resolve_v2_record(session_id)) is not None:
-        if record.session_id not in manager._progress and dormant_startup_session(record):
-            manager._restore_progress_from_events(record.session_id)
-        return manager._view_from_record(record)
+    if isinstance(manager, CoreV2SessionFacade):
+        return manager.get_session(session_id, restore_dormant_progress=True)
     return manager.get_session(session_id)
 
 
