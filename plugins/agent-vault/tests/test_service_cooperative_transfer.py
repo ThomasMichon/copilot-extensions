@@ -73,10 +73,17 @@ class FixtureOwner:
             ):
                 self.recovery_cancelled.set()
         observed = self.snapshot()
-        if self.fail in {"transient_transfer_contradiction", "transient_read_contradiction"} and (
+        if self.fail in {
+            "transient_transfer_contradiction",
+            "transient_read_contradiction",
+            "late_transfer_contradiction",
+            "late_read_contradiction",
+        } and (
             observed.writer == self.incoming.peer and observed.admitted == self.original.writer
         ):
             self.observed = replace(observed, admitted=None)
+            if self.fail in {"late_transfer_contradiction", "late_read_contradiction"}:
+                self.cancelled.set()
         return observed
 
     def authorize(
@@ -107,7 +114,12 @@ class FixtureOwner:
         self.incoming_lease.acquire(expected_file_identity=self.identity)
         admitted = (
             self.original.admitted
-            if self.fail in {"contradictory", "transient_transfer_contradiction"}
+            if self.fail
+            in {
+                "contradictory",
+                "transient_transfer_contradiction",
+                "late_transfer_contradiction",
+            }
             else None
         )
         if self.fail == "unknown_admission":
@@ -135,7 +147,7 @@ class FixtureOwner:
         assert self.incoming_lease.held_file_identity() == self.identity
         assert self.transfer_attempt == attempt_id
         self.trace.append("read-primary")
-        if self.fail == "transient_read_contradiction":
+        if self.fail in {"transient_read_contradiction", "late_read_contradiction"}:
             self.observed = replace(self.observed, admitted=self.original.admitted)
         if self.fail == "foreign_read":
             candidate = replace(candidate, cache_scope=("another", "cache"))
@@ -354,6 +366,8 @@ def native_channel(
         ("contradictory", "unconfirmed", ["transfer"]),
         ("transient_transfer_contradiction", "unconfirmed", ["transfer"]),
         ("transient_read_contradiction", "unconfirmed", ["transfer", "read-primary"]),
+        ("late_transfer_contradiction", "unconfirmed", ["transfer"]),
+        ("late_read_contradiction", "unconfirmed", ["transfer", "read-primary"]),
         ("unknown_admission", "unconfirmed", ["transfer"]),
         ("missing_primary", "aborted", ["transfer", "read-primary", "restore"]),
         ("foreign_read", "aborted", ["transfer", "read-primary", "restore"]),

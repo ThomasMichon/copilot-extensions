@@ -315,14 +315,14 @@ class CooperativeTransfer:
         try:
             attempt_id = uuid.uuid4().hex
             transferred = self._owner.transfer_writer(attempt_id, self._deadline)
-            actual = self._observe(self._deadline)
-            if not self._can_restore(actual):
+            actual = self._observe_transfer()
+            if actual is None:
                 return "unconfirmed"
             if transferred is not True or actual != ready:
                 return "restore"
             read = self._owner.read_primary(successor, attempt_id, self._deadline)
-            actual = self._observe(self._deadline)
-            if not self._can_restore(actual):
+            actual = self._observe_transfer()
+            if actual is None:
                 return "unconfirmed"
             verified = bool(
                 type(read) is PrimaryRead
@@ -336,6 +336,16 @@ class CooperativeTransfer:
             return "ready" if verified else "restore"
         except (OSError, RuntimeError, ValueError):
             return "restore"
+
+    def _observe_transfer(self) -> Observation | None:
+        deadline = self._deadline
+        deadline.remaining()
+        observed = self._owner.observe(deadline)
+        # A late contradiction denies recovery; no late evidence permits progress.
+        if not self._can_restore(observed):
+            return None
+        deadline.remaining()
+        return observed
 
     def _can_restore(self, observed: Observation) -> bool:
         original = self._incumbent
