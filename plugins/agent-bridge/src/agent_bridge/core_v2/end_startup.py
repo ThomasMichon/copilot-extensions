@@ -351,6 +351,8 @@ def reconcile_startup_receipts_locked(
     is_current: Callable[[], bool],
 ) -> bool:
     """Reconcile the initial receipt debt while reattach and the local turn lock are held."""
+    from .turn_outcomes import retained_turn_status
+
     sid = record.session_id
     debt: dict[str, tuple[float, str, str | None]] = facade.__dict__.get("_startup_receipt_debt", {})
     if facade._closed or not is_current() or facade._end_assignment_held(sid):
@@ -359,11 +361,18 @@ def reconcile_startup_receipts_locked(
         return True
     if restore_progress:
         facade._restore_progress_from_events(sid)
-    for turn in facade._registry.list_turns_by_status(sid, "dispatched"):
-        facade._registry.update_turn_status(sid, int(turn["turn_index"]), "unknown_interrupted")
-        facade._event_log_for(sid).append("turn_recovery_unknown", {
-            "turn_index": int(turn["turn_index"]), "dedup_key": turn.get("dedup_key"),
-        })
+    db = facade._legacy_db()
+    for previous_status in ("dispatched", "admitted"):
+        for turn in facade._registry.list_turns_by_status(sid, previous_status):
+            recovered = retained_turn_status(db, record, turn) if db is not None else None
+            index = int(turn["turn_index"])
+            if recovered is not None:
+                facade._registry.update_turn_status(sid, index, recovered)
+            elif previous_status == "dispatched":
+                facade._registry.update_turn_status(sid, index, "unknown_interrupted")
+                facade._event_log_for(sid).append("turn_recovery_unknown", {
+                    "turn_index": index, "dedup_key": turn.get("dedup_key"),
+                })
     facade._reconcile_pending_receipt_turns(sid, schedule_drain=False)
     debt.pop(sid, None)
     return True

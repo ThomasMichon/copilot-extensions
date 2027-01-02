@@ -228,6 +228,17 @@ CREATE TABLE IF NOT EXISTS turns (
 CREATE INDEX IF NOT EXISTS idx_turns_session_completed
     ON turns(session_id, completed_at DESC, turn_index DESC);
 
+CREATE TABLE IF NOT EXISTS core_v2_turn_outcomes (
+    session_id TEXT NOT NULL,
+    turn_index INTEGER NOT NULL,
+    session_created_at REAL NOT NULL,
+    venue_id TEXT NOT NULL,
+    turn_created_at REAL NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('completed','failed','interrupted')),
+    PRIMARY KEY (session_id, turn_index),
+    FOREIGN KEY (session_id, turn_index) REFERENCES turns(session_id, turn_index) ON DELETE CASCADE ON UPDATE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS events (
     session_id TEXT NOT NULL,
     event_id INTEGER NOT NULL,

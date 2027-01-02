@@ -243,6 +243,7 @@ class _FacadeNativeCompatMixin:
                 if saved_pre is not None:
                     return saved_pre
                 require_not_retiring()
+                facade._require_turn_writer_available()
                 require_unsettled(db, request)
                 if facade._closed or facade._is_draining():
                     raise DaemonDrainingError("turn")
@@ -265,6 +266,7 @@ class _FacadeNativeCompatMixin:
                         if saved_pre2 is not None:
                             return saved_pre2
                         require_not_retiring()
+                        facade._require_turn_writer_available()
                         require_unsettled(db, request)
                         if facade._closed or facade._is_draining():
                             raise DaemonDrainingError("turn")
@@ -289,10 +291,11 @@ class _FacadeNativeCompatMixin:
                     raise ValueError("expected_native_mismatch")
                 saved = stored_receipt(db, sid, request)
                 if saved is not None:
-                    if not retiring():
+                    if not retiring() and not facade._registry.turn_retirement_gate.locked():
                         facade._reconcile_pending_receipt_turns(sid)
                     return saved
                 require_not_retiring()
+                facade._require_turn_writer_available()
                 facade._reconcile_pending_receipt_turns(sid)
                 require_unsettled(db, request)
                 if facade._closed or facade._is_draining():
@@ -329,6 +332,7 @@ class _FacadeNativeCompatMixin:
                 if facade._turn_generations.get(sid, 0) != gen_before:
                     raise ValueError("turn_interrupted_during_recovery")
                 require_not_retiring()
+                facade._require_turn_writer_available()
 
                 # Reserve a non-executable pending_receipt turn -> commit durable receipt ->
                 # promote to admitted only after receipt commit succeeds.

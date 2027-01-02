@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import sqlite3
 import time
 from typing import TYPE_CHECKING, Any, cast
 
@@ -883,6 +884,7 @@ class _FacadeOpsMixin:
         facade._closed = True
         errors: list[BaseException] = []
         from agent_bridge.queued_resume import cancel_all_queued_resumes
+        from .end_retirement import registry_nowait
         from .end_startup import drain_startup_end_workers
 
         await cancel_all_queued_resumes(facade._legacy)
@@ -904,7 +906,13 @@ class _FacadeOpsMixin:
             flush_task.cancel()
             await asyncio.gather(flush_task, return_exceptions=True)
         facade._meta_flush_task = None
-        facade._flush_meta_patches_sync()
+        batch = facade._detach_meta_patches()
+        if batch:
+            def flush_projection() -> None:
+                with contextlib.suppress(sqlite3.Error), registry_nowait(facade._registry):
+                    facade._write_meta_batch_sync(batch)
+
+            await asyncio.to_thread(flush_projection)
         try:
             await facade._engine.shutdown()
         except Exception as exc:

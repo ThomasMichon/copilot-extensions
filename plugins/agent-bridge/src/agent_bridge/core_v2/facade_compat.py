@@ -627,7 +627,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             while True:
                 if facade._closed or facade._is_draining():
                     return
-                if sid in facade._handoffs_in_progress:
+                if sid in facade._handoffs_in_progress or facade._registry.turn_retirement_gate.locked():
                     next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)
                     facade._schedule_managed_message_drain(sid, delay=next_delay)
                     return

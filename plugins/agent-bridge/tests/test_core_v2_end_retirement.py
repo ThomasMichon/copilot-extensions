@@ -1035,6 +1035,7 @@ async def test_session_route_remains_responsive_during_an_unrelated_terminal_upd
 
     from agent_bridge import elevated
     from agent_bridge.core_v2 import end_retirement
+    from agent_bridge.core_v2.operations import OperationConflictError
     from agent_bridge.routes import sessions
 
     facade, db = reopen_facade(_FakeTransport())
@@ -1080,7 +1081,8 @@ async def test_session_route_remains_responsive_during_an_unrelated_terminal_upd
         app = FastAPI()
         app.state.session_manager = facade
         app.include_router(sessions.router)
-        index = await facade.submit_prompt(sid, "finish under writer contention")
+        prompt = "finish under writer contention"
+        index = await facade.submit_prompt(sid, prompt, dedup_key="terminal-write")
         turning = facade._turn_tasks[sid]
         await asyncio.wait_for(running.wait(), 2)
 
@@ -1095,9 +1097,16 @@ async def test_session_route_remains_responsive_during_an_unrelated_terminal_upd
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as api:
             tick = loop.call_later(.01, timer.set)
             try:
-                listing = await asyncio.wait_for(api.get("/api/v1/sessions"), 1)
+                listing, newcomer = await asyncio.wait_for(asyncio.gather(
+                    api.get("/api/v1/sessions"),
+                    api.post(f"/api/v1/sessions/{other}/turns", json={"prompt": "new prompt"}),
+                ), 1)
                 listing.raise_for_status()
                 assert other in {item["session_id"] for item in listing.json()["sessions"]}
+                assert newcomer.status_code == 409 and "registry_write_pending" in newcomer.json()["detail"]
+                assert await facade.submit_prompt(sid, prompt, dedup_key="terminal-write") == index
+                with pytest.raises(OperationConflictError):
+                    await facade.submit_prompt(sid, "different prompt", dedup_key="terminal-write")
                 await asyncio.wait_for(timer.wait(), 1)
                 assert loop.time() - started < 1 and not turning.done()
                 assert facade._registry.list_turns_by_status(sid, "dispatched")
@@ -1114,6 +1123,73 @@ async def test_session_route_remains_responsive_during_an_unrelated_terminal_upd
             await asyncio.gather(turning, return_exceptions=True)
         await facade.shutdown_core_v2()
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_busy_terminal_outcome_survives_shutdown_and_reconciles_on_startup(
+    reopen_facade: Callable[..., tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2.end_startup import mark_startup_receipt_debt, reconcile_startup_receipts
+    from agent_bridge.core_v2.turn_outcomes import retained_turn_status
+
+    transport = _FakeTransport()
+    before, legacy = reopen_facade(transport, shared_core=True)
+    sid = "turn-outcome-at-shutdown"
+    running, complete = asyncio.Event(), asyncio.Event()
+    turning: asyncio.Task[dict[str, Any]] | None = None
+
+    async def delayed_turn(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        running.set()
+        await complete.wait()
+        return {"stop_reason": "end_turn", "text": "durable output across restart"}
+
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        actor = before.engine.get_actor(sid)
+        assert actor is not None and actor.driver is not None
+        monkeypatch.setattr(actor.driver, "run_turn", delayed_turn)
+        index = await before.submit_prompt(sid, "finish before shutdown")
+        turning = before._turn_tasks[sid]
+        await asyncio.wait_for(running.wait(), 2)
+        turn, = before._registry.list_turns_by_status(sid, "dispatched")
+        record = before._require_record(sid)
+        with closing(sqlite3.connect(before._registry._db_path, isolation_level=None, timeout=0)) as busy:
+            busy.execute("BEGIN IMMEDIATE")
+            complete.set()
+
+            async def retained() -> None:
+                while retained_turn_status(legacy, record, turn) is None:
+                    await asyncio.sleep(.01)
+
+            await asyncio.wait_for(retained(), 2)
+            assert retained_turn_status(legacy, replace(record, created_at=record.created_at - 1), turn) is None
+            assert not turning.done() and before._registry.list_turns_by_status(sid, "dispatched")
+            before._pending_meta_patches[sid] = {"last_output_at": time.time()}
+            await asyncio.wait_for(before.shutdown_core_v2(), 2)
+            assert turning.cancelled()
+            busy.rollback()
+    finally:
+        complete.set()
+        if not before._closed:
+            await before.shutdown_core_v2()
+        legacy.close()
+
+    after, legacy = reopen_facade(transport, shared_core=True)
+    try:
+        record = after._require_record(sid)
+        mark_startup_receipt_debt(after, [record])
+        assert await reconcile_startup_receipts(
+            after, record, timeout=1, restore_progress=False, is_current=lambda: True,
+        )
+        finished, = after._registry.list_turns_by_status(sid, "completed")
+        assert finished["turn_index"] == index
+        assert not after._registry.list_turns_by_status(sid, "unknown_interrupted")
+        assert (legacy.get_turn(sid, index) or {})["response_text"] == "durable output across restart"
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        legacy.close()
 
 
 @pytest.mark.asyncio
