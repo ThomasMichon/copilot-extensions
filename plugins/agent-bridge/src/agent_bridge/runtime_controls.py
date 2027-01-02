@@ -177,9 +177,9 @@ class RuntimeControls:
 
         from .retirement_store import conditional_retirement_admission, operation_owner_identity
 
-        self.continuity_root()
+        root = self.continuity_root()
         operations = operation_owner_identity(self._app.state.session_manager)
-        return partial(conditional_retirement_admission, self._database, operations=operations)
+        return partial(conditional_retirement_admission, self._database, operations=operations, root=root)
 
     def execute(
         self, channel: GuardedChannel, request: dict[str, object],

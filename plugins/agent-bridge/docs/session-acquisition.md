@@ -568,6 +568,9 @@ verifying the original store boundary and its durable state. An attempted stop
 is reconciled from that evidence without sending another stop. If the store
 cannot be verified, publication remains blocked rather than treating an empty
 replacement store as evidence that no hold exists.
+A conditional cutover must also verify that the successor opened the
+captured stores before publishing its route. Shutdown retains the binding
+as evidence, not as a dialable fallback.
 Startup records an unconfirmed dispatched turn as unknown rather than
 replaying it. A diagnostic summary does not append to the retained event
 journal or hold route publication.

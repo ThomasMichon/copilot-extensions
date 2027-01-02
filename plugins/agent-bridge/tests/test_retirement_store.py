@@ -152,19 +152,20 @@ async def test_core_enable_restart_after_enrolled_legacy_writer(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("case", ["bound", "held", "missing", "foreign", "predecessor-only"])
 async def test_conditional_restart_uses_captured_store_not_caller_config(
-    captured: CapturedFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], held: bool,
+    captured: CapturedFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
 ) -> None:
     import argparse
     import json
     import time
+    from contextlib import closing, nullcontext
     from dataclasses import replace
     from types import SimpleNamespace
 
     from agent_bridge import retirement_store, service_process_cli
     from agent_bridge.runtime_controls import RuntimeControls
-    from zdd import diagnostics
+    from zdd import diagnostics, storage_binding
     from zdd.conditional import ConditionalCutover, RuntimeAttestation, RuntimeSnapshot
 
     app, origins = configure(captured, monkeypatch)
@@ -178,7 +179,7 @@ async def test_conditional_restart_uses_captured_store_not_caller_config(
         old = replace(controls.endpoint(), generation=1)
         publish_fixture(origins.config_root, old)
         bind_retirement_store(db, old.port, operations=None)
-        if held:
+        if case == "held":
             db.create_session("held", "held", None, str(origins.config_root), "local", "stopped", time.time())
             assert db.retain_worktree_for_exact_end("held")
         calls: list[str] = []
@@ -191,11 +192,24 @@ async def test_conditional_restart_uses_captured_store_not_caller_config(
             calls.append("drain")
             return {"drained": True, "clean": True, "forced": False}
 
+        def spawn(port: int) -> Any:
+            if case in ("bound", "held", "foreign"):
+                store = (
+                    closing(Database(origins.config_root / "other.db")) if case == "foreign" else nullcontext(db)
+                )
+                with store as incoming, monkeypatch.context() as native_owner:
+                    native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: pid + 1)
+                    bind_retirement_store(incoming, port, operations=None)
+            return SimpleNamespace(pid=pid + 1, poll=lambda: None)
+
+        admission = controls.capture_retirement_admission()
+        if case == "predecessor-only":
+            admission = lambda _: nullcontext(lambda: None)
         monkeypatch.setattr(diagnostics, "terminate_pid_if_identity", terminate_candidate)
         monkeypatch.setattr("agent_bridge.config.load_config", lambda: pytest.fail("ambient config"))
         snapshot = RuntimeSnapshot(
             "fixture",
-            spawn_passive=lambda _: SimpleNamespace(pid=pid + 1, poll=lambda: None),
+            spawn_passive=spawn,
             attest=lambda endpoint: RuntimeAttestation(
                 endpoint.pid, endpoint.process_start_time, endpoint.version, "fixture", True,
             ),
@@ -205,7 +219,7 @@ async def test_conditional_restart_uses_captured_store_not_caller_config(
             drain_predecessor=drain,
             undrain_predecessor=lambda _: None,
             adopt_successor=lambda _: {"adopted": True},
-            publication_admission=controls.capture_retirement_admission(),
+            publication_admission=admission,
         )
         request = ConditionalCutover(old, selected_is_newer=lambda *_: True, capture_runtime=lambda _: snapshot)
         args = argparse.Namespace(
@@ -213,13 +227,32 @@ async def test_conditional_restart_uses_captured_store_not_caller_config(
         )
         with pytest.raises(SystemExit) as exc:
             service_process_cli._cmd_service(args, conditional=request, routing_dir=origins.config_root)
-        assert exc.value.code == int(held)
+        succeeded = case == "bound"
+        assert exc.value.code == (0 if succeeded else 1)
         outcome = json.loads(capsys.readouterr().out)
-        assert outcome["ok"] is not held
-        if held:
-            assert "Exact retirement keeps the current predecessor active" in outcome["error"]
-        assert ((routing.read_table(origins.config_root) or {})["active"] == old.to_dict()) is held
-        assert calls == ([] if held else ["drain", "retire"])
+        assert outcome["ok"] is succeeded
+        table = routing.read_table(origins.config_root, strict=True)
+        assert table is not None
+        if succeeded:
+            selected = table["active"]
+            boundary = retirement_store.storage_boundary(origins.config_root, db.db_path)
+            assert selected["pid"] == pid + 1
+            assert storage_binding.storage_boundary(table, selected) == boundary
+            assert routing.clear_if_owner(origins.config_root, pid + 1)
+            retired = routing.read_table(origins.config_root, strict=True)
+            assert retired is not None and "active" not in retired and "previous" not in retired
+            assert storage_binding.predecessor_evidence(retired) == selected
+            assert storage_binding.storage_boundary(retired, selected) == boundary
+            assert routing.read_active_endpoint(origins.config_root, verify_listener=False) is None
+        else:
+            assert {
+                "held": "Exact retirement keeps the current predecessor active",
+                "missing": "incoming retirement store could not be verified",
+                "foreign": "incoming retirement store could not be verified",
+                "predecessor-only": "captured successor storage attestation unavailable",
+            }[case] in outcome["error"]
+            assert table["active"] == old.to_dict()
+        assert calls == (["drain", "retire"] if succeeded else [])
 
 
 def test_publication_refuses_an_empty_replacement_store_without_changing_the_route(
@@ -637,15 +670,44 @@ def test_conditional_check_revisits_retirement_at_publication_under_the_writer_s
     try:
         old = routing.publish_active(tmp_path, bind="127.0.0.1", port=40231, pid=os.getpid(), version="old")
         bind_retirement_store(db, old.port, operations=None)
-        with conditional_retirement_admission(db, old, operations=None) as refuse:
+        with conditional_retirement_admission(db, old, operations=None, root=tmp_path) as refuse:
             with closing(sqlite3.connect(path, timeout=0)) as writer:
                 with pytest.raises(sqlite3.OperationalError, match="locked"):
                     writer.execute("BEGIN IMMEDIATE")
             assert refuse() is None
         db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
         assert db.retain_worktree_for_exact_end("held")
-        with conditional_retirement_admission(db, old, operations=None) as refuse:
+        with conditional_retirement_admission(db, old, operations=None, root=tmp_path) as refuse:
             assert refuse() == "Exact retirement keeps the current predecessor active"
+    finally:
+        db.close()
+
+
+def test_conditional_attestation_requires_the_successors_opened_core_store(tmp_path: Path) -> None:
+    from agent_bridge.core_v2.operations import OperationStore
+    from agent_bridge.core_v2.session_view import SessionRegistryStore
+    from agent_bridge.db_end_retirement import exact_end_operation_db
+
+    path = tmp_path / "bridge.db"
+    db = Database(path)
+    try:
+        successor = routing.publish_active(tmp_path, bind="127.0.0.1", port=40232, pid=os.getpid(), version="new")
+        bind_retirement_store(db, successor.port, operations=None)
+        core_path = exact_end_operation_db(path)
+        registry = SessionRegistryStore(core_path)
+        try:
+            with OperationStore(core_path) as store:
+                operations = store.owner_store_identity
+                assert operations is not None and registry.owner_store_identity == operations
+                predecessor = routing.publish_active(tmp_path, bind="127.0.0.1", port=40231, pid=os.getpid(), version="old")
+                bind_retirement_store(db, predecessor.port, operations=operations)
+                assert same_retirement_store(path, successor)
+                with conditional_retirement_admission(db, predecessor, operations=operations, root=tmp_path) as admission:
+                    assert admission() is None
+                    with pytest.raises(routing.ActivePublicationRefused, match="incoming retirement store"):
+                        admission.attest_storage(successor)
+        finally:
+            registry.close()
     finally:
         db.close()
 

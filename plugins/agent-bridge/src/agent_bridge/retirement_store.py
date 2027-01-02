@@ -6,7 +6,7 @@ import os
 import hashlib
 import sqlite3
 import stat
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,6 +18,7 @@ from .core_v2.store_identity import StoreIdentity, observe_store
 from .db_end_retirement import core_retirement_present, exact_end_operation_db
 
 if TYPE_CHECKING:
+    from zdd.conditional import BoundPublicationAdmission
     from zdd.routing import Endpoint
 
     from .db import Database
@@ -52,11 +53,13 @@ def storage_boundary(root: Path, database: Path) -> str:
     return hashlib.sha256(os.fsencode(repr(state))).hexdigest()
 
 
-def attest_selected_storage(root: Path, database: Path, endpoint: Endpoint) -> str | None:
+def attest_selected_storage(
+    root: Path, database: Path, endpoint: Endpoint, *, exact_operations: bool = False,
+) -> str | None:
     """Commit a storage boundary with selection only when the incoming stores were opened."""
     try:
         boundary = storage_boundary(root, database)
-        if same_retirement_store(database, endpoint) and storage_boundary(root, database) == boundary:
+        if same_retirement_store(database, endpoint, exact_operations=exact_operations) and storage_boundary(root, database) == boundary:
             return boundary
     except (OSError, RuntimeError, sqlite3.Error, ValueError):
         pass
@@ -128,7 +131,9 @@ def bind_retirement_store(db: Database, port: int, *, operations: StoreIdentity 
         )
 
 
-def same_retirement_store(path: Path, owner: Endpoint, *, original_exited: bool = False) -> bool:
+def same_retirement_store(
+    path: Path, owner: Endpoint, *, original_exited: bool = False, exact_operations: bool = False,
+) -> bool:
     """Verify every store the predecessor opened before relying on its custody."""
     pid, start = owner.pid, owner.process_start_time
     if not pid or not start or (not original_exited and diagnostics.process_start_time(pid) != start):
@@ -146,7 +151,7 @@ def same_retirement_store(path: Path, owner: Endpoint, *, original_exited: bool 
         if row is None or row[:2] != (name, repr(legacy)):
             return False
         if row[2] != repr(operations) and (
-            row[2] != repr(None) or core_retirement_present(exact_end_operation_db(path), timeout=.05)
+            exact_operations or row[2] != repr(None) or core_retirement_present(exact_end_operation_db(path), timeout=.05)
         ):
             return False
         return (
@@ -160,10 +165,11 @@ def same_retirement_store(path: Path, owner: Endpoint, *, original_exited: bool 
 
 @contextmanager
 def conditional_retirement_admission(
-    db: Database, predecessor: Endpoint, *, operations: StoreIdentity | None,
-) -> Iterator[Callable[[], str | None]]:
+    db: Database, predecessor: Endpoint, *, operations: StoreIdentity | None, root: Path,
+) -> Iterator[BoundPublicationAdmission]:
     """Capture only the serving database; hold its writer slot through publication."""
     from zdd import routing
+    from zdd.conditional import BoundPublicationAdmission
 
     from .db_end_retirement import source_retirement_admission
 
@@ -171,19 +177,31 @@ def conditional_retirement_admission(
     if opened is None:
         raise routing.ActivePublicationRefused(STORE_UNCONFIRMED)
     path, original = opened
+    boundary: str | None = None
     try:
         with source_retirement_admission(path) as held:
             def refuse() -> str | None:
+                nonlocal boundary
+                boundary = None
+                expected_boundary = storage_boundary(root, path)
                 if _file_id(path) != original or not same_retirement_store(path, predecessor):
                     return STORE_UNCONFIRMED
                 try:
                     observed = observe_store(exact_end_operation_db(path))
                 except FileNotFoundError:
                     observed = None
-                if observed != operations:
+                if observed != operations or storage_boundary(root, path) != expected_boundary:
                     return STORE_UNCONFIRMED
-                return "Exact retirement keeps the current predecessor active" if held() else None
+                if held():
+                    return "Exact retirement keeps the current predecessor active"
+                boundary = expected_boundary
+                return None
 
-            yield refuse
+            def attest(successor: Endpoint) -> str:
+                if boundary is None or attest_selected_storage(root, path, successor, exact_operations=True) != boundary:
+                    raise routing.ActivePublicationRefused("incoming retirement store could not be verified")
+                return boundary
+
+            yield BoundPublicationAdmission(root.resolve(), refuse, attest)
     except (OSError, sqlite3.Error, ValueError):
         raise routing.ActivePublicationRefused(STORE_UNCONFIRMED) from None

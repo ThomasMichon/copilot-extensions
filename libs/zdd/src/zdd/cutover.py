@@ -608,12 +608,14 @@ class CutoverOrchestrator:
                     elif self.expected_old is not None or self.self_retirement:
                         conditional_kwargs["process_start_time"] = new_process_start_time
                     with conditional.publication_admission() if conditional else nullcontext(None) as check:
+                        conditional_kwargs.update(
+                            conditional.publication_kwargs(check) if conditional else {"refuse_current": self.refuse_old},
+                        )
                         publication = self.routing.publish_active_with_previous_guarded(
                             self.config_dir, bind=self.bind, port=new_port,
                             pid=new_pid if self.expected_old is not None else getattr(handle, "pid", None),
                             version=self.version,
                             demote_existing=True, expected_active=old_for_cas,
-                            refuse_current=conditional.publication_refusal(check) if conditional else self.refuse_old,
                             **conditional_kwargs,
                         )
                     if conditional:
