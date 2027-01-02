@@ -22,7 +22,7 @@ from .transports import HostRegistration, TransportUnavailableError
 from .transports import select_registration
 
 if TYPE_CHECKING:
-    from agent_bridge.session_host.far_side_client import StopDispatch
+    from agent_bridge.session_host.far_side_client import StopDispatch, StopFrameDispatch
 
     from .actor import SessionActor
 
@@ -352,7 +352,7 @@ class _SessionActorLifecycleMixin:
 
                     async def prepare_dispatch(
                         preauth_deadline: float | None = None,
-                    ) -> Callable[[], None] | None:
+                    ) -> StopFrameDispatch | None:
                         nonlocal wire_attempted
 
                         def check_dispatch() -> None:
@@ -370,11 +370,14 @@ class _SessionActorLifecycleMixin:
                             if recorded is not True:
                                 raise _EndStopUnconfirmed("session-end-witness-unconfirmed")
 
-                        def before_prove() -> None:
+                        def before_prove(write: Callable[[], None] | None = None) -> None:
                             nonlocal wire_attempted
-                            check_dispatch()
-                            wire_attempted = True
-                            begin_dispatch()
+                            with coordinator._store.end_writer_admission():
+                                check_dispatch()
+                                wire_attempted = True
+                                begin_dispatch()
+                                if write is not None:
+                                    write()
 
                         if preauth_deadline is not None:
                             return before_prove

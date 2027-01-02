@@ -84,7 +84,7 @@ def exact_end_writer_admission(root: Path | None, *, expected_port: int | None =
     from zdd import diagnostics, routing
     from .core_v2.transports import TransportUnavailableError
 
-    with routing.routing_lock(root, deadline=time.monotonic() + 1.0):
+    with routing.routing_lock(root, deadline=time.monotonic()):
         table = routing.read_table(root, strict=True) or {}
         raw = table.get("active")
         endpoint = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None

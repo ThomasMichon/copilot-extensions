@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -121,6 +122,72 @@ def test_acquire_complete_and_idempotent_replay(tmp_path: Path) -> None:
         assert replay.record.result == {"turn_id": "t-42"}
 
 
+def test_waiting_for_sqlite_never_owns_the_publication_lock(tmp_path: Path) -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    from zdd import routing
+
+    path = tmp_path / "core_v2.db"
+    scope, key = "session:fixture", "stop-key"
+    entered = threading.Event()
+    with OperationStore(path) as old, closing(sqlite3.connect(path, isolation_level=None)) as unrelated:
+        old.end_writer_route, old.end_writer_port = tmp_path, 41001
+        routing.publish_active(tmp_path, bind="127.0.0.1", port=41001, pid=os.getpid())
+        old.acquire(scope=scope, dedup_key=key, kind="end-stop")
+        assert old.reserve_end_preparation(scope=scope, alternate="unkeyed-end:fixture", dedup_key=key, owner="old")
+        old._conn.set_trace_callback(lambda sql: entered.set() if sql == "BEGIN IMMEDIATE" else None)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            unrelated.execute("BEGIN IMMEDIATE")
+            try:
+                pending = pool.submit(
+                    old.set_end_stop_attempted, scope=scope, dedup_key=key,
+                    registration={"launch_id": "original"}, owner="old",
+                )
+                assert entered.wait(1)
+                endpoint, _ = routing.publish_active_with_previous_guarded(
+                    tmp_path, bind="127.0.0.1", port=41002, pid=os.getpid(), require_expected_active=False,
+                    lock_deadline=time.monotonic(),
+                )
+                assert endpoint.port == 41002
+            finally:
+                unrelated.rollback()
+            with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
+                pending.result(timeout=2)
+        receipt = old.get(scope=scope, dedup_key=key)
+        assert receipt is not None and receipt.result is not None and "attempted" not in receipt.result
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux PID namespace replacement")
+def test_reattach_kernel_lease_supersedes_stale_namespace_without_clearing_live_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import stop_forward_custody
+    from agent_bridge.core_v2.reattach_lease import lease_identity, reattach_lease
+
+    scope, alternate = "session:fixture", "unkeyed-end:fixture"
+    path = tmp_path / "core_v2.db"
+    monkeypatch.setattr(stop_forward_custody, "reattach_owner_absent", lambda _: False)
+    with OperationStore(path) as prior, OperationStore(path) as next_writer:
+        lease = reattach_lease(path, prior.owner_store_identity, scope)
+        assert lease is not None
+        next_writer.acquire(scope=scope, dedup_key="next", kind="end-stop")
+        with lease:
+            assert prior.reserve_reattach_admission(
+                scope=scope, alternate=alternate, owner="old-namespace",
+                birth={"pidns": "pid:[1]", "lease": lease_identity(lease)},
+            )
+            assert not next_writer.reserve_end_preparation(
+                scope=scope, alternate=alternate, dedup_key="next", owner="successor",
+            )
+        assert next_writer.reserve_end_preparation(
+            scope=scope, alternate=alternate, dedup_key="next", owner="successor",
+        )
+        assert next_writer.read_reattach_admission(scope) is None
+
+
 def test_payload_or_kind_conflict_raises(tmp_path: Path) -> None:
     db_path = tmp_path / "ops.db"
     with OperationStore(db_path) as store:
@@ -144,8 +211,9 @@ def test_end_attempt_witness_syncs_before_returning_and_restores_prior_mode(tmp_
         store._conn.set_trace_callback(statements.append)
         store.set_end_stop_attempted(scope=scope, dedup_key=key, registration={"host_pid": 1234})
         assert statements[1] == "PRAGMA synchronous=FULL"
-        assert "UPDATE v2_operations" in statements[2]
-        assert statements[3] == "PRAGMA synchronous=1"
+        assert statements[2] == "BEGIN IMMEDIATE"
+        assert "UPDATE v2_operations" in statements[3]
+        assert statements[4:] == ["COMMIT", "PRAGMA synchronous=1"]
         assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 1
         receipt = store.get(scope=scope, dedup_key=key)
         assert receipt is not None and receipt.status is OperationStatus.PENDING

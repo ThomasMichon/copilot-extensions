@@ -17,7 +17,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -206,8 +206,7 @@ class OperationStore:
         digest = payload_hash(payload)
         ts = time.time() if now is None else float(now)
 
-        with (self.end_writer_admission() if kind == "end-stop" else nullcontext()), self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+        with self._end_transaction(require_writer=kind == "end-stop", full_sync=False):
             try:
                 if kind == "stop" and self._conn.execute(
                     "SELECT 1 FROM v2_operations WHERE scope=? AND dedup_key=? AND kind='end-target'",
@@ -297,8 +296,7 @@ class OperationStore:
         operation_scope = scope.removeprefix("end-target:")
         if not operation_scope or operation_scope == scope:
             raise ValueError("End binding requires an end-target scope")
-        with self.end_writer_admission(), self._full_sync_end_write():
-            self._conn.execute("BEGIN IMMEDIATE")
+        with self._end_transaction(require_writer=True):
             try:
                 previous = self._conn.execute(
                     "SELECT kind FROM v2_operations WHERE scope=? AND dedup_key=?", (operation_scope, dedup_key),
@@ -362,8 +360,41 @@ class OperationStore:
 
         return exact_end_writer_admission(self.end_writer_route, expected_port=self.end_writer_port)
 
-    def _write_end_result(self, sql: str, args: tuple[Any, ...], *, require_writer: bool = False) -> bool:
-        with (self.end_writer_admission() if require_writer else nullcontext()), self._full_sync_end_write():
+    @contextmanager
+    def _end_transaction(self, *, require_writer: bool, full_sync: bool = True) -> Iterator[None]:
+        with (self._full_sync_end_write() if full_sync else self._lock), ExitStack() as guard:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if require_writer:
+                    guard.enter_context(self.end_writer_admission())
+                yield
+                if self._conn.in_transaction:
+                    self._conn.commit()
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+
+    def _write_end_result(
+        self, sql: str, args: tuple[Any, ...], *, require_writer: bool = False, route_guard_held: bool = False,
+    ) -> bool:
+        if require_writer:
+            with self._end_transaction(require_writer=True):
+                return self._conn.execute(sql, args).rowcount == 1
+        if route_guard_held:
+            if not self._lock.acquire(blocking=False):
+                raise sqlite3.OperationalError("retirement store is busy")
+            try:
+                timeout = int(self._conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                self._conn.execute("PRAGMA busy_timeout=0")
+                try:
+                    with self._full_sync_end_write():
+                        return self._conn.execute(sql, args).rowcount == 1
+                finally:
+                    self._conn.execute(f"PRAGMA busy_timeout={timeout}")
+            finally:
+                self._lock.release()
+        with self._full_sync_end_write():
             return self._conn.execute(sql, args).rowcount == 1
 
     def reserve_end_preparation(
@@ -371,16 +402,6 @@ class OperationStore:
         birth: dict[str, object] | None = None, absence_only: bool = False,
     ) -> bool:
         """One process and key own exact-stop preparation for a session."""
-        with self.end_writer_admission():
-            return self._reserve_end_preparation(
-                scope=scope, alternate=alternate, dedup_key=dedup_key, owner=owner, birth=birth,
-                absence_only=absence_only,
-            )
-
-    def _reserve_end_preparation(
-        self, *, scope: str, alternate: str, dedup_key: str, owner: str, birth: dict[str, object] | None,
-        absence_only: bool,
-    ) -> bool:
         for candidate in (scope, alternate):
             if not self._settle_old_reattach(candidate):
                 return False
@@ -400,6 +421,7 @@ class OperationStore:
                 }), time.time(),
                 scope, dedup_key, scope, alternate, scope, alternate,
             ),
+            require_writer=True,
         )
 
     def read_reattach_admission(self, scope: str) -> tuple[str, object] | None:
@@ -412,7 +434,7 @@ class OperationStore:
     def reserve_reattach_admission(
         self, *, scope: str, alternate: str, owner: str, birth: dict[str, object],
     ) -> bool:
-        if not self._settle_old_reattach(scope):
+        if not self._settle_old_reattach(scope, held_lease=birth.get("lease")):
             return False
         return self._write_end_result(
             "INSERT OR IGNORE INTO v2_reattach_admission (scope,owner,birth_json) SELECT ?,?,? "
@@ -427,7 +449,8 @@ class OperationStore:
             self._finished_reattach.setdefault(scope, set()).add(owner)
             return self._clear_reattach_admission(scope=scope, owner=owner)
 
-    def _settle_old_reattach(self, scope: str) -> bool:
+    def _settle_old_reattach(self, scope: str, *, held_lease: object = None) -> bool:
+        from .reattach_lease import reattach_lease_finished
         from .stop_forward_custody import reattach_owner_absent
 
         with self._lock:
@@ -441,8 +464,14 @@ class OperationStore:
                 finished.intersection_update((owner,))
                 if not finished:
                     self._finished_reattach.pop(scope)
-            if not finished and not reattach_owner_absent(birth):
-                return False
+            if not finished:
+                if isinstance(birth, dict) and (recorded := birth.get("lease")) is not None:
+                    if recorded != held_lease and not reattach_lease_finished(
+                        self._db_path, self.owner_store_identity, scope, recorded,
+                    ):
+                        return False
+                elif not reattach_owner_absent(birth):
+                    return False
             return self._clear_reattach_admission(scope=scope, owner=owner)
 
     def _clear_reattach_admission(self, *, scope: str, owner: str) -> bool:
@@ -471,7 +500,7 @@ class OperationStore:
 
     def transfer_unsent_end_preparation(
         self, *, scope: str, dedup_key: str, owner: str, replacement: str, expected: dict[str, Any],
-        birth: dict[str, object] | None = None,
+        birth: dict[str, object] | None = None, route_guard_held: bool = False,
     ) -> bool:
         """Transfer after absence is verified, keeping that proof across recovery owners."""
         return self._write_end_result(
@@ -482,6 +511,7 @@ class OperationStore:
             "AND json_extract(result_json,'$.preparing')=? AND json_type(result_json,'$.attempted') IS NULL "
             "AND json_type(result_json,'$.local_teardown') IS NULL AND json(result_json)=json(?)",
             (replacement, json.dumps(birth), time.time(), scope, dedup_key, owner, json.dumps(expected)),
+            require_writer=not route_guard_held, route_guard_held=route_guard_held,
         )
 
     def clear_end_preparation(self, *, scope: str, dedup_key: str, owner: str, route_guard_held: bool = False) -> bool:
@@ -490,7 +520,7 @@ class OperationStore:
             "AND kind='end-stop' AND status='pending' AND json_extract(result_json,'$.preparing')=? "
             "AND json_type(result_json,'$.attempted') IS NULL AND json_type(result_json,'$.local_teardown') IS NULL",
             (time.time(), scope, dedup_key, owner),
-            require_writer=not route_guard_held,
+            require_writer=not route_guard_held, route_guard_held=route_guard_held,
         )
 
     def has_retirement_witness(self) -> bool:
@@ -658,8 +688,7 @@ class OperationStore:
                     "SELECT 1 FROM v2_operations WHERE scope=? AND dedup_key=? AND kind='end-stop'",
                     (scope, dedup_key),
                 ).fetchone() is not None
-        with (self.end_writer_admission() if exact else nullcontext()), self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+        with self._end_transaction(require_writer=exact, full_sync=False):
             try:
                 cur = self._conn.execute(
                     """

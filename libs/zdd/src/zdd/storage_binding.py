@@ -45,3 +45,20 @@ def attest_active_storage(table: dict[str, Any], boundary: str | None) -> None:
         if not _validated(boundary):
             raise ValueError("invalid selected storage boundary")
         table[KEY] = {"active": {"endpoint": table["active"], "boundary": boundary}}
+
+
+def verified_republication(table: dict[str, Any], endpoint: dict[str, Any]) -> str | None:
+    """Rebind only after an explicit native process identity was revalidated."""
+    for slot in ("active", "previous"):
+        previous = table.get(slot)
+        if isinstance(previous, dict) and {**previous, "generation": endpoint.get("generation")} == endpoint:
+            return storage_boundary(table, previous)
+    return None
+
+
+def retired_route(table: dict[str, Any], active: dict[str, Any]) -> dict[str, Any]:
+    return {"previous": active} if storage_boundary(table, active) else {}
+
+
+def selection(current: dict[str, Any], table: dict[str, Any], boundary: str | None, republish: bool) -> str | None:
+    return verified_republication(current, table["active"]) if republish else boundary

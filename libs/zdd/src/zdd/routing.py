@@ -418,7 +418,7 @@ def _publish_active_unlocked(
 ) -> tuple[Endpoint, Endpoint | None]:
     # diagnostics also imports routing; resolve the shared primitive at call time.
     from .diagnostics import process_start_time as read_process_start_time
-
+    verified_republication = process_start_time is not None
     if process_start_time is not None:
         from .darwin_identity import valid_start_time
 
@@ -444,7 +444,7 @@ def _publish_active_unlocked(
         process_start_time=process_start_time,
     )
     table: dict[str, Any] = {"active": new_active.to_dict()}
-    storage_binding.attest_active_storage(table, attest_storage(new_active) if attest_storage is not None else None)
+    storage_binding.attest_active_storage(table, storage_binding.selection(current, table, attest_storage(new_active) if attest_storage else None, verified_republication and attest_storage is None))
 
     demoted = None
     if demote_existing:
@@ -928,7 +928,7 @@ def _reap_stale_active_unlocked(
         else:
             _atomic_write(
                 routing_table_path(config_dir),
-                {"epoch": datetime.now(timezone.utc).isoformat()},
+                {"epoch": datetime.now(timezone.utc).isoformat(), **storage_binding.retired_route(data, active.to_dict())},
             )
             result["reason"] = (
                 f"reaped dead active {active.client_host}:{active.port}; "

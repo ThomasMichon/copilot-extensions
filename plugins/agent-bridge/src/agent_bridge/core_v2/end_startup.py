@@ -258,6 +258,7 @@ async def reattach_admission(
     facade: CoreV2SessionFacade, record: CoreV2SessionRecord, *, timeout: float,
 ) -> AsyncIterator[bool]:
     """Interlock startup and heartbeat attach with another process's exact-stop preparation."""
+    from .reattach_lease import lease_identity, reattach_lease
     from .stop_forward_custody import capture_reattach_owner
 
     if timeout <= 0 or facade._closed:
@@ -272,11 +273,14 @@ async def reattach_admission(
     owner = uuid.uuid4().hex
     ready: asyncio.Future[bool] = loop.create_future()
     release = asyncio.Event()
+    leased: list[int] | None = None
 
     def reserve() -> bool:
         birth = capture_reattach_owner(record.venue_id)
         if birth is None or facade._end_assignment_held(sid):
             return False
+        if leased is not None:
+            birth["lease"] = leased
         return store.reserve_reattach_admission(
             scope=scope, alternate=alternate, owner=owner, birth=birth,
         )
@@ -290,7 +294,13 @@ async def reattach_admission(
         )
 
     async def hold_admission() -> None:
+        nonlocal leased
+        lease = None
         try:
+            lease = reattach_lease(store._db_path, store.owner_store_identity, scope)
+            if lease is not None:
+                lease.acquire()
+                leased = lease_identity(lease)
             reserved, interrupted = await run_held(lambda: coordinator._run_store(reserve), "exact-reattach-admission")
             if not interrupted and reserved and not release.is_set() and loop.time() < deadline:
                 ready.set_result(await coordinator._run_store(still_eligible))
@@ -300,10 +310,14 @@ async def reattach_admission(
         finally:
             if not ready.done():
                 ready.set_result(False)
-            await run_held(
-                lambda: coordinator._run_store(store.finish_reattach_admission, scope=scope, owner=owner),
-                "exact-reattach-admission-release",
-            )
+            try:
+                await run_held(
+                    lambda: coordinator._run_store(store.finish_reattach_admission, scope=scope, owner=owner),
+                    "exact-reattach-admission-release",
+                )
+            finally:
+                if lease is not None:
+                    lease.release()
 
     # A timed-out caller must never attach; its worker still owes any late lease release.
     workers: set[asyncio.Task[None]] = facade.__dict__.setdefault("_reattach_admission_workers", set())
@@ -677,7 +691,7 @@ def _claim_dead_preparation(
     with (write_guard or contextlib.nullcontext)():
         return replacement if store.transfer_unsent_end_preparation(
             scope=op.scope, dedup_key=op.dedup_key, owner=owner, replacement=replacement,
-            expected=payload, birth=birth,
+            expected=payload, birth=birth, route_guard_held=write_guard is not None,
         ) else None
 
 

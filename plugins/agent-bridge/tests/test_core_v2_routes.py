@@ -921,7 +921,7 @@ async def test_keyed_idle_end_checks_incumbent_activity_before_authenticated_dis
             async def stop_exact_host(
                 self, reg: HostRegistration, *, before_dispatch: far_side_client.StopDispatch,
             ) -> bool:
-                async def on_authenticated(deadline: float | None = None) -> Callable[[], None] | None:
+                async def on_authenticated(deadline: float | None = None) -> far_side_client.StopFrameDispatch | None:
                     nonlocal arriving
                     if arriving:
                         arriving = False

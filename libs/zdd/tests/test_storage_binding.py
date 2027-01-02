@@ -2,7 +2,8 @@
 
 from pathlib import Path
 
-from zdd import routing, storage_binding
+import pytest
+from zdd import diagnostics, routing, storage_binding
 
 
 def test_storage_binding_follows_the_selected_state_and_exact_rollback(tmp_path: Path) -> None:
@@ -26,3 +27,30 @@ def test_storage_binding_follows_the_selected_state_and_exact_rollback(tmp_path:
     unknown = routing.publish_active(tmp_path, bind="127.0.0.1", port=9281, pid=101, demote_existing=True)
     unknown_table = routing.read_table(tmp_path, strict=True)
     assert unknown_table is not None and storage_binding.storage_boundary(unknown_table, unknown.to_dict()) is None
+
+
+@pytest.mark.parametrize("transition", ["watchdog", "guarded-rollback"])
+def test_native_republication_preserves_the_verified_original_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transition: str,
+) -> None:
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    old, _ = routing.publish_active_with_previous_guarded(
+        tmp_path, bind="127.0.0.1", port=9281, pid=101, attest_storage=lambda _: "a" * 64,
+    )
+    new, _ = routing.publish_active_with_previous_guarded(
+        tmp_path, bind="127.0.0.1", port=9282, pid=202, expected_active=old,
+        demote_existing=True, attest_storage=lambda _: "b" * 64,
+    )
+    if transition == "watchdog":
+        outcome = routing.reap_stale_active(
+            tmp_path, listening=lambda _, port: port == old.port, pid_alive=lambda pid: pid == old.pid,
+        )
+        assert outcome["promoted_port"] == old.port
+    else:
+        routing.publish_active_with_previous_guarded(
+            tmp_path, bind=old.bind, port=old.port, pid=old.pid, version=old.version,
+            process_start_time=old.process_start_time, expected_active=new, demote_existing=True,
+        )
+    table = routing.read_table(tmp_path, strict=True)
+    assert table is not None and table["active"]["generation"] > new.generation
+    assert storage_binding.storage_boundary(table, table["active"]) == "a" * 64

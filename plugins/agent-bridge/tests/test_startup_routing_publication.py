@@ -33,6 +33,27 @@ def _table(root: Path) -> dict[str, Any]:
     return table
 
 
+def _enroll(root: Path, endpoint: routing.Endpoint, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_procutil._daemon_instance_identity import birth_identity
+    from zdd import process_exit
+
+    from agent_bridge import retirement_store
+    from agent_bridge.db import Database
+
+    pid = endpoint.pid
+    assert pid is not None
+    monkeypatch.setattr(retirement_store, "birth_identity", lambda who: f"fixture:{pid}" if who == pid else birth_identity(who))
+    observe = process_exit.observe_original_exit
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda who, start: False if who == pid else observe(who, start))
+    db = Database(_config(root).db_path)
+    try:
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: pid)
+            retirement_store.bind_retirement_store(db, endpoint.port, operations=None)
+    finally:
+        db.close()
+
+
 def test_normal_start_publishes_bound_port_before_resolver_init(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -41,13 +62,14 @@ def test_normal_start_publishes_bound_port_before_resolver_init(
         "AGENT_WORKTREES_PROJECTS_YAML",
         str(tmp_path / "nonexistent-projects.yaml"),
     )
-    routing.publish_active(
+    incumbent = routing.publish_active(
         tmp_path,
         bind="127.0.0.1",
         port=41001,
         pid=os.getpid(),
         version="old",
     )
+    _enroll(tmp_path, incumbent, monkeypatch)
 
     original_resolver = app_module.daemon_resolver
     observed: dict[str, Any] = {}
@@ -79,15 +101,32 @@ def test_normal_start_publishes_bound_port_before_resolver_init(
 
 
 def test_normal_start_replaces_bound_pidless_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno
+    import socket
+
+    from agent_bridge.db import Database
+    from agent_bridge.retirement_store import storage_boundary
+
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv(
         "AGENT_WORKTREES_PROJECTS_YAML",
         str(tmp_path / "nonexistent-projects.yaml"),
     )
-    (tmp_path / "active.json").write_text(
-        '{"active":{"bind":"127.0.0.1","port":41011}}',
-        encoding="utf-8",
+    monkeypatch.setenv("AGENT_BRIDGE_CORE_V2", "0")
+    db = Database(_config(tmp_path).db_path)
+    db.close()
+    routing.publish_active_with_previous_guarded(
+        tmp_path, bind="127.0.0.1", port=41011,
+        attest_storage=lambda _: storage_boundary(tmp_path, db.db_path),
     )
+    connect = socket.create_connection
+
+    def no_listener(address: tuple[str, int], *args: Any, **kwargs: Any) -> socket.socket:
+        if address == ("127.0.0.1", 41011):
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "fixture: no listener")
+        return connect(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", no_listener)
 
     original_resolver = app_module.daemon_resolver
     observed: dict[str, Any] = {}
@@ -186,7 +225,7 @@ def test_normal_start_preserves_held_writer_until_native_exit(
     import time
     from unittest.mock import AsyncMock
 
-    from agent_bridge import source_start
+    from agent_bridge import retirement_store, source_start
     from agent_bridge.db import Database
     from agent_bridge.runtime_version import RUNNING_VERSION_FILE, write_running_version
     from zdd import diagnostics, process_exit
@@ -194,10 +233,12 @@ def test_normal_start_preserves_held_writer_until_native_exit(
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "nonexistent-projects.yaml"))
     monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
     older = routing.publish_active(tmp_path, bind="127.0.0.1", port=41020, pid=300, process_start_time="300")
     original, _ = routing.publish_active_with_previous(
         tmp_path, bind="127.0.0.1", port=41021, pid=301, process_start_time="301", demote_existing=True,
     )
+    _enroll(tmp_path, original, monkeypatch)
     monkeypatch.setattr(routing, "_listening", lambda _host, port: port == older.port)
     monkeypatch.setattr(process_exit, "open_process", lambda pid, birth: process_exit.ProcessExitReference(
         pid, birth, lambda _timeout: False, lambda: None,
@@ -220,6 +261,9 @@ def test_normal_start_preserves_held_writer_until_native_exit(
     try:
         db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
         assert db.retain_worktree_for_exact_end("held")
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: original.pid)
+            retirement_store.bind_retirement_store(db, original.port, operations=None)
     finally:
         db.close()
     publish = source_start._publish_selected_route
@@ -291,6 +335,7 @@ def test_startup_failure_restores_previous_route(tmp_path: Path, monkeypatch: py
         pid=incumbent_pid,
         version="old",
     )
+    _enroll(tmp_path, incumbent, monkeypatch)
     write_running_version(tmp_path, pid=incumbent_pid, version="old", generation_id="incumbent-generation")
     marker = tmp_path / RUNNING_VERSION_FILE
     original_marker = marker.read_bytes()
@@ -364,13 +409,14 @@ def test_startup_failure_does_not_overwrite_newer_successor(
         "AGENT_WORKTREES_PROJECTS_YAML",
         str(tmp_path / "nonexistent-projects.yaml"),
     )
-    routing.publish_active(
+    incumbent = routing.publish_active(
         tmp_path,
         bind="127.0.0.1",
         port=43101,
         pid=os.getpid(),
         version="old",
     )
+    _enroll(tmp_path, incumbent, monkeypatch)
 
     def fail_after_successor_publish(cfg: ServiceConfig) -> None:
         routing.publish_active(

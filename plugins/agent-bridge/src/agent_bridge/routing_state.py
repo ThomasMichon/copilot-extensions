@@ -499,7 +499,7 @@ def publish_daemon_route_unless_forwarded(
 
     def refuse_forward(active: dict[str, Any] | None) -> str | None:
         if active_route_is_forward(active):
-            return "active route is a venue-forwarded host bridge"
+            raise ForwardedRouteRefused("active route is a venue-forwarded host bridge")
         if source_retirement_held is not None:
             from .serving_reconcile import ServingReconcileError
 
@@ -516,22 +516,19 @@ def publish_daemon_route_unless_forwarded(
             _check_selection(install_dir(), version)
         return None
 
-    try:
-        return routing.publish_active_with_previous_guarded(
-            config_dir,
-            bind=bind,
-            port=port,
-            pid=pid,
-            version=version,
-            attest_storage=selection.attest if selection is not None else None,
-            demote_existing=True,
-            expected_active=None,
-            refuse_current=refuse_forward,
-            require_expected_active=False,
-            lock_deadline=time.monotonic() if source_retirement_held is not None else None,
-        )
-    except routing.ActivePublicationRefused as exc:
-        raise ForwardedRouteRefused(str(exc)) from exc
+    return routing.publish_active_with_previous_guarded(
+        config_dir,
+        bind=bind,
+        port=port,
+        pid=pid,
+        version=version,
+        attest_storage=selection.attest if selection is not None else None,
+        demote_existing=True,
+        expected_active=None,
+        refuse_current=refuse_forward,
+        require_expected_active=False,
+        lock_deadline=time.monotonic() if source_retirement_held is not None else None,
+    )
 
 
 def skip_forwarded_daemon_start(app: Any, exc: Exception) -> None:

@@ -19,7 +19,7 @@ from agent_bridge.retirement_store import (
     conditional_retirement_admission,
     same_retirement_store,
 )
-from agent_bridge.routing_state import RetirementPublicationRouting
+from agent_bridge.routing_state import RetirementPublicationRouting, publish_daemon_route_unless_forwarded
 
 
 @pytest.mark.asyncio
@@ -534,6 +534,29 @@ def test_conditional_check_revisits_retirement_at_publication_under_the_writer_s
         assert db.retain_worktree_for_exact_end("held")
         with conditional_retirement_admission(db, old, operations=None) as refuse:
             assert refuse() == "Exact retirement keeps the current predecessor active"
+    finally:
+        db.close()
+
+
+def test_missing_incoming_attestation_is_not_a_forwarded_venue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bridge.retirement_store import storage_boundary
+    from zdd import diagnostics
+
+    path = tmp_path / "bridge.db"
+    db = Database(path)
+    try:
+        monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+        old, _ = routing.publish_active_with_previous_guarded(
+            tmp_path, bind="127.0.0.1", port=40231, pid=301,
+            attest_storage=lambda _: storage_boundary(tmp_path, path),
+        )
+        monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_: True)
+        with pytest.raises(routing.ActivePublicationRefused, match="incoming retirement store"):
+            publish_daemon_route_unless_forwarded(
+                tmp_path, bind="127.0.0.1", port=40232, pid=302, version="new",
+                source_retirement_db=path, source_retirement_held=lambda: False,
+            )
+        assert routing.read_active_endpoint(tmp_path, verify_listener=False) == old
     finally:
         db.close()
 

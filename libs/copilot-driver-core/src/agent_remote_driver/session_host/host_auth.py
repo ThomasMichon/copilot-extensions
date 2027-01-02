@@ -381,6 +381,7 @@ async def client_terminate(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     auth: HostAuth, expected: HostIdentity,
     *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
+    write_prove: Callable[[Callable[[], None]], Awaitable[None]] | None = None,
 ) -> tuple[str, int]:
     """Bridge side: ask the Host to shut down and return its verified outcome.
 
@@ -390,7 +391,7 @@ async def client_terminate(
     raises :class:`HandshakeError` and proves nothing.
     """
     _generation, c1, c2 = await _client_handshake(
-        reader, writer, auth, expected, purpose="terminate", before_prove=before_dispatch,
+        reader, writer, auth, expected, purpose="terminate", before_prove=before_dispatch, write_prove=write_prove,
     )
     message = await proto.read_message(reader, max_bytes=MAX_PREAUTH_FRAME)
     if message is None:
@@ -411,6 +412,7 @@ async def _client_handshake(
     auth: HostAuth, expected: HostIdentity, *, purpose: str,
     last_acked: int | None = None,
     before_prove: Callable[[], Awaitable[None]] | None = None,
+    write_prove: Callable[[Callable[[], None]], Awaitable[None]] | None = None,
 ) -> tuple[str, bytes, bytes]:
     args = op_args(purpose, last_acked)
     c1 = secrets.token_bytes(NONCE_BYTES)
@@ -427,7 +429,13 @@ async def _client_handshake(
         raise HandshakeError("host proof rejected")
     if before_prove is not None:
         await before_prove()
-    await proto.write_message(writer, proto.MsgType.PROVE, pack_prove(
+    payload = pack_prove(
         purpose, args, client_mac(auth, c1, c2, expected.port, purpose, args),
-    ))
+    )
+    if write_prove is None:
+        await proto.write_message(writer, proto.MsgType.PROVE, payload)
+    else:
+        frame = proto.encode(proto.MsgType.PROVE, payload)
+        await write_prove(lambda: writer.write(frame))
+        await writer.drain()
     return generation, c1, c2
