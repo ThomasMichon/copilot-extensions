@@ -15,7 +15,7 @@ from typing import Literal, Protocol
 
 import pytest
 from single_instance_lease import AlreadyRunningError, SingleInstance
-from zdd.private_protocol import Deadline, PeerIdentity
+from zdd.private_protocol import Channel, Deadline, PeerIdentity, read_frame, write_frame
 from zdd.private_receiver import GuardedChannel
 
 from agent_vault import cache_protection, cache_recovery, serving_context
@@ -45,6 +45,7 @@ class FixtureOwner:
         self.fail: str | None = None
         self.trace: list[str] = []
         self.locked = False
+        self.cancelled = Event()
 
     @contextmanager
     def fence(self, deadline: Deadline) -> Iterator[None]:
@@ -80,9 +81,17 @@ class FixtureOwner:
         with pytest.raises(AlreadyRunningError):
             self.incoming_lease.acquire(expected_file_identity=self.identity)
         self.incumbent_lease.release()
+        if self.fail in {"vacant", "unknown_writer"}:
+            writer: Literal["vacant"] | None = "vacant" if self.fail == "vacant" else None
+            self.observed = replace(self.observed, writer=writer, admitted=None)
+            return False
         self.incoming_lease.acquire(expected_file_identity=self.identity)
-        admitted = self.original.writer if self.fail == "contradictory" else None
+        admitted = self.original.admitted if self.fail == "contradictory" else None
         self.observed = replace(self.observed, writer=self.incoming.peer, admitted=admitted)
+        if self.fail == "transfer_raises":
+            raise RuntimeError("fixture failure after transfer")
+        if self.fail == "transfer_cancelled":
+            self.cancelled.set()
         return self.fail not in {"transfer", "rollback_unknown"}
 
     def read_primary(
@@ -218,9 +227,15 @@ def native_channel(
         ("wrong_cache", "refused", []),
         ("expired", "refused", []),
         ("abort", "refused", []),
+        ("abort_while_staging", "refused", []),
+        ("replayed_prepare", "refused", []),
         ("no_consent", "refused", []),
         ("changed_selection", "refused", []),
         ("transfer", "aborted", ["transfer", "restore"]),
+        ("transfer_raises", "aborted", ["transfer", "restore"]),
+        ("transfer_cancelled", "aborted", ["transfer", "restore"]),
+        ("vacant", "aborted", ["transfer", "restore"]),
+        ("unknown_writer", "unconfirmed", ["transfer"]),
         ("rollback_unknown", "unconfirmed", ["transfer", "restore"]),
         ("contradictory", "unconfirmed", ["transfer"]),
         ("missing_primary", "aborted", ["transfer", "read-primary", "restore"]),
@@ -261,8 +276,7 @@ def test_private_prepare_to_commit(
     initial = transfer.Observation(original_endpoint, incumbent, incumbent, candidate.selection)
     owner = FixtureOwner(root, initial, candidate)
     owner.fail = case
-    cancelled = Event()
-    deadline = Deadline(3, cancelled=cancelled)
+    deadline = Deadline(3, cancelled=owner.cancelled)
     transaction = transfer.CooperativeTransfer(initial, candidate, owner, deadline)
 
     def primary() -> tuple[str, tuple[str, str]]:
@@ -281,6 +295,20 @@ def test_private_prepare_to_commit(
             ("old", "inode") if case == "wrong_slot" else candidate.slot_identity,
         ),
     )
+    saved_reply: dict[str, object] = {}
+
+    def save_reply(channel: Channel, frame: dict[str, object], expiry: Deadline) -> None:
+        if frame.get("prepared") is True:
+            saved_reply.update(frame)
+        write_frame(channel, frame, expiry)
+
+    if case == "replayed_prepare":
+        monkeypatch.setattr(transfer, "write_frame", save_reply)
+
+    def observe_selection() -> str:
+        if case == "abort_while_staging":
+            transaction.abort()
+        return candidate.selection
 
     def attest(channel: GuardedChannel) -> None:
         with closing(channel):
@@ -292,8 +320,13 @@ def test_private_prepare_to_commit(
                 observe_endpoint=lambda: (
                     original_endpoint if case == "wrong_endpoint" else candidate.endpoint
                 ),
-                observe_selection=lambda: candidate.selection,
+                observe_selection=observe_selection,
             )
+
+    def replay(channel: GuardedChannel) -> None:
+        with closing(channel):
+            assert read_frame(channel, deadline)["challenge"] != saved_reply["challenge"]
+            write_frame(channel, saved_reply, deadline)
 
     try:
         if case == "legacy":
@@ -302,15 +335,17 @@ def test_private_prepare_to_commit(
             return
         with native_channel(root, server, deadline) as (client, remote):
             with ThreadPoolExecutor(max_workers=1) as worker:
-                worker.submit(attest, remote)
+                response = worker.submit(attest, remote)
                 staged = case not in {
                     "unreadable",
                     "empty",
                     "wrong_slot",
                     "wrong_endpoint",
                     "wrong_cache",
+                    "abort_while_staging",
                 }
                 assert transaction.stage(client) is staged
+                response.result(timeout=3)
         assert owner.trace == []
         assert owner.observe() == initial
         assert owner.incumbent_lease.held_file_identity() == owner.identity
@@ -320,13 +355,16 @@ def test_private_prepare_to_commit(
             owner.observed = replace(initial, selection="changed")
         with native_channel(root, server, deadline) as (client, remote):
             if case == "expired":
-                cancelled.set()
-            if expected == "refused" and case != "no_consent":
+                owner.cancelled.set()
+            if expected == "refused" and case not in {"no_consent", "replayed_prepare"}:
                 assert transaction.commit(client) == expected
             else:
                 with ThreadPoolExecutor(max_workers=1) as worker:
-                    worker.submit(attest, remote)
+                    response = worker.submit(
+                        replay if case == "replayed_prepare" else attest, remote
+                    )
                     assert transaction.commit(client) == expected
+                    response.result(timeout=3)
             assert transaction.commit(client) == "refused"
         assert owner.trace == operations
         assert owner.observe().route == (

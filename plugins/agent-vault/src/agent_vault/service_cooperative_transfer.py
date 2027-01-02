@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import re
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from threading import Lock
 from typing import ContextManager, Literal, Protocol
 
 from zdd.private_protocol import Deadline, PeerIdentity, read_frame, write_frame
@@ -17,6 +20,7 @@ from .service_handoff import peer_identity
 
 _CONTRACT = "agent-vault.cooperative-prepare"
 _VERSION = 1
+_RECOVERY_SECONDS = 2.0
 Verdict = Literal["committed", "aborted", "refused", "unconfirmed"]
 
 
@@ -75,7 +79,13 @@ def attest_candidate(
     if channel.peer != expected_owner or peer_identity(os.getpid()) != candidate.peer:
         return False
     offer = read_frame(channel, deadline)
-    if type(offer.get("version")) is not int or offer != _offer(candidate):
+    challenge = offer.get("challenge")
+    if (
+        not isinstance(challenge, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", challenge)
+        or type(offer.get("version")) is not int
+        or offer != {**_offer(candidate), "challenge": challenge}
+    ):
         return False
 
     def matches() -> bool:
@@ -109,7 +119,7 @@ def verify_candidate(
     channel.check_peer(deadline)
     if channel.peer != candidate.peer:
         return False
-    offer = _offer(candidate)
+    offer = {**_offer(candidate), "challenge": uuid.uuid4().hex}
     write_frame(channel, offer, deadline)
     response = read_frame(channel, deadline)
     channel.check_peer(deadline)
@@ -122,10 +132,10 @@ def verify_candidate(
 
 @dataclass(frozen=True)
 class Observation:
-    """Positive owner observations under the native selector/publication fence."""
+    """Native owner readback; ``vacant`` is positive proof, ``None`` is unknown."""
 
     route: Endpoint
-    writer: PeerIdentity
+    writer: PeerIdentity | Literal["vacant"] | None
     admitted: PeerIdentity | None
     selection: str
 
@@ -185,7 +195,8 @@ class CooperativeTransfer:
         deadline: Deadline,
     ) -> None:
         if (
-            incumbent.admitted != incumbent.writer
+            not isinstance(incumbent.writer, PeerIdentity)
+            or incumbent.admitted != incumbent.writer
             or incumbent.route.pid != incumbent.writer.pid
             or incumbent.selection != candidate.selection
             or incumbent.writer.pid == candidate.peer.pid
@@ -199,34 +210,39 @@ class CooperativeTransfer:
         self._candidate = candidate
         self._owner = owner
         self._deadline = deadline
-        self._state: Literal["new", "staged", "spent"] = "new"
+        self._state: Literal["new", "staging", "staged", "spent"] = "new"
+        self._state_lock = Lock()
 
     def stage(self, channel: GuardedChannel | None) -> bool:
         """A missing/legacy/refusing peer never reaches any owner effect."""
-        if self._state != "new":
-            return False
-        self._state = "spent"
-        if channel is None:
-            return False
+        with self._state_lock:
+            if self._state != "new":
+                return False
+            self._state = "staging"
         try:
-            if self._owner.observe() != self._incumbent:
-                return False
-            if not verify_candidate(channel, self._candidate, self._deadline):
-                return False
-            if self._owner.observe() != self._incumbent:
-                return False
+            prepared = bool(
+                channel is not None
+                and self._owner.observe() == self._incumbent
+                and verify_candidate(channel, self._candidate, self._deadline)
+                and self._owner.observe() == self._incumbent
+            )
         except (OSError, RuntimeError, ValueError):
-            return False
-        self._state = "staged"
-        return True
+            prepared = False
+        with self._state_lock:
+            if self._state != "staging":
+                return False
+            self._state = "staged" if prepared else "spent"
+            return prepared
 
     def abort(self) -> None:
-        self._state = "spent"
+        with self._state_lock:
+            self._state = "spent"
 
     def commit(self, channel: GuardedChannel) -> Verdict:
-        if self._state != "staged":
-            return "refused"
-        self._state = "spent"
+        with self._state_lock:
+            if self._state != "staged":
+                return "refused"
+            self._state = "spent"
         successor = self._candidate
         effects_started = False
         try:
@@ -242,25 +258,8 @@ class CooperativeTransfer:
                     return "refused"
                 self._deadline.remaining()
                 effects_started = True
-                transferred = self._owner.transfer_writer(self._deadline)
-                ready = Observation(
-                    self._incumbent.route,
-                    successor.peer,
-                    None,
-                    successor.selection,
-                )
-                if transferred is not True or self._owner.observe() != ready:
+                if not self._transfer_and_read():
                     return self._abort_transfer()
-                read = self._owner.read_primary(successor, self._deadline)
-                if (
-                    type(read) is not PrimaryRead
-                    or read.candidate != successor
-                    or read.complete_primary is not True
-                    or read.noninteractive is not True
-                    or self._owner.observe() != ready
-                ):
-                    return self._abort_transfer()
-                self._deadline.remaining()
                 if self._owner.publish_route(self._deadline) is not True:
                     return "unconfirmed"
                 published = Observation(
@@ -284,20 +283,43 @@ class CooperativeTransfer:
         except (OSError, RuntimeError, ValueError):
             return "unconfirmed" if effects_started else "refused"
 
+    def _transfer_and_read(self) -> bool:
+        successor = self._candidate
+        ready = Observation(self._incumbent.route, successor.peer, None, successor.selection)
+        try:
+            if (
+                self._owner.transfer_writer(self._deadline) is not True
+                or self._owner.observe() != ready
+            ):
+                return False
+            read = self._owner.read_primary(successor, self._deadline)
+            verified = bool(
+                type(read) is PrimaryRead
+                and read.candidate == successor
+                and read.complete_primary is True
+                and read.noninteractive is True
+                and self._owner.observe() == ready
+            )
+            self._deadline.remaining()
+            return verified
+        except (OSError, RuntimeError, ValueError):
+            return False
+
     def _abort_transfer(self) -> Verdict:
+        recovery = Deadline(_RECOVERY_SECONDS)
         observed = self._owner.observe()
         original = self._incumbent
         paired = (
             observed.writer == original.writer
             and observed.admitted in (None, original.writer)
-            or observed.writer == self._candidate.peer
+            or observed.writer in (self._candidate.peer, "vacant")
             and observed.admitted is None
         )
         if (
             observed.route == original.route
             and observed.selection == original.selection
             and paired
-            and self._owner.restore_incumbent(self._deadline) is True
+            and self._owner.restore_incumbent(recovery) is True
             and self._owner.observe() == original
         ):
             return "aborted"
