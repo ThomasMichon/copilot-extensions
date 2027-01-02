@@ -4292,12 +4292,20 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     with runtime.retention_lease(root, version, short_slot=slot):
         with pytest.raises(RuntimeError, match="retirement is busy"):
             retire(binding, cleanup_receipt, deadline=deadline)
+    scans = 0
+
+    def processes(**_kw: Any) -> list[int]:
+        nonlocal scans
+        scans += 1
+        return [42]
+
     with monkeypatch.context() as live:
-        live.setattr(runtime, "_iter_all_pids", lambda **_kw: [42])
+        live.setattr(runtime, "_iter_all_pids", processes)
         live.setattr(runtime, "_pid_cmdline_argv0", lambda _pid: str(python))
         live.setattr(runtime, "_pid_image_path", lambda _pid: None)
         with pytest.raises(RuntimeError, match="selected or in use"):
             retire(binding, cleanup_receipt, deadline=deadline)
+    assert scans == 1
     published = slot / "install-success.json"
     published.write_bytes(b"an install-success marker is never staged evidence\n")
     with pytest.raises(ValueError, match="requires its publication owner"):

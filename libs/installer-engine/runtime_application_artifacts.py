@@ -580,7 +580,7 @@ def _retire_unpublished(
             target is not None and runtime._slot_of_path(str(target), str(slot.parent), {slot.name})
         ):
             raise RuntimeError("Short application candidate is selected.")
-        protected = runtime._gc_protected_versions(root, None, True, runtime.CURRENT_LINK, check=check)
+        protected = runtime._gc_protected_versions(root, None, False, runtime.CURRENT_LINK, check=check)
         live = runtime._leases.versions_with_live_process(
             root, versions=lambda _root, **_kw: (slot.name, version),
             recorded=runtime._recorded_live_versions, pids=runtime._iter_all_pids,
