@@ -1,0 +1,9 @@
+{
+  "comment": "Allow the Windows Vault installation owner to publish a verified stable service launcher without scheduling or activation",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}
