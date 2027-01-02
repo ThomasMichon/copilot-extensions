@@ -5,16 +5,22 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 import sqlite3
 import time
 import os
+
+if TYPE_CHECKING:
+    from zdd.routing import Endpoint
 
 _HOLD_PATH = "$.exact_end_retirement"
 EndRecoveryWriteGuard = Callable[[], AbstractContextManager[None]]
 
 
 @contextmanager
-def source_retirement_admission(path: Path, *, timeout: float = .25) -> Iterator[Callable[[], bool]]:
+def source_retirement_admission(
+    path: Path, *, timeout: float = .25, successor: Endpoint | None = None,
+) -> Iterator[Callable[[], bool]]:
     """Keep assignment holds from changing during Source publication or a central-only signal."""
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=timeout, isolation_level=None)
     try:
@@ -24,11 +30,16 @@ def source_retirement_admission(path: Path, *, timeout: float = .25) -> Iterator
             has_guard = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='exact_end_legacy_guard'"
             ).fetchone()
-            return (
+            blocked = (
                 (has_guard is not None and conn.execute("SELECT 1 FROM exact_end_legacy_guard LIMIT 1").fetchone() is not None)
                 or conn.execute(f"SELECT 1 FROM sessions s WHERE {retirement_held_sql()} LIMIT 1").fetchone() is not None
                 or _prepared_exact_end(path, timeout=timeout)
             )
+            if not blocked or successor is None:
+                return blocked
+            from .retirement_owner import holds_belong_to_successor
+
+            return not holds_belong_to_successor(conn, path, successor)
 
         yield held
     finally:

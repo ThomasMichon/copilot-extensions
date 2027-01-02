@@ -72,7 +72,7 @@ async def complete_source_start(
     from .elevated import is_subdaemon
     from .install_paths import install_dir
     from .relay_recovery import adopt_relay_after_exit, mark_relay_pending
-    from .retirement_store import bind_retirement_store
+    from .retirement_store import bind_runtime_retirement_store
     from .routing_state import (
         ForwardedRouteRefused,
         skip_forwarded_daemon_start,
@@ -90,7 +90,7 @@ async def complete_source_start(
             return
         mark_relay_pending(app)
         if isinstance(db := getattr(app.state, "db", None), Database):
-            await settled_thread_call(bind_retirement_store, db, app.state.bound_port)
+            await settled_thread_call(bind_runtime_retirement_store, db, app.state.bound_port, app.state.session_manager)
         current, previous = await settled_thread_call(
             _publish_selected_route,
             install_dir(),

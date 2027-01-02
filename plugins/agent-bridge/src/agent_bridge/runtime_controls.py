@@ -175,10 +175,11 @@ class RuntimeControls:
         """Capture a local publication check, not a wire capability."""
         from functools import partial
 
-        from .retirement_store import conditional_retirement_admission
+        from .retirement_store import conditional_retirement_admission, operation_owner_identity
 
         self.continuity_root()
-        return partial(conditional_retirement_admission, self._database)
+        operations = operation_owner_identity(self._app.state.session_manager)
+        return partial(conditional_retirement_admission, self._database, operations=operations)
 
     def execute(
         self, channel: GuardedChannel, request: dict[str, object],

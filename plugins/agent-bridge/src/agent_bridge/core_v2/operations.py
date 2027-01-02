@@ -146,11 +146,14 @@ class OperationStore:
     """
 
     def __init__(self, db_path: Path | str, *, busy_timeout_ms: int = 5000) -> None:
+        from .store_identity import ensure_store_identity, verify_open_store
+
         self.end_writer_route: Path | None = None
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._finished_reattach: dict[str, set[str]] = {}
+        identity = ensure_store_identity(self._db_path)
         self._conn = sqlite3.connect(
             str(self._db_path),
             timeout=busy_timeout_ms / 1000.0,
@@ -162,6 +165,7 @@ class OperationStore:
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA synchronous = NORMAL")
         self._conn.executescript(self._SCHEMA_SQL)
+        self.owner_store_identity = verify_open_store(identity, self._db_path)
 
     def close(self) -> None:
         with self._lock:

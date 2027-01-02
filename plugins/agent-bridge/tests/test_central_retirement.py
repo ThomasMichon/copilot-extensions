@@ -276,7 +276,7 @@ def test_source_fallback_refuses_retirement_hold_committed_during_native_wait(
         monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
         with monkeypatch.context() as native_owner:
             native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: old.pid)
-            retirement_store.bind_retirement_store(db, old.port)
+            retirement_store.bind_retirement_store(db, old.port, operations=None)
         db.create_session("held", "held", None, str(root), "local", "idle", time.time())
 
         def claim_at_wait(_process: Any, timeout: float = 0) -> bool:
@@ -313,7 +313,7 @@ def test_source_fallback_keeps_the_writer_slot_only_during_the_central_signal(
         monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
         with monkeypatch.context() as native_owner:
             native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: old.pid)
-            retirement_store.bind_retirement_store(db, old.port)
+            retirement_store.bind_retirement_store(db, old.port, operations=None)
     finally:
         db.close()
     normal_health = client.health

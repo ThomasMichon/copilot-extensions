@@ -768,12 +768,15 @@ async def test_source_publication_preserves_a_held_predecessor_until_native_exit
     db = Database(config.db_path)
     try:
         from agent_bridge import retirement_store
+        from agent_bridge.core_v2.store_identity import StoreIdentity
 
+        operations: StoreIdentity | None = None
         db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
         if custody == "hold":
             assert db.retain_worktree_for_exact_end("held")
         else:
             with OperationStore(exact_end_operation_db(config.db_path)) as store:
+                operations = store.owner_store_identity
                 scope = "session:held"
                 store.acquire(scope=scope, dedup_key="key", kind="end-stop")
                 assert store.reserve_end_preparation(
@@ -782,7 +785,7 @@ async def test_source_publication_preserves_a_held_predecessor_until_native_exit
         monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
         with monkeypatch.context() as native_owner:
             native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: 101)
-            retirement_store.bind_retirement_store(db, old.port)
+            retirement_store.bind_retirement_store(db, old.port, operations=operations)
 
         def proof(pid: int, birth: str) -> bool:
             assert (pid, birth) == (101, "101")

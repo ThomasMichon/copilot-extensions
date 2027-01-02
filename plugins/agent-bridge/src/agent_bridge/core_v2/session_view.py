@@ -255,11 +255,10 @@ class SessionRegistryStore:
     """Thread-safe SQLite store for ``core_v2`` sessions, dedup keys, and pending prompts."""
 
     def __init__(self, db_path: Path | str) -> None:
+        from .store_identity import ensure_store_identity, verify_open_store
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        if sys.platform != "win32" and not self._db_path.exists():
-            fd = os.open(self._db_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-            os.close(fd)
+        identity = ensure_store_identity(self._db_path)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(
             str(self._db_path),
@@ -271,6 +270,7 @@ class SessionRegistryStore:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._init_schema()
+        self.owner_store_identity = verify_open_store(identity, self._db_path)
         if sys.platform != "win32" and self._db_path.exists():
             os.chmod(self._db_path, 0o600)
 

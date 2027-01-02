@@ -14,12 +14,14 @@ from typing import TYPE_CHECKING
 from agent_procutil._daemon_instance_identity import birth_identity
 from zdd import diagnostics
 
+from .core_v2.store_identity import StoreIdentity, observe_store
 from .db_end_retirement import exact_end_operation_db
 
 if TYPE_CHECKING:
     from zdd.routing import Endpoint
 
     from .db import Database
+    from .session_manager import SessionManager
 
 STORE_UNCONFIRMED = "predecessor retirement store could not be verified"
 
@@ -41,7 +43,26 @@ def _store_ids(path: Path) -> tuple[str, tuple[int, int], tuple[int, int] | None
     return hashlib.sha256(address).hexdigest(), legacy, operations
 
 
-def bind_retirement_store(db: Database, port: int) -> None:
+def operation_owner_identity(manager: SessionManager) -> StoreIdentity | None:
+    from .core_v2.facade import CoreV2SessionFacade
+
+    if not isinstance(manager, CoreV2SessionFacade):
+        return None
+    owned = manager.engine._store.owner_store_identity
+    if owned is None or manager._registry.owner_store_identity != owned:
+        raise ValueError("the Core V2 writer has no opened store identity")
+    return owned
+
+
+def bind_runtime_retirement_store(db: Database, port: int, manager: SessionManager) -> None:
+    try:
+        operations = operation_owner_identity(manager)
+    except ValueError:
+        return
+    bind_retirement_store(db, port, operations=operations)
+
+
+def bind_retirement_store(db: Database, port: int, *, operations: StoreIdentity | None) -> None:
     """Record the writable owner's native birth and original on-disk files."""
     opened = db.owner_database_identity
     pid = os.getpid()
@@ -54,8 +75,11 @@ def bind_retirement_store(db: Database, port: int) -> None:
         return
     path, original = opened
     with db._runtime_transaction(write=True, full_sync=True) as conn:
-        name, legacy, operations = _store_ids(path)
-        if legacy != original:
+        name, legacy, observed_id = _store_ids(path)
+        expected = exact_end_operation_db(path)
+        if legacy != original or (operations is None) != (observed_id is None):
+            return
+        if operations is not None and (expected.resolve() != operations[0] or observed_id != operations[1]):
             return
         conn.execute(
             "CREATE TABLE IF NOT EXISTS exact_end_writer_store ("
@@ -64,7 +88,7 @@ def bind_retirement_store(db: Database, port: int) -> None:
         )
         conn.execute(
             "INSERT OR REPLACE INTO exact_end_writer_store VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (port, pid, start, birth, name, repr(legacy), repr(operations)),
+            (port, pid, start, birth, name, repr(legacy), repr(observed_id)),
         )
 
 
@@ -95,7 +119,7 @@ def same_retirement_store(path: Path, owner: Endpoint) -> bool:
 
 @contextmanager
 def conditional_retirement_admission(
-    db: Database, predecessor: Endpoint,
+    db: Database, predecessor: Endpoint, *, operations: StoreIdentity | None,
 ) -> Iterator[Callable[[], str | None]]:
     """Capture only the serving database; hold its writer slot through publication."""
     from zdd import routing
@@ -110,6 +134,12 @@ def conditional_retirement_admission(
         with source_retirement_admission(path) as held:
             def refuse() -> str | None:
                 if _file_id(path) != original or not same_retirement_store(path, predecessor):
+                    return STORE_UNCONFIRMED
+                try:
+                    observed = observe_store(exact_end_operation_db(path))
+                except FileNotFoundError:
+                    observed = None
+                if observed != operations:
                     return STORE_UNCONFIRMED
                 return "Exact retirement keeps the current predecessor active" if held() else None
 

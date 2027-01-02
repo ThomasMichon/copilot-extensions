@@ -115,7 +115,7 @@ def retire_predecessor(
             with process_exit.open_process(successor.pid, successor.process_start_time) as successor_ref:
                 verify_successor_health()
                 if source_retirement_db is not None:
-                    with source_retirement_admission(source_retirement_db) as held:
+                    with source_retirement_admission(source_retirement_db, successor=successor) as held:
                         with routing.routing_lock(root, deadline=time.monotonic()):
                             if not same_retirement_store(source_retirement_db, previous):
                                 raise RuntimeError(STORE_UNCONFIRMED)

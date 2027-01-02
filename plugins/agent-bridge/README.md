@@ -420,7 +420,12 @@ An older live predecessor without a store record cannot be qualified by
 an incoming configuration path alone.
 Conditional publication needs a store check from its captured runtime and
 refuses before changing the route when that evidence is absent or retirement
-is held. This does not authorize handing off an unresolved retirement.
+is held. No ordinary CLI path supplies trusted capture evidence for a legacy
+incumbent; it does not fall back to ambient configuration. A pinned central
+signal can distinguish a fully paired hold owned by the routed successor in
+a verified process domain; ambiguous or older
+custody still blocks the signal. This does not authorize handing off an
+unresolved retirement.
 
 Rollback validates the captured older predecessor rather than requiring the
 target version and permits undrain only after that same native process is

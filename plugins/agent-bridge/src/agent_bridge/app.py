@@ -29,7 +29,7 @@ from .loop_governance import LoopGovernance
 from .owned_passes import cancel_all as cancel_owned_passes
 from .relay_activation import RelayOwnershipLost
 from .relay_recovery import arm_relay_recovery, stop_relay_recovery
-from .retirement_store import bind_retirement_store
+from .retirement_store import bind_runtime_retirement_store
 from .served_live_sessions import LiveSessionSource, served_view
 from .session_manager import session_manager_from_config
 from .transport import shutdown_ssh
@@ -253,7 +253,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         _bound_port = getattr(app.state, "bound_port", cfg.port)
         await asyncio.to_thread(lifecycle_hooks.startup_sweep, config_dir(), database=db_path)
         try:
-            await asyncio.to_thread(bind_retirement_store, db, _bound_port)
+            await asyncio.to_thread(bind_runtime_retirement_store, db, _bound_port, mgr)
             published_endpoint, previous_endpoint = await asyncio.to_thread(
                 _publish_selected_route, install_dir(), config_dir(), bind=cfg.bind,
                 port=_bound_port, pid=_os.getpid(), version=_ver, require_selector=False,
