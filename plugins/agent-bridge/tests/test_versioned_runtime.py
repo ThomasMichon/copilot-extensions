@@ -1415,26 +1415,23 @@ def test_fingerprint_source_raises_on_an_unscannable_directory(tmp_path, monkeyp
     """A directory that cannot be scanned/stat'd during the walk (e.g.
     permission-denied) must raise, never be silently omitted from the
     fingerprint -- ``Path.rglob``/``is_file`` swallow scandir/stat
-    ``PermissionError`` on supported Python versions, so the walk must use
-    a mechanism (``os.walk`` with ``onerror``) that does not."""
+    ``PermissionError`` on supported Python versions, so the walk must
+    propagate ``os.scandir`` errors."""
     src = tmp_path / "src"
     (src / "locked").mkdir(parents=True)
     (src / "locked" / "a.py").write_text("x", encoding="utf-8")
 
     import os as _os
 
-    real_walk = _os.walk
+    real_scandir = _os.scandir
 
-    def _boom(top, *args, **kwargs):
-        onerror = kwargs.get("onerror")
-        for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
-            if dirpath.endswith("locked") and onerror is not None:
-                onerror(PermissionError(13, "simulated permission denied", dirpath))
-                continue
-            yield dirpath, dirnames, filenames
+    def _boom(path, *args, **kwargs):
+        if Path(path).name == "locked":
+            raise PermissionError(13, "simulated permission denied", str(path))
+        return real_scandir(path, *args, **kwargs)
 
-    monkeypatch.setattr(_os, "walk", _boom)
-    with pytest.raises(OSError):
+    monkeypatch.setattr(_os, "scandir", _boom)
+    with pytest.raises(OSError, match="could not scan a directory"):
         vr.fingerprint_source([src])
 
 
@@ -1452,15 +1449,31 @@ def test_fingerprint_source_raises_when_an_entry_cannot_be_lstatted(tmp_path, mo
 
     import os as _os
 
-    real_lstat = _os.lstat
+    real_scandir = _os.scandir
 
-    def _boom(path, *args, **kwargs):
-        if Path(path).name == "a.py":
-            raise PermissionError(13, "simulated permission denied", str(path))
-        return real_lstat(path, *args, **kwargs)
+    class _BoomEntry:
+        def __init__(self, inner):
+            self._inner = inner
+            self.name = inner.name
+            self.path = inner.path
 
-    monkeypatch.setattr(_os, "lstat", _boom)
-    with pytest.raises(OSError):
+        def stat(self, *, follow_symlinks=True):
+            if self.name == "a.py":
+                raise PermissionError(13, "simulated permission denied", self.path)
+            return self._inner.stat(follow_symlinks=follow_symlinks)
+
+    class _WrappedScan:
+        def __init__(self, path):
+            self._ctx = real_scandir(path)
+
+        def __enter__(self):
+            return [_BoomEntry(e) for e in self._ctx.__enter__()]
+
+        def __exit__(self, *exc):
+            return self._ctx.__exit__(*exc)
+
+    monkeypatch.setattr(_os, "scandir", lambda path: _WrappedScan(path))
+    with pytest.raises(OSError, match="could not stat"):
         vr.fingerprint_source([src])
 
 
