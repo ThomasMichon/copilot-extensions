@@ -84,9 +84,7 @@ def git_stash_invocation_is_readonly(args: list[str]) -> bool:
     if action == "list":
         i = 0
         while i < len(rest):
-            if rest[i] == "-n":
-                if i + 1 >= len(rest) or not rest[i + 1].isdigit():
-                    return False
+            if rest[i] == "-n" and i + 1 < len(rest) and rest[i + 1].isdigit():
                 i += 2
             elif _GIT_STASH_LIST_SAFE_FLAG.match(rest[i]):
                 i += 1
@@ -94,15 +92,8 @@ def git_stash_invocation_is_readonly(args: list[str]) -> bool:
                 return False
         return True
     if action == "show":
-        seen_ref = False
-        for token in rest:
-            if _GIT_STASH_SHOW_SAFE_FLAG.match(token):
-                continue
-            if not seen_ref and _GIT_STASH_REF.match(token):
-                seen_ref = True
-                continue
-            return False
-        return True
+        refs = [t for t in rest if not _GIT_STASH_SHOW_SAFE_FLAG.match(t)]
+        return len(refs) <= 1 and all(_GIT_STASH_REF.match(t) for t in refs)
     return False
 
 
@@ -451,7 +442,16 @@ def git_tokens(
     index = 0
     while index < len(seg):
         char = seg[index]
-        if quote:
+        if quote == "ansi":
+            if char == "'":
+                quote = None
+            elif char == "\\" and index + 1 < len(seg):
+                esc = seg[index + 1]
+                current.append({"n": "\n", "r": "\r", "t": "\t", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "e": "\x1b", "E": "\x1b"}.get(esc, esc))
+                index += 1
+            else:
+                current.append(char)
+        elif quote:
             if powershell_escapes and quote == "'" and char == "'" and index + 1 < len(seg) and seg[index + 1] == "'":
                 current.append("'")
                 index += 1
@@ -478,6 +478,11 @@ def git_tokens(
                 continue
             current.append(char)
             token_started = True
+        elif posix_escapes and seg.startswith("$'", index):
+            token_started = token_quoted = True
+            quote = "ansi"
+            index += 2
+            continue
         elif char in {"'", '"'}:
             token_started = token_quoted = True
             quote = char

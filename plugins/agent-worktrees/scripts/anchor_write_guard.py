@@ -65,20 +65,7 @@ _WRITE_VERBS = re.compile(
 
 _IS_WIN = os.name == "nt"
 
-# --- Shell write-into-anchor detection (segment + command-position based) -----
-# The shell heuristic must fire ONLY when an anchor path is an actual *write
-# target*, never when it merely appears in the command text (a ``$var=``
-# assignment, a ``cd`` argument, or a quoted data payload like ``--body`` prose).
-# So we split the command into simple-command *segments* and, per segment, look
-# for: a file redirect whose target is the anchor; a write cmdlet/verb at
-# *command position* (segment start) with the anchor as an argument; or a git
-# mutation targeting the anchor (``-C <anchor>`` or, with no ``-C``, the shell
-# cwd). Fd-dup redirects (``2>&1``) are NOT writes and are excluded.
-
-# A write cmdlet / POSIX verb at the START of a segment (after optional
-# whitespace and one optional opening quote). Command-position is the key: a
-# write verb buried mid-segment (e.g. inside a ``--body`` string) is NOT a
-# command and must not trigger.
+# Segment/command-position write detection (redirects, write cmdlets, git writes).
 _WRITE_CMD_START = re.compile(
     r"""^\s*["']?(?:
         set-content|add-content|out-file|new-item|remove-item|move-item|
@@ -710,11 +697,16 @@ def _shell_hit(
         #    are caught independently of whether the command's verb is read-only.
         literal_targets: list[str] | None = None
         if at_write_cmd or ">" in seg_hay:
-            literal_targets = [
-                token.replace("\\", os.sep)
-                for token in parser.literal_write_targets(eff, tool, skip_expansions=True)
-                if token
-            ]
+            literal_targets = []
+            for token in parser.literal_write_targets(eff, tool, skip_expansions=True):
+                if not token:
+                    continue
+                if _IS_WIN:
+                    literal_targets.append(token.replace("\\", os.sep))
+                else:
+                    literal_targets.append(token)
+                    if "\\" in token and not token.startswith("\\"):
+                        literal_targets.append(token.replace("\\", os.sep))
         if literal_targets:
             for a in anchors:
                 gp = a.get("path")

@@ -1761,6 +1761,8 @@ def test_shell_git_stash_mutating_or_unallowlisted_from_anchor_denies(
     "git stash list >& '1'",
     "git stash list > '$notes'",
     r"git stash list > \$notes",
+    "git stash list > $'notes.txt'",
+    "git stash list > $'sub/notes.txt'",
     "git stash list > '~notes'",
     "git stash list > '%notes%'",
     "git stash list > %notes%",
@@ -1796,6 +1798,28 @@ def test_shell_git_stash_list_redirect_outside_anchor_allows(
         _shell(f'git stash list > "{outside}"', gp),
         env={}, home=tmp_path, anchors=anchor,
     ) is None
+
+
+def test_shell_git_stash_list_literal_backslash_target_on_posix_denies(
+    tmp_path: Path, anchor: list[dict[str, str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if os.name == "nt":
+        from pathlib import PurePosixPath
+        import posixpath
+
+        gp = "/workspaces/myrepo"
+        posix_anchors = [{"name": "myrepo", "path": gp}]
+        monkeypatch.setattr(guard, "_IS_WIN", False)
+        monkeypatch.setattr(guard.os, "sep", "/")
+        monkeypatch.setattr(guard, "_resolve", lambda p, c: p if posixpath.isabs(p) else posixpath.join(c, p))
+        monkeypatch.setattr(guard, "_canon", posixpath.normpath)
+        monkeypatch.setattr(guard, "find_repo_root", lambda p: PurePosixPath(gp) if p.startswith(gp) else None)
+        monkeypatch.setattr(guard, "is_linked_worktree", lambda _r: False)
+        d = guard.decide(_shell(r"git stash list > '\notes.txt'", gp), env={}, home=tmp_path, anchors=posix_anchors)
+    else:
+        gp = anchor[0]["path"]
+        d = guard.decide(_shell(r"git stash list > '\notes.txt'", gp), env={}, home=tmp_path, anchors=anchor)
+    assert d and d["permissionDecision"] == "deny"
 
 
 def test_deny_reason_names_operator_base_repo_remediation(
