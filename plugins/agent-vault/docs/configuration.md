@@ -213,6 +213,38 @@ and expiry behavior.
 The PowerShell installer's `-DryRun` option is only for `uninstall`.
 Combining it with `schedule` is refused before any installer action.
 
+### Refresh an existing Windows service launcher without scheduling
+
+From an approved portable installer payload, the native Windows installation
+owner can publish the stable launcher and its support files independently:
+
+```powershell
+.\install.ps1 -Action publish-service-launcher `
+  -ExpectedLauncherSha256 <old-launcher-sha256> `
+  -ExpectedResolverSha256 <old-resolver-sha256> `
+  -ExpectedServiceVersion <current-slot-version> `
+  -PreparedServiceUv <absolute-prepared-uv-path> `
+  -ExpectedServiceUvSha256 <prepared-uv-sha256>
+```
+
+Use the default installation with the application footprint already selected,
+an ordinary retained launcher and resolver, and a reviewed prepared UV
+executable. The operation verifies the current complete application slot and
+its interpreter offline. Under the installer lock, it publishes stable
+support files first and `service.ps1` last, then reports their read-back
+digests and the observed slot version in `agent-vault.windows-launcher-publication`
+version 1. The application installer has independent selector custody. If
+selection changes during publication, the operation refuses or reports an
+unconfirmed readback; it does not revert the application's selection or replay
+the writes. It does not change runtime selection,
+create service-state directories, read credentials, or query or change the
+scheduled task or serving process. The new launcher requires the current
+application slot; it never launches a legacy or last-known-good fallback.
+
+This is publication, not a preview or serving attestation. If publication is
+interrupted, inspect both the launcher and helper hashes before retrying. A
+task action change and a serving-owner transition are separate operations.
+
 The **global native settings file** (selected above) accepts
 `"windows_scheduled_task": "preserve"`, `"enabled"` or `"absent"`. This is
 machine deployment policy, not a portable `.agent-vault.json` preference.

@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 import json
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -25,7 +26,9 @@ else:
 def _function(name: str) -> str:
     source = (SCRIPTS / "install.ps1").read_text(encoding="utf-8-sig")
     start = source.index(f"function {name} {{")
-    return source[start:source.index("\nfunction ", start + 1)]
+    end = source.index("\n# Installer action entrypoint.", start)
+    next_function = source.find("\nfunction ", start + 1, end)
+    return source[start:(end if next_function == -1 else next_function)] + "\n"
 
 
 def _quote(value: object) -> str:
@@ -170,11 +173,14 @@ def windows_service(tmp_path_factory: pytest.TempPathFactory) -> ServiceFixture:
         "function powershell.exe { $global:LASTEXITCODE=0 }\n"
         + _function("Get-VaultServiceConfiguration")
         + _function("Publish-RuntimeHelperFile")
+        + _function("Publish-VaultServiceLauncher")
         + _function("Register-AgentVaultTask")
         + "\nRegister-AgentVaultTask\n",
         encoding="utf-8-sig",
     )
-    environment["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(folder / "configuration space")
+    project = folder / "configuration space"
+    project.mkdir()
+    environment["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(project)
     manager = folder / "no-python-no-uv"
     manager.mkdir()
     environment["PROBE_MANAGER_PATH"] = str(manager)
@@ -344,7 +350,7 @@ def test_windows_vault_missing_preparation_refuses_before_python(
 
 
 def test_windows_vault_publication_is_atomic_and_idempotent(
-    windows_service: ServiceFixture, service_shell: str,
+    windows_service: ServiceFixture, service_shell: str, tmp_path: Path,
 ) -> None:
     fixture = windows_service
     launcher = _publish(fixture, service_shell)
@@ -362,6 +368,127 @@ def test_windows_vault_publication_is_atomic_and_idempotent(
         assert set(fixture.root.glob(".service.ps1.*")) == set()
     finally:
         held.rename(source)
+    _assert_launcher_only_publication(fixture, service_shell, tmp_path)
+
+
+def _assert_launcher_only_publication(fixture: ServiceFixture, shell: str, tmp_path: Path) -> None:
+    def exercise() -> None:
+        windows_profile = tmp_path / "profile"
+        stable = windows_profile / ".agent-vault"
+        bin_dir = stable / "bin"
+        selected = windows_profile / ".copilot-extensions/apps/agent-vault"
+        slot = selected / "versions/2.0.0"
+        portable_slot = fixture.root / "versions/2.0.0"
+        selector = selected.parent.parent / "install-footprint"
+        current = selected / "current-version"
+        complete = slot / ".install-complete.json"
+        launcher = stable / "service.ps1"
+        resolver = bin_dir / "resolve-runtime.ps1"
+        bin_dir.mkdir(parents=True)
+        slot.parent.mkdir(parents=True)
+        portable_slot.rename(slot)
+        try:
+            selector.write_text("new", encoding="ascii")
+            current.write_text("2.0.0", encoding="ascii")
+            complete.write_text(
+                json.dumps({"version": "2.0.0", "completed_at": "fixture", "pid": 1}),
+                encoding="ascii",
+            )
+            launcher.write_bytes(b"# stale fixture launcher\n")
+            resolver.write_bytes(b"throw 'old resolver must not run'\n")
+            original = {
+                path: path.read_bytes() for path in (selector, current, complete, launcher, resolver)
+            }
+            scripts = tmp_path / "portable/plugins/agent-vault/scripts"
+            scripts.mkdir(parents=True)
+            for name in (*SUPPORT, "resolve-runtime.ps1", "install.ps1",
+                         "installer-human-output.ps1", "versioned_runtime_native.ps1"):
+                shutil.copyfile(SCRIPTS / name, scripts / name)
+            engine = tmp_path / "portable/libs/installer-engine"
+            engine.mkdir(parents=True)
+            canonical_engine = SCRIPTS.parents[2] / "libs/installer-engine/installer-engine.ps1"
+            shutil.copyfile(canonical_engine, engine / "installer-engine.ps1")
+            harness = tmp_path / "publish-only.ps1"
+            hashes = {
+                path: hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in (launcher, resolver, fixture.uv)
+            }
+            harness.write_text(
+                "$ErrorActionPreference='Stop'; Set-StrictMode -Version 2\n"
+                "function Get-ScheduledTask { throw 'task query forbidden' }\n"
+                "function Register-ScheduledTask { throw 'task mutation forbidden' }\n"
+                "function Set-ScheduledTask { throw 'task mutation forbidden' }\n"
+                "function Unregister-ScheduledTask { throw 'task mutation forbidden' }\n"
+                "function Start-ScheduledTask { throw 'task start forbidden' }\n"
+                "function Stop-ScheduledTask { throw 'task stop forbidden' }\n"
+                f"$oldHash='{hashes[launcher]}'\n"
+                "if ($env:FIXTURE_REFUSE -eq 'race') {\n"
+                "  function Get-FileHash {\n"
+                "    param([string]$LiteralPath, [string]$Algorithm)\n"
+                "    $actual = Microsoft.PowerShell.Utility\\Get-FileHash "
+                "-LiteralPath $LiteralPath -Algorithm $Algorithm\n"
+                f"    if ($LiteralPath -ieq {_quote(launcher)} -and $actual.Hash -ine $oldHash) {{\n"
+                f"      [IO.File]::WriteAllText({_quote(current)}, '3.0.0')\n"
+                "    }\n"
+                "    $actual\n"
+                "  }\n"
+                "}\n"
+                "$expected = if ($env:FIXTURE_REFUSE -eq 'digest') {'0' * 64} else {$oldHash}\n"
+                "$version = if ($env:FIXTURE_REFUSE -eq 'version') {'1.0.0'} else {'2.0.0'}\n"
+                f"& {_quote(scripts / 'install.ps1')} -Action publish-service-launcher "
+                f"-ExpectedLauncherSha256 $expected -ExpectedResolverSha256 '{hashes[resolver]}' "
+                f"-ExpectedServiceVersion $version -PreparedServiceUv {_quote(fixture.uv)} "
+                f"-ExpectedServiceUvSha256 '{hashes[fixture.uv]}'\n"
+                "exit $LASTEXITCODE\n",
+                encoding="utf-8-sig",
+            )
+            environment = dict(
+                fixture.environment, PATH=fixture.environment["PROBE_MANAGER_PATH"],
+                FIXTURE_REFUSE="digest", USERPROFILE=str(windows_profile), HOME=str(windows_profile),
+            )
+            for name in ("COPILOT_EXTENSIONS_CONTEXT", "AGENT_RT_FOLLOW", "AGENT_RT_ROOT",
+                         "AGENT_VAULT_INSTALLATION_ID", "AGENT_VAULT_INSTALL_PROFILE",
+                         "COPILOT_EXTENSIONS_HUMAN_UTF8", "COPILOT_PLUGIN_INSTALL_SMOKE"):
+                environment.pop(name, None)
+            result = _run(shell, harness, environment)
+            assert result.returncode != 0
+            assert "reviewed launcher or UV changed" in result.stderr
+            assert all(path.read_bytes() == data for path, data in original.items())
+            environment["FIXTURE_REFUSE"] = "version"
+            result = _run(shell, harness, environment)
+            assert result.returncode != 0
+            assert all(path.read_bytes() == data for path, data in original.items())
+            assert sorted(bin_dir.iterdir()) == [resolver]
+            environment["FIXTURE_REFUSE"] = "race"
+            result = _run(shell, harness, environment)
+            assert result.returncode != 0
+            assert "selection changed or could not be verified at readback" in result.stderr
+            assert not result.stdout.strip()
+            assert current.read_text(encoding="ascii") == "3.0.0"
+            assert launcher.read_bytes() != original[launcher]
+            for path in (current, launcher, resolver):
+                path.write_bytes(original[path])
+            environment.pop("FIXTURE_REFUSE")
+            result = _run(shell, harness, environment)
+            assert result.returncode == 0, result.stderr
+            report = json.loads(result.stdout)
+            assert report["State"] == "published" and report["ObservedVersion"] == "2.0.0"
+            assert report["Schema"] == "agent-vault.windows-launcher-publication"
+            assert report["Version"] == 1
+            digest = hashlib.sha256(launcher.read_bytes()).hexdigest()
+            assert digest == report["LauncherSha256"].lower()
+            assert all(path.read_bytes() == original[path] for path in (selector, current, complete))
+            assert all((bin_dir / name).read_bytes() == (SCRIPTS / name).read_bytes()
+                       for name in ("resolve-runtime.ps1", *SUPPORT))
+            assert not (stable / "run").exists() and not (selected / "run").exists()
+            assert not (stable / "cache").exists() and not (selected / "cache").exists()
+            current.write_text("3.0.0", encoding="ascii")
+            missing = _run(shell, launcher, environment)
+            assert missing.returncode != 0 and not missing.stdout.strip()
+            assert not (stable / "run").exists() and not (selected / "run").exists()
+        finally:
+            slot.rename(portable_slot)
+    exercise()
 
 
 def _assert_redirected_service(

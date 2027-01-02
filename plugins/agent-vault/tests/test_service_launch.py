@@ -975,10 +975,11 @@ def test_generated_task_launcher_routes_late_imports_outside_the_slot(
     source = (Path(__file__).resolve().parents[1] / "scripts/install.ps1").read_text(encoding="utf-8")
     start = source.index(
         '$launcherBody = @"',
-        source.index("function Register-AgentVaultTask"),
+        source.index("function Publish-VaultServiceLauncher"),
     )
     ending = 'Publish-RuntimeHelperFile -Content $launcherBody -Destination $TaskLauncher'
-    emission = source[start:source.index(ending, start) + len(ending)]
+    body_end = source.index('\n"@\n', start) + len('\n"@\n')
+    emission = source[start:body_end] + ending
     publisher_start = source.index("function Publish-RuntimeHelperFile {")
     publisher = source[publisher_start:source.index("\nfunction ", publisher_start + 1)]
     values = {
@@ -986,6 +987,9 @@ def test_generated_task_launcher_routes_late_imports_outside_the_slot(
         "PipePath": "fixture-pipe", "PidFile": root / "run/pid", "LogFile": root / "logs/service.log",
         "TaskName": "FixtureVault", "installationId": "", "portDirective": "",
         "TaskLauncher": root / "service.ps1", "LinkPython": slot / "Scripts/python.exe",
+        "missingResolver": "$_py = '" + str(slot / "Scripts/python.exe").replace("'", "''") + "'",
+        "resolverMode": "",
+        "requireAppRoot": "",
         "serviceConfigurationRoot": tmp_path / "configuration-\u03bb",
         "serviceConfigurationPath": tmp_path / "selected-\u03bb.json",
         "uv": uv,

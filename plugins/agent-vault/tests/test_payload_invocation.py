@@ -51,7 +51,8 @@ def _installer_function(name: str, source: Path = PLUGIN / "scripts" / "install.
 def _scheduling_functions() -> str:
     return "".join(_installer_function(name) for name in (
         "Assert-OwnedVaultTask", "Get-SchedulingPolicyTask", "Assert-VaultTaskPrincipal", "Test-LegacyVaultTask",
-        "Get-VaultServiceConfiguration", "Publish-RuntimeHelperFile", "Register-AgentVaultTask",
+        "Get-VaultServiceConfiguration", "Publish-RuntimeHelperFile", "Publish-VaultServiceLauncher",
+        "Register-AgentVaultTask",
     ))
 
 
@@ -641,7 +642,7 @@ def test_scheduled_task_launcher_resolves_slot_at_every_run() -> None:
     at registration time -- so an activated version cutover takes effect on
     the daemon's next restart without needing a task re-registration."""
     install_ps1 = (PLUGIN / "scripts" / "install.ps1").read_text(encoding="utf-8")
-    idx = install_ps1.index("function Register-AgentVaultTask")
+    idx = install_ps1.index("function Publish-VaultServiceLauncher")
     body = install_ps1[idx : install_ps1.index("\nfunction ", idx + 1)]
 
     # The launcher body written to $TaskLauncher must dot-source the resolver

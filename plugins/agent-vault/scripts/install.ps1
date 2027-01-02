@@ -10,7 +10,7 @@
     available without Task Scheduler.
 
 .PARAMETER Action
-    install (default) | update | status | start | stop | uninstall | schedule.
+    install (default) | update | status | start | stop | uninstall | schedule | publish-service-launcher.
     schedule reconciles native task policy; absent removes only the owned task.
 
 .PARAMETER InstallDir
@@ -30,7 +30,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('install', 'update', 'status', 'start', 'stop', 'uninstall', 'stamp', 'provision', 'schedule')]
+    [ValidateSet('install', 'update', 'status', 'start', 'stop', 'uninstall', 'stamp', 'provision', 'schedule', 'publish-service-launcher')]
     [string]$Action = 'install',
 
     [Alias('install-dir')]
@@ -51,7 +51,12 @@ param(
     [string]$WheelProfile,
     [string]$WheelDirectory,
     [string]$WheelPython,
-    [string]$WheelUv
+    [string]$WheelUv,
+    [string]$ExpectedLauncherSha256,
+    [string]$ExpectedResolverSha256,
+    [string]$ExpectedServiceVersion,
+    [string]$PreparedServiceUv,
+    [string]$ExpectedServiceUvSha256
 )
 
 Set-StrictMode -Version 2.0
@@ -66,6 +71,27 @@ if ($env:COPILOT_EXTENSIONS_HUMAN_UTF8 -eq '1') {
 
 if ($DryRun -and $Action -ne 'uninstall') {
     throw 'Vault installer -DryRun is supported only for uninstall. No action was performed.'
+}
+
+$launcherOnly = $Action -eq 'publish-service-launcher'
+if ($launcherOnly) {
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or
+        $InstallDir -or $NoService -or $Force -or $Purge -or $Profile -or $WheelProfile -or
+        $env:AGENT_VAULT_INSTALL_PROFILE -or $env:AGENT_VAULT_INSTALLATION_ID -or
+        $env:COPILOT_EXTENSIONS_CONTEXT -or $env:AGENT_RT_FOLLOW -eq '0' -or
+        ($PSScriptRoot -replace '\\', '/') -match '/\.copilot/installed-plugins/') {
+        throw 'Launcher publication requires the default native Windows Vault installation.'
+    }
+    if ($ExpectedLauncherSha256 -notmatch '^[a-f0-9]{64}$' -or
+        $ExpectedResolverSha256 -notmatch '^[a-f0-9]{64}$' -or
+        $ExpectedServiceUvSha256 -notmatch '^[a-f0-9]{64}$' -or
+        $ExpectedServiceVersion -notmatch '^[0-9][a-zA-Z0-9.+_-]{0,127}$' -or
+        -not [IO.Path]::IsPathRooted($PreparedServiceUv)) {
+        throw 'Launcher publication requires reviewed launcher, resolver and UV hashes and an exact selected version.'
+    }
+} elseif ($ExpectedLauncherSha256 -or $ExpectedResolverSha256 -or $ExpectedServiceVersion -or
+          $PreparedServiceUv -or $ExpectedServiceUvSha256) {
+    throw 'Launcher publication inputs require -Action publish-service-launcher.'
 }
 
 if ($WheelProfile -or $WheelDirectory -or $WheelPython -or $WheelUv) {
@@ -109,7 +135,7 @@ if ($env:AGENT_VAULT_CONFIG) {
     $env:AGENT_VAULT_CONFIG = $vaultConfigPath
 }
 
-if ($Action -in @('install', 'update', 'stamp', 'provision', 'start', 'schedule')) {
+if ($Action -in @('install', 'update', 'stamp', 'provision', 'start', 'schedule', 'publish-service-launcher')) {
     if ((Get-Location).Provider.Name -cne 'FileSystem') {
         throw 'Vault project selection requires a filesystem invocation directory'
     }
@@ -1297,20 +1323,31 @@ function Test-LegacyVaultTask {
 }
 
 function Get-VaultServiceConfiguration {
-    param([string]$Python, [string]$Project)
-    $previousRoot = [Environment]::GetEnvironmentVariable('AGENT_RT_ROOT', 'Process')
-    $previousHome = [Environment]::GetEnvironmentVariable('AGENT_VAULT_HOME', 'Process')
-    try {
-        $env:AGENT_RT_ROOT = $InstallDir
-        $env:AGENT_VAULT_HOME = $InstallDir
-        $json = & $Python -I -B -c `
-            'import json,sys; from agent_vault.configuration import service_configuration_snapshot; print(json.dumps(service_configuration_snapshot(sys.argv[1]),ensure_ascii=True))' `
-            $Project
-    } finally {
-        [Environment]::SetEnvironmentVariable('AGENT_RT_ROOT', $previousRoot, 'Process')
-        [Environment]::SetEnvironmentVariable('AGENT_VAULT_HOME', $previousHome, 'Process')
+    param([string]$Python, [string]$Project, [string]$RuntimeRoot = $InstallDir, [scriptblock]$Capture)
+    $arguments = @('-I', '-B', '-c',
+        'import json,sys; from agent_vault.configuration import service_configuration_snapshot; print(json.dumps(service_configuration_snapshot(sys.argv[1]),ensure_ascii=True))',
+        $Project)
+    if ($Capture) {
+        $result = & $Capture $Python $arguments @{
+            AGENT_RT_ROOT = $RuntimeRoot
+            AGENT_VAULT_HOME = $RuntimeRoot
+        }
+        $json = $result.Stdout.Trim()
+        $status = $result.ExitCode
+    } else {
+        $previousRoot = [Environment]::GetEnvironmentVariable('AGENT_RT_ROOT', 'Process')
+        $previousHome = [Environment]::GetEnvironmentVariable('AGENT_VAULT_HOME', 'Process')
+        try {
+            $env:AGENT_RT_ROOT = $RuntimeRoot
+            $env:AGENT_VAULT_HOME = $RuntimeRoot
+            $json = & $Python @arguments
+            $status = $LASTEXITCODE
+        } finally {
+            [Environment]::SetEnvironmentVariable('AGENT_RT_ROOT', $previousRoot, 'Process')
+            [Environment]::SetEnvironmentVariable('AGENT_VAULT_HOME', $previousHome, 'Process')
+        }
     }
-    if ($LASTEXITCODE -ne 0 -or -not $json) {
+    if ($status -ne 0 -or -not $json) {
         throw 'Vault service configuration context could not be captured'
     }
     $snapshot = ([string]$json) | ConvertFrom-Json -ErrorAction Stop
@@ -1379,70 +1416,9 @@ function Publish-RuntimeHelperFile {
     }
 }
 
-function Register-AgentVaultTask {
-    if ($NoService -and $Action -ne 'schedule') {
-        Write-Skip 'agent-vault service skipped (-NoService): this host is a client only'
-        return
-    }
-    $policy = Get-WindowsScheduledTaskPolicy
-    $existing = Get-SchedulingPolicyTask -Policy $policy
-    $disabled = $existing -and $existing.State -eq 'Disabled'
-    $legacy = $existing -and (Test-LegacyVaultTask -Task $existing)
-    if ($policy -eq 'enabled') {
-        $ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        if ($existing -and -not $disabled) {
-            Assert-VaultTaskPrincipal -Task $existing -OwnerSid $ownerSid
-        }
-    }
-    if ($policy -eq 'absent') {
-        if ($existing) {
-            if (-not $legacy) { Assert-OwnedVaultTask -Task $existing }
-            if ($disabled -and $Action -eq 'schedule') {
-                throw 'Disabled Vault task retains a startup hold; clear that intent explicitly before task retirement'
-            }
-            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
-            $existing = $null
-        }
-        Write-Ok 'Vault scheduling absent; service and state preserved'
-        if ($Action -eq 'schedule') { return }
-    }
-    if ($existing) {
-        if ($policy -eq 'enabled' -and -not $legacy) { Assert-OwnedVaultTask -Task $existing }
-        if ($disabled) {
-            Write-Skip 'Vault scheduled task autostart remains disabled'
-            if ($Action -eq 'schedule') { return }
-        }
-    }
-    if ($Action -eq 'schedule' -and $policy -eq 'preserve') { return }
-    if ($Action -eq 'schedule' -and $policy -eq 'enabled') {
-        if ($NoService) { throw 'Client-only NoService intent excludes scheduling opt-in' }
-        . (Join-Path $PSScriptRoot 'runtime-activation.ps1')
-        $project = if ($env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT) {
-            $env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT
-        } else { (Get-Location).ProviderPath }
-        $activation = Get-VaultRuntimeActivation -Project $project
-        if ($activation.state -ceq 'configuration-empty') {
-            throw 'Vault runtime is inactive; scheduling does not enable the service'
-        }
-        $resolver = Join-Path $InstallDir 'bin\resolve-runtime.ps1'
-        if (-not (Test-Path -LiteralPath $resolver)) { throw 'Vault runtime resolver is unavailable' }
-        $previousRoot = $env:AGENT_RT_ROOT
-        try {
-            $env:AGENT_RT_ROOT = $InstallDir
-            $AgentRtPy = $null
-            . $resolver
-            if (-not $AgentRtPy) { throw 'Vault selected runtime is unavailable' }
-            $LinkPython = $AgentRtPy
-        } finally { $env:AGENT_RT_ROOT = $previousRoot }
-    }
-    if (-not (Test-Path $LinkPython)) {
-        if ($Action -eq 'schedule') { throw 'Vault selected runtime is unavailable' }
-        Write-Warn 'agent-vault venv not found -- skipping scheduled task'
-        return
-    }
-    if ($policy -eq 'enabled' -and -not (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue)) {
-        throw 'Vault scheduling explicitly enabled but ScheduledTasks module unavailable'
-    }
+function Publish-VaultServiceLauncher {
+    param([string]$QualifiedUv, [string]$RuntimeRoot = $InstallDir,
+          [scriptblock]$BeforeWrite, [scriptblock]$AfterHelper, [scriptblock]$Capture)
     $launcherItem = $null
     try { $launcherItem = Get-Item -LiteralPath $TaskLauncher -Force -ErrorAction Stop }
     catch [System.Management.Automation.ItemNotFoundException] {}
@@ -1459,11 +1435,11 @@ function Register-AgentVaultTask {
     # RedirectionGuard-enforcing task context would be blocked from *traversing*
     # the junction, dotfiles #637); $LinkPython is only the last-resort fallback
     # for a host where the resolver hasn't been deployed yet.
-    New-Item -ItemType Directory -Force -Path $RunDir, (Join-Path $InstallDir 'logs') | Out-Null
     $configurationProject = if ($env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT) {
         $env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT
     } else { (Get-Location).ProviderPath }
-    $serviceConfiguration = Get-VaultServiceConfiguration -Python $LinkPython -Project $configurationProject
+    $serviceConfiguration = Get-VaultServiceConfiguration -Python $LinkPython `
+        -Project $configurationProject -RuntimeRoot $RuntimeRoot -Capture $Capture
     $serviceConfigurationRoot = [string]$serviceConfiguration.root
     $serviceConfigurationPath = [string]$serviceConfiguration.config
     $nativeDefaultDirective = ''
@@ -1480,7 +1456,7 @@ $_serviceArguments += '--native-default-owner'
     } else {
         "Remove-Item Env:AGENT_VAULT_PORT -ErrorAction SilentlyContinue"
     }
-    $uv = if ($WheelProfile) { $WheelUv } else {
+    $uv = if ($QualifiedUv) { $QualifiedUv } elseif ($WheelProfile) { $WheelUv } else {
         Ensure-Uv -InstallRoot $InstallDir -AcquireIfMissing $false
     }
     if (-not $uv -or -not [IO.Path]::IsPathRooted($uv) -or -not [IO.File]::Exists($uv) -or
@@ -1488,11 +1464,27 @@ $_serviceArguments += '--native-default-owner'
         throw 'Vault service publication requires the prepared uv application.'
     }
     $binDir = Join-Path $InstallDir 'bin'
-    New-Item -ItemType Directory -Path $binDir -Force -ErrorAction Stop | Out-Null
-    foreach ($helper in @('bootstrap-uv.ps1', 'bootstrap-capture.ps1', 'bootstrap-capture.exe')) {
-        Publish-RuntimeHelperFile -Source (Join-Path $PSScriptRoot $helper) `
-            -Destination (Join-Path $binDir $helper)
+    $missingResolver = if ($QualifiedUv) {
+        "throw 'The managed Vault service resolver is unavailable.'"
+    } else {
+        "`$_py = '$($LinkPython -replace "'","''")'`n    `$_appRoot = `$_root"
     }
+    $resolverMode = if ($QualifiedUv) { ' -TraceMode read-only' } else { '' }
+    $requireAppRoot = if ($QualifiedUv) {
+        @'
+$_expectedApp = Join-Path (Split-Path -Parent $_root) '.copilot-extensions\apps\agent-vault'
+if ($_appRoot -ine $_expectedApp) { throw 'The selected Vault application is unavailable.' }
+$_current = [IO.File]::ReadAllText((Join-Path $_appRoot 'current-version')).Trim()
+if ($_current -notmatch '^[0-9][a-zA-Z0-9.+_-]{0,127}$') {
+    throw 'The current Vault application version is invalid.'
+}
+$_slot = Join-Path $_appRoot ("versions\$_current")
+if ($_py -ine (Join-Path $_slot 'Scripts\python.exe') -and
+    $_py -ine (Join-Path $_slot '.venv\Scripts\python.exe')) {
+    throw 'The resolver did not select the current Vault application version.'
+}
+'@
+    } else { '' }
     $launcherBody = @"
 `$ErrorActionPreference = 'Stop'
 `$env:PYTHONUTF8 = '1'
@@ -1502,16 +1494,16 @@ $_serviceArguments += '--native-default-owner'
 `$_appRoot = `$_root
 if (Test-Path -LiteralPath `$_resolver) {
     `$env:AGENT_RT_ROOT = `$_root
-    . `$_resolver
+    . `$_resolver$resolverMode
     `$_py = `$AgentRtPy
     if (`$_py -and `$env:AGENT_RT_ROOT) { `$_appRoot = `$env:AGENT_RT_ROOT }
     if (-not (`$_py -and (Test-Path -LiteralPath `$_py))) {
         throw 'Selected Vault runtime is unavailable; use explicit installation management.'
     }
 } else {
-    `$_py = '$($LinkPython -replace "'","''")'
-    `$_appRoot = `$_root
+    $missingResolver
 }
+$requireAppRoot
 `$_redirected = -not [string]::Equals(`$_appRoot.TrimEnd('\', '/'), `$_root.TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)
 if (`$_redirected) {
     `$_runDir = Join-Path `$_appRoot 'run'
@@ -1585,7 +1577,92 @@ $nativeDefaultDirective
 `$_exitCode = `$LASTEXITCODE
 exit `$_exitCode
 "@
+    if ($BeforeWrite) {
+        & $BeforeWrite
+    } else {
+        New-Item -ItemType Directory -Path $binDir -Force -ErrorAction Stop | Out-Null
+        New-Item -ItemType Directory -Force -Path $RunDir, (Join-Path $InstallDir 'logs') | Out-Null
+    }
+    $helpers = @('bootstrap-uv.ps1', 'bootstrap-capture.ps1', 'bootstrap-capture.exe')
+    if ($QualifiedUv) { $helpers += 'resolve-runtime.ps1' }
+    foreach ($helper in $helpers) {
+        if ($BeforeWrite) { & $BeforeWrite }
+        Publish-RuntimeHelperFile -Source (Join-Path $PSScriptRoot $helper) `
+            -Destination (Join-Path $binDir $helper)
+        if ($AfterHelper) { & $AfterHelper $helper }
+    }
+    if ($BeforeWrite) { & $BeforeWrite }
     Publish-RuntimeHelperFile -Content $launcherBody -Destination $TaskLauncher
+    if ($QualifiedUv -and [IO.File]::ReadAllText($TaskLauncher) -cne $launcherBody) {
+        throw 'Launcher publication readback was unconfirmed; inspect without replaying.'
+    }
+}
+
+function Register-AgentVaultTask {
+    if ($NoService -and $Action -ne 'schedule') {
+        Write-Skip 'agent-vault service skipped (-NoService): this host is a client only'
+        return
+    }
+    $policy = Get-WindowsScheduledTaskPolicy
+    $existing = Get-SchedulingPolicyTask -Policy $policy
+    $disabled = $existing -and $existing.State -eq 'Disabled'
+    $legacy = $existing -and (Test-LegacyVaultTask -Task $existing)
+    if ($policy -eq 'enabled') {
+        $ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        if ($existing -and -not $disabled) {
+            Assert-VaultTaskPrincipal -Task $existing -OwnerSid $ownerSid
+        }
+    }
+    if ($policy -eq 'absent') {
+        if ($existing) {
+            if (-not $legacy) { Assert-OwnedVaultTask -Task $existing }
+            if ($disabled -and $Action -eq 'schedule') {
+                throw 'Disabled Vault task retains a startup hold; clear that intent explicitly before task retirement'
+            }
+            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+            $existing = $null
+        }
+        Write-Ok 'Vault scheduling absent; service and state preserved'
+        if ($Action -eq 'schedule') { return }
+    }
+    if ($existing) {
+        if ($policy -eq 'enabled' -and -not $legacy) { Assert-OwnedVaultTask -Task $existing }
+        if ($disabled) {
+            Write-Skip 'Vault scheduled task autostart remains disabled'
+            if ($Action -eq 'schedule') { return }
+        }
+    }
+    if ($Action -eq 'schedule' -and $policy -eq 'preserve') { return }
+    if ($Action -eq 'schedule' -and $policy -eq 'enabled') {
+        if ($NoService) { throw 'Client-only NoService intent excludes scheduling opt-in' }
+        . (Join-Path $PSScriptRoot 'runtime-activation.ps1')
+        $project = if ($env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT) {
+            $env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT
+        } else { (Get-Location).ProviderPath }
+        $activation = Get-VaultRuntimeActivation -Project $project
+        if ($activation.state -ceq 'configuration-empty') {
+            throw 'Vault runtime is inactive; scheduling does not enable the service'
+        }
+        $resolver = Join-Path $InstallDir 'bin\resolve-runtime.ps1'
+        if (-not (Test-Path -LiteralPath $resolver)) { throw 'Vault selected runtime is unavailable' }
+        $previousRoot = $env:AGENT_RT_ROOT
+        try {
+            $env:AGENT_RT_ROOT = $InstallDir
+            $AgentRtPy = $null
+            . $resolver
+            if (-not $AgentRtPy) { throw 'Vault selected runtime is unavailable' }
+            $LinkPython = $AgentRtPy
+        } finally { $env:AGENT_RT_ROOT = $previousRoot }
+    }
+    if (-not (Test-Path $LinkPython)) {
+        if ($Action -eq 'schedule') { throw 'Vault selected runtime is unavailable' }
+        Write-Warn 'agent-vault venv not found -- skipping scheduled task'
+        return
+    }
+    if ($policy -eq 'enabled' -and -not (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue)) {
+        throw 'Vault scheduling explicitly enabled but ScheduledTasks module unavailable'
+    }
+    Publish-VaultServiceLauncher
     if ($existing -and $legacy) {
         $currentAction = New-ScheduledTaskAction `
             -Execute 'conhost.exe' `
@@ -2255,6 +2332,171 @@ function Exit-InstallLock {
     }
 }
 # === end install-transaction lock ===
+
+function Assert-VaultLauncherPath {
+    param([string]$Path, [switch]$Directory)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ([bool]$item.PSIsContainer -ne [bool]$Directory -or
+        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Launcher publication requires ordinary, unredirected files and directories.'
+    }
+}
+
+function Get-VaultLauncherHash {
+    param([string]$Path)
+    Assert-VaultLauncherPath $Path
+    (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
+}
+
+function Invoke-PublishVaultServiceLauncher {
+    $suite = Join-Path $env:USERPROFILE '.copilot-extensions'
+    $apps = Join-Path $suite 'apps'
+    $app = Join-Path $apps 'agent-vault'
+    $versions = Join-Path $app 'versions'
+    $slot = Join-Path $versions $ExpectedServiceVersion
+    $bin = Join-Path $InstallDir 'bin'
+    $sourceResolver = Join-Path $PSScriptRoot 'resolve-runtime.ps1'
+    $selector = Join-Path $suite 'install-footprint'
+    $currentVersion = Join-Path $app 'current-version'
+    $completion = Join-Path $slot '.install-complete.json'
+    $inputs = @('resolve-runtime.ps1', 'bootstrap-uv.ps1', 'bootstrap-capture.ps1', 'bootstrap-capture.exe')
+    $sourceHashes = @{}
+    $installedHashes = @{}
+    $publishedHelpers = @{}
+    Assert-VaultLauncherPath $bin -Directory
+    foreach ($name in $inputs) {
+        $sourceHashes[$name] = Get-VaultLauncherHash (Join-Path $PSScriptRoot $name)
+        $destination = Join-Path $bin $name
+        if (Test-Path -LiteralPath $destination) {
+            $installedHashes[$name] = Get-VaultLauncherHash $destination
+        }
+    }
+    if ($installedHashes['resolve-runtime.ps1'] -ine $ExpectedResolverSha256) {
+        throw 'Launcher publication refused: the reviewed installed resolver changed.'
+    }
+    $observeSelection = {
+        foreach ($directory in @($env:USERPROFILE, $suite, $apps, $app, $versions, $slot, $InstallDir, $bin)) {
+            Assert-VaultLauncherPath $directory -Directory
+        }
+        foreach ($marker in @($selector, $currentVersion, $completion)) {
+            Assert-VaultLauncherPath $marker
+        }
+        if ([IO.File]::ReadAllText($selector) -cnotin @('new', "new`n", "new`r`n") -or
+            [IO.File]::ReadAllText($currentVersion).Trim() -cne $ExpectedServiceVersion -or
+            (Get-Content -LiteralPath $completion -Raw | ConvertFrom-Json).version -cne $ExpectedServiceVersion) {
+            throw 'Launcher publication refused: the selected application version changed or is incomplete.'
+        }
+        Get-VaultLauncherHash $completion
+    }
+    $completionHash = & $observeSelection
+    $selectionFence = {
+        if ((& $observeSelection) -ine $completionHash) {
+            throw 'Launcher publication refused: the selected completion record changed.'
+        }
+        if ((Get-VaultLauncherHash $TaskLauncher) -ine $ExpectedLauncherSha256 -or
+            (Get-VaultLauncherHash $PreparedServiceUv) -ine $ExpectedServiceUvSha256) {
+            throw 'Launcher publication refused: the reviewed launcher or UV changed.'
+        }
+        foreach ($name in $inputs) {
+            $destination = Join-Path $bin $name
+            if ((Get-VaultLauncherHash (Join-Path $PSScriptRoot $name)) -ine $sourceHashes[$name]) {
+                throw 'Launcher publication refused: an owning payload input changed.'
+            }
+            if (Test-Path -LiteralPath $destination) {
+                $hash = Get-VaultLauncherHash $destination
+                $prior = if ($name -ceq 'resolve-runtime.ps1') {
+                    $ExpectedResolverSha256
+                } else { $installedHashes[$name] }
+                if ($hash -ine $prior -and
+                    (-not $publishedHelpers.ContainsKey($name) -or $hash -ine $sourceHashes[$name])) {
+                    throw 'Launcher publication refused: an installed helper changed.'
+                }
+            } elseif ($name -ceq 'resolve-runtime.ps1' -or $installedHashes.ContainsKey($name) -or
+                      $publishedHelpers.ContainsKey($name)) {
+                throw 'Launcher publication refused: an installed helper disappeared.'
+            }
+        }
+    }
+    & $selectionFence
+    if ($PreparedServiceUv -match '[\r\n\x00]|[\\/]WindowsApps[\\/]' -or
+        [IO.Path]::GetPathRoot($PreparedServiceUv) -notmatch '^[A-Za-z]:[\\/]$') {
+        throw 'Launcher publication requires a prepared absolute UV executable.'
+    }
+    $previousRoot = $env:AGENT_RT_ROOT
+    try {
+        $env:AGENT_RT_ROOT = $InstallDir
+        $AgentRtPy = $null
+        . $sourceResolver -TraceMode read-only
+        if ($env:AGENT_RT_ROOT -ine $app -or -not $AgentRtPy -or
+            ($AgentRtPy -ine (Join-Path $slot 'Scripts\python.exe') -and
+             $AgentRtPy -ine (Join-Path $slot '.venv\Scripts\python.exe'))) {
+            throw 'Launcher publication requires the canonical resolver to select the exact application slot.'
+        }
+        $LinkPython = $AgentRtPy
+    } finally {
+        $env:AGENT_RT_ROOT = $previousRoot
+    }
+    $scriptDir = Split-Path -Parent $LinkPython
+    Assert-VaultLauncherPath $scriptDir -Directory
+    if ((Split-Path -Leaf (Split-Path -Parent $scriptDir)) -eq '.venv') {
+        Assert-VaultLauncherPath (Split-Path -Parent $scriptDir) -Directory
+    }
+    $pythonHash = Get-VaultLauncherHash $LinkPython
+    $beforeWrite = {
+        & $selectionFence
+        if ((Get-VaultLauncherHash $LinkPython) -ine $pythonHash) {
+            throw 'Launcher publication refused: the selected interpreter changed.'
+        }
+    }
+    . (Join-Path $PSScriptRoot 'bootstrap-capture.ps1')
+    . (Join-Path $PSScriptRoot 'bootstrap-uv.ps1')
+    $budget = Get-UvRuntimeAdmissionBudget
+    $invoke = {
+        param([string]$FilePath, [string[]]$ArgList, [hashtable]$Environment)
+        Invoke-BootstrapOwnedCapture -FilePath $FilePath -ArgList $ArgList -Environment $Environment `
+            -TimeoutMilliseconds $budget.TimeoutMilliseconds -CleanupMilliseconds $budget.CleanupMilliseconds
+    }
+    $prepared = Resolve-UvRuntimePython -ExpectedPython $LinkPython -UvPath $PreparedServiceUv -InvokeCaptured $invoke
+    if ($prepared.Status -cne 'selected' -or $prepared.Python -cne $LinkPython) {
+        throw 'Launcher publication could not verify the selected offline interpreter.'
+    }
+    $afterHelper = { param([string]$Name) $publishedHelpers[$Name] = $true }
+    Publish-VaultServiceLauncher -QualifiedUv $PreparedServiceUv -RuntimeRoot $app `
+        -BeforeWrite $beforeWrite -AfterHelper $afterHelper -Capture $invoke
+    $readbackHashes = [ordered]@{}
+    foreach ($name in $inputs) {
+        $readbackHashes[$name] = Get-VaultLauncherHash (Join-Path $bin $name)
+        if ($readbackHashes[$name] -ine $sourceHashes[$name]) {
+            throw 'Launcher publication readback was unconfirmed; inspect without replaying.'
+        }
+    }
+    $launcherHash = Get-VaultLauncherHash $TaskLauncher
+    try {
+        if ((& $observeSelection) -ine $completionHash -or
+            (Get-VaultLauncherHash $LinkPython) -ine $pythonHash) {
+            throw 'Selected application evidence changed.'
+        }
+    } catch {
+        throw 'Launcher files were written, but selection changed or could not be verified at readback; inspect without replaying.'
+    }
+    [pscustomobject]@{
+        Schema = 'agent-vault.windows-launcher-publication'; Version = 1
+        State = 'published'; ObservedVersion = $ExpectedServiceVersion
+        LauncherSha256 = $launcherHash
+        HelperSha256 = $readbackHashes
+    } | ConvertTo-Json -Compress
+}
+
+# Installer action entrypoint.
+if ($launcherOnly) {
+    Assert-VaultLauncherPath $env:USERPROFILE -Directory
+    Assert-VaultLauncherPath $InstallDir -Directory
+    $lock = Join-Path $InstallDir '.install.lock'
+    if (Test-Path -LiteralPath $lock) { Assert-VaultLauncherPath $lock }
+    if (-not (Enter-InstallLock)) { throw 'Could not acquire the Vault installer lock.' }
+    try { Invoke-PublishVaultServiceLauncher } finally { Exit-InstallLock }
+    exit 0
+}
 
 $ScriptDir = $PSScriptRoot
 . (Join-Path $ScriptDir 'versioned_runtime_native.ps1')
