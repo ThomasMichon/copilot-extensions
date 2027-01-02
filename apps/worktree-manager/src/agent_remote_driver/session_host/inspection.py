@@ -64,6 +64,10 @@ def _validate(value: Any, nonce: str, child_pid: int) -> bool:
         return False
     if type(value.get("turn_tracking_reliable", False)) is not bool:
         return False
+    if "next_client_request_id" in value:
+        next_id = value["next_client_request_id"]
+        if type(next_id) is not int or not 0 <= next_id < 2**53:
+            return False
     if "last_child_frame_age_s" not in value:
         return False
     age = value["last_child_frame_age_s"]
@@ -131,6 +135,8 @@ def probe_result(
     )
     snapshot = {key: value[key] for key in keys}
     snapshot["turn_tracking_reliable"] = value.get("turn_tracking_reliable") is True
+    if "next_client_request_id" in value:
+        snapshot["next_client_request_id"] = value["next_client_request_id"]
     return {
         "state": "responsive", "rtt_s": time.monotonic() - started,
         "nonce": nonce, "snapshot": snapshot,

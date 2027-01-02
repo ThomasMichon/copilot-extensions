@@ -844,7 +844,9 @@ class _SessionStartMixin:
                         )
                         raise
 
-            publish(session, client=client)
+            from .acp_turn_continuity import bind_legacy_untracked_recorder
+
+            publish(session, client=bind_legacy_untracked_recorder(self._db, session, client))
             session.acp_session_id = acp_sid
             publish(session, status=SessionStatus.IDLE)
             if session.event_log:

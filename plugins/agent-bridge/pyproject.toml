@@ -18,7 +18,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-bridge"
-version = "0.25.44-dev1"
+version = "0.25.45-dev1"
 description = "Persistent inter-agent communication service for Copilot CLI"
 readme = "README.md"
 license = "MIT"
@@ -69,6 +69,9 @@ dependencies = [
     "agent-worktree-identity",
     "agent-venue-copilot",
     "agent-killswitch",
+    "aiohttp>=3.14.4,<4",
+    "cryptography>=44",
+    "joserfc>=1.7.5,<2",
 ]
 
 [tool.uv.sources]

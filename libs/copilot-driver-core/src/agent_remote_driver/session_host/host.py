@@ -164,15 +164,11 @@ class SessionHost:
         # signal, never parsing ACP frames.
         self._active_reap_since_seq = 0
         # Protocol-aware turn state (observational only -- see ``_observe_frame``).
-        # The set of ``session/prompt`` JSON-RPC request ids the host has seen
-        # written toward the child but not yet answered; non-empty == a turn is
-        # genuinely in flight. Used ONLY to make front-less reap decisions
-        # turn-boundary-accurate -- so a long turn that falls *silent* (a slow
-        # test emitting no output) is held as in-progress rather than mistaken
-        # for idle. Frames are still relayed verbatim; this never gates, rewrites
-        # or drops them, and any unparseable/unknown frame leaves the state
-        # unchanged (fail-safe: uncertainty biases toward "in a turn" -> hold).
+        # Tracks unanswered ``session/prompt`` request ids and the monotonic client
+        # request-id high-water mark so reattaching frontends avoid id collisions.
         self._inflight_prompt_ids: set[object] = set()
+        self._inflight_request_ids: set[object] = set()
+        self._next_client_request_id = 0
         # Per-direction NDJSON carry: the bridge relays client->agent bytes in
         # bounded chunks that can split one JSON-RPC line, so a partial tail is
         # held until its newline (mirroring the child's own line framing).
@@ -425,6 +421,7 @@ class SessionHost:
                 await front.channel.send(proto.MsgType.PONG, encode({
                     "contract": CONTRACT, "version": 1, "nonce": inspection_nonce,
                     **self._inspection_snapshot(),
+                    "next_client_request_id": self._next_client_request_id,
                 }))
             return
         if first is None or first[0] != proto.MsgType.ATTACH:
@@ -637,22 +634,10 @@ class SessionHost:
         return bool(self._inflight_prompt_ids) or not self._turn_tracking_reliable
 
     def _observe_frame(self, raw: bytes, *, to_child: bool) -> bool:
-        """Best-effort, tolerant peek at relayed ACP bytes to track whether a
-        ``session/prompt`` turn is in flight. Returns True iff these bytes closed
-        the last outstanding turn (a boundary was just reached).
+        """Best-effort peek at relayed ACP bytes to track whether a prompt turn is in flight.
 
-        Bytes are reassembled into newline-delimited lines per direction, so a
-        frame split across relay chunks is classified once complete. A line
-        longer than the framing bound cannot be classified; tracking is then
-        latched unreliable and the turn held (never inferred idle).
-
-        Future-compatible by construction: it keys only off JSON-RPC structural
-        invariants (a request carries ``method`` + ``id``; a response carries
-        ``id`` + ``result``/``error`` and no ``method``) plus the stable
-        ``session/prompt`` method name, and silently ignores complete lines it
-        cannot classify -- notifications, unknown methods, batch arrays or
-        non-JSON. It never raises and never mutates the frame; the caller relays
-        the bytes verbatim regardless.
+        Reassembles newline-delimited JSON-RPC lines per direction without mutating
+        relayed bytes; lines exceeding the framing bound latch tracking unreliable.
         """
         was_in_turn = self._turn_in_flight
         carry = self._observe_carry[to_child]
@@ -707,17 +692,25 @@ class SessionHost:
         mid = msg.get("id")
         if mid is None:
             return
-        if to_child:
-            # client -> agent: a prompt REQUEST opens a turn.
-            if msg.get("method") == self._PROMPT_METHOD:
-                try:
+        if to_child and "method" in msg:
+            if type(mid) is int and 0 <= mid < (1 << 53) - 1:
+                self._next_client_request_id = max(self._next_client_request_id, mid + 1)
+            try:
+                is_prompt = msg.get("method") == self._PROMPT_METHOD
+                if mid in self._inflight_prompt_ids or (is_prompt and mid in self._inflight_request_ids):
+                    self._lose_turn_tracking()
+                elif is_prompt:
                     self._inflight_prompt_ids.add(mid)
-                except TypeError:
-                    pass  # unhashable id -- ignore (fail-safe)
-        elif "method" not in msg and ("result" in msg or "error" in msg):
-            # agent -> client: a RESPONSE to a tracked prompt closes it.
+                if len(self._inflight_request_ids) >= 512:
+                    self._lose_turn_tracking()
+                else:
+                    self._inflight_request_ids.add(mid)
+            except TypeError:
+                pass
+        elif not to_child and "method" not in msg and ("result" in msg or "error" in msg):
             try:
                 self._inflight_prompt_ids.discard(mid)
+                self._inflight_request_ids.discard(mid)
             except TypeError:
                 pass
 
