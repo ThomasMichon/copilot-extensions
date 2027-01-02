@@ -508,6 +508,11 @@ def prune_registry_wheel_cache(
 
 
 def _transport_key_sha256(tk: tuple[Any, ...]) -> str:
+    # Windows can enumerate the same trusted CAs in a different order per process.
+    # Normalize only the persistent cache key, not the live acquisition context.
+    tls = json.loads(tk[-1])
+    tls["certificates"].sort()
+    tk = (*tk[:-1], json.dumps(tls, sort_keys=True))
     return hashlib.sha256(json.dumps(tk, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 

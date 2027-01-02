@@ -849,7 +849,6 @@ def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(
     fn_b, sh_b, body_b, path_b, ev_b = _make_whl("beta-pkg", "2.0.0")
     fn_b2, sh_b2, body_b2, path_b2, ev_b2 = _make_whl("beta-pkg", "2.1.0")
     policy_id = "sha256:" + "a" * 64
-    tk_hash = "b" * 64
     cutoff = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
     cutoffs = {"alpha-pkg": cutoff, "beta-pkg": cutoff}
     by_fn = {fn_a: (path_a, ev_a), fn_b: (path_b, ev_b), fn_b2: (path_b2, ev_b2)}
@@ -905,6 +904,16 @@ def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(
         "procutil": ModuleType("test_procutil"),
     }
     kw = dict(base_kw)
+
+    def cache_key(*certificates: str) -> str:
+        feed = SimpleNamespace(feeds=kw["feeds"], download_origins=(), proxies={}, context=kw["ssl_context"])
+        record = acquisition_mod._tls_record(feed.context)
+        record["certificates"] = list(certificates)
+        with monkeypatch.context() as patch:
+            patch.setattr(acquisition_mod, "_tls_record", lambda _ctx: record)
+            return closed._transport_key_sha256(closed._transport_key(feed))
+
+    tk_hash = cache_key("YQ==", "Yg==")
     rows_v1 = [
         {"name": "alpha-pkg", "filename": fn_a, "sha256": sh_a},
         {"name": "beta-pkg", "filename": fn_b, "sha256": sh_b},
@@ -1021,13 +1030,13 @@ def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(
         res_mgr = closed.acquire_with_registry_cache(
             owner, [rows_v1[0]], cutoffs, acquire_fn=_fake_acquire,
             kwargs={**base_kw, "policy_id": pol_mgr["policyId"], "deadline": time.monotonic() + 60.0},
-            transport_key_sha256=tk_hash, cache_dir=cache_dir,
+            transport_key_sha256=cache_key("Yg==", "YQ=="), cache_dir=cache_dir,
         )
         assert downloaded_batches == []
         assert res_mgr[0][2]["policy_id"] == pol_mgr["policyId"]
 
     hits_diff_tk, misses_diff_tk = closed.lookup_registry_wheel_cache(
-        cache_dir, [rows_v1[0]], transport_key_sha256="f" * 64, cutoffs=cutoffs,
+        cache_dir, [rows_v1[0]], transport_key_sha256=cache_key("YQ==", "Yw=="), cutoffs=cutoffs,
     )
     assert hits_diff_tk == {} and len(misses_diff_tk) == 1
     strict_cutoff = {"alpha-pkg": datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)}
