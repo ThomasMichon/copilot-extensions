@@ -409,6 +409,18 @@ def _assert_launcher_only_publication(fixture: ServiceFixture, shell: str, tmp_p
             engine.mkdir(parents=True)
             canonical_engine = SCRIPTS.parents[2] / "libs/installer-engine/installer-engine.ps1"
             shutil.copyfile(canonical_engine, engine / "installer-engine.ps1")
+            original_installer = scripts / "install.ps1"
+            race_installer = scripts / "race-install.ps1"
+            source = original_installer.read_text(encoding="utf-8-sig")
+            readback = "    $launcherHash = Get-VaultLauncherHash $TaskLauncher\n"
+            assert source.count(readback) == 1
+            race_installer.write_text(
+                source.replace(
+                    readback,
+                    f"    [IO.File]::WriteAllText({_quote(current)}, '3.0.0')\n" + readback,
+                ),
+                encoding="utf-8-sig",
+            )
             harness = tmp_path / "publish-only.ps1"
             hashes = {
                 path: hashlib.sha256(path.read_bytes()).hexdigest()
@@ -422,25 +434,17 @@ def _assert_launcher_only_publication(fixture: ServiceFixture, shell: str, tmp_p
                 "function Unregister-ScheduledTask { throw 'task mutation forbidden' }\n"
                 "function Start-ScheduledTask { throw 'task start forbidden' }\n"
                 "function Stop-ScheduledTask { throw 'task stop forbidden' }\n"
+                "function global:Get-FileHash { throw 'hash cmdlet must not be imported' }\n"
                 f"$oldHash='{hashes[launcher]}'\n"
-                "if ($env:FIXTURE_REFUSE -eq 'race') {\n"
-                "  function global:Get-FileHash {\n"
-                "    param([string]$LiteralPath, [string]$Algorithm)\n"
-                "    $actual = Microsoft.PowerShell.Utility\\Get-FileHash "
-                "-LiteralPath $LiteralPath -Algorithm $Algorithm\n"
-                f"    if ($LiteralPath -ieq {_quote(launcher)} -and $actual.Hash -ine $oldHash) {{\n"
-                f"      [IO.File]::WriteAllText({_quote(current)}, '3.0.0')\n"
-                "    }\n"
-                "    $actual\n"
-                "  }\n"
-                "}\n"
+                f"$installer = if ($env:FIXTURE_REFUSE -eq 'race') {{{_quote(race_installer)}}} "
+                f"else {{{_quote(original_installer)}}}\n"
                 "$expected = if ($env:FIXTURE_REFUSE -eq 'digest') {'0' * 64} else {$oldHash}\n"
                 "if ($env:FIXTURE_LAUNCHER_HASH) {$expected=$env:FIXTURE_LAUNCHER_HASH}\n"
                 f"$resolverHash='{hashes[resolver]}'\n"
                 "if ($env:FIXTURE_RESOLVER_HASH) {$resolverHash=$env:FIXTURE_RESOLVER_HASH}\n"
                 "$version = if ($env:FIXTURE_REFUSE -eq 'version') {'1.0.0'} else {'2.0.0'}\n"
                 "$preview = @{DryRun = ($env:FIXTURE_REFUSE -eq 'preview')}\n"
-                f"& {_quote(scripts / 'install.ps1')} -Action publish-service-launcher "
+                "& $installer -Action publish-service-launcher "
                 "-ExpectedLauncherSha256 $expected -ExpectedResolverSha256 $resolverHash "
                 f"-ExpectedServiceVersion $version -PreparedServiceUv {_quote(fixture.uv)} "
                 f"-ExpectedServiceUvSha256 '{hashes[fixture.uv]}' @preview\n"

@@ -2364,7 +2364,13 @@ function Assert-VaultLauncherPath {
 function Get-VaultLauncherHash {
     param([string]$Path)
     Assert-VaultLauncherPath $Path
-    (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $digest = [Security.Cryptography.SHA256]::Create()
+        try {
+            [BitConverter]::ToString($digest.ComputeHash($stream)).Replace('-', '')
+        } finally { $digest.Dispose() }
+    } finally { $stream.Dispose() }
 }
 
 function Invoke-PublishVaultServiceLauncher {
