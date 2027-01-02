@@ -202,12 +202,16 @@ completion too. The Installer Engine owner can call
 from outside the installation using an admitted prepared application, the
 original Source/profile binding and an external cleanup receipt. The artifact
 helper comes from the prepared application, not generic installer payloads or
-the slot being retired. Short staging checks for seal support before allocating
-a slot. Retirement checks logical selection, live processes and the physical
-slot under the existing construction, retention and publication
+the slot being retired. The current installer verifies the helper's carried
+source bytes before executing them. Short staging checks for that support
+before allocating a slot. Retirement checks logical selection, live
+processes and the physical slot under the existing construction, retention and publication
 leases. It does not inspect or change public launchers, or require the original
 publisher's interpreter. Existing unsealed, selected, live or published slots
 remain ineligible. The publication owner handles launcher withdrawal separately.
+Retry uses the same external cleanup receipt: its exact identity must match
+the issuance record published in the owner-controlled installation root under
+the generation lease.
 
 The optional [protected installation-owner entry](protected-installation.md)
 composes the existing prepared-application constructor through an independently

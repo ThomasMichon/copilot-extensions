@@ -4115,6 +4115,7 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     monkeypatch.setenv("UV_OFFLINE", "1")
     monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
     root = tmp_path / "app"
+    root.mkdir(mode=0o700)
     legacy = root / "versions" / "0.9"
     old_python = legacy / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     old_python.parent.mkdir(parents=True)
@@ -4242,9 +4243,22 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     deadline = time.monotonic() + 60
     with pytest.raises(ValueError, match="external prepared application"):
         retire_owner.retire_unpublished(slot, binding, cleanup_receipt, deadline=deadline)
-    assert _module_path(sys.modules["_application_artifacts"]).samefile(
-        prepared_app / "runtime" / "runtime_application_artifacts.py",
+    foreign_owner = tmp_path / "foreign-owner"
+    (foreign_owner / "runtime").mkdir(parents=True)
+    (foreign_owner / "runtime" / artifact_helper.name).write_text(
+        'raise AssertionError("unverified owner code must not execute")\n', encoding="utf-8",
     )
+    with pytest.raises(ValueError, match="artifact owner is unverified"):
+        retire_owner.retire_unpublished(foreign_owner, binding, cleanup_receipt, deadline=deadline)
+    artifacts = retire_owner._artifacts(prepared_app)
+    assert _module_path(artifacts).samefile(artifact_helper)
+    if os.name != "nt":
+        root.chmod(0o770)
+        try:
+            with pytest.raises(PermissionError, match="owner-controlled installation root"):
+                retire(binding, cleanup_receipt, deadline=deadline)
+        finally:
+            root.chmod(0o700)
     with pytest.raises(ValueError, match="selector names the short candidate"):
         retire(binding, cleanup_receipt, deadline=deadline)
     selectors[0].write_bytes(b"0.9\n")
@@ -4263,7 +4277,11 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
         retire(binding, cleanup_receipt, deadline=deadline)
     published.unlink()
     saved_seal = tmp_path / "original-seal.json"
+    unissued = tmp_path / "unissued-cleanup.json"
+    artifacts.prepare_cleanup(slot, binding, unissued, deadline=deadline, logical_version=version)
     seal.rename(saved_seal)
+    with pytest.raises(ValueError, match="receipt was not issued"):
+        retire(binding, unissued, deadline=deadline)
     with pytest.raises(FileNotFoundError):
         retire(binding, cleanup_receipt, deadline=deadline)
     saved_seal.rename(seal)
@@ -4289,6 +4307,14 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
             with pytest.raises(PermissionError, match="fixture removal interrupted"):
                 retire(binding, cleanup_receipt, deadline=deadline)
         original_cleanup = cleanup_receipt.read_bytes()
+        copied_cleanup = tmp_path / "copied-cleanup.json"
+        cleanup_receipt.rename(copied_cleanup)
+        shutil.copy2(copied_cleanup, cleanup_receipt)
+        try:
+            with pytest.raises(ValueError, match="original issued receipt"):
+                retire(binding, cleanup_receipt, deadline=deadline)
+        finally:
+            copied_cleanup.replace(cleanup_receipt)
         retire(binding, cleanup_receipt, deadline=deadline)
         assert cleanup_receipt.read_bytes() == original_cleanup
     assert not slot.exists() and cleanup_receipt.is_file()

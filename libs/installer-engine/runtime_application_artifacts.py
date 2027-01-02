@@ -6,6 +6,7 @@ custody. These callbacks neither acquire that authority nor stop any process.
 from __future__ import annotations
 
 from contextlib import closing
+from dataclasses import asdict
 import hashlib
 import json
 import math
@@ -15,13 +16,16 @@ import re
 import stat
 import sys
 import time
-from typing import Any
+from types import ModuleType
+from typing import TYPE_CHECKING, Any
 
 from installer_dependency_config import native_retained_path
 from installer_wheel_inputs import _inspect_row_list
 
+if TYPE_CHECKING:
+    from installer_engine_short_slot import ShortApplicationSlot
+
 INVENTORY = ".application-artifacts.json"
-SHORT_ARTIFACTS_VERSION = 1
 _CONTROLS = (INVENTORY, ".install-complete.json", "install-success.json")
 _MAX_ENTRIES = 65536
 _MAX_RECORD_BYTES = 32 << 20
@@ -201,13 +205,15 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _record(path: Path, deadline: float) -> dict[str, Any]:
+def _record(path: Path, deadline: float, *, digest: str | None = None) -> dict[str, Any]:
     before = _state(path, deadline)
     if (
         before["kind"] != "file" or before["size"] > _MAX_RECORD_BYTES
         or _native(path).lstat().st_nlink != 1
     ):
         raise ValueError("application artifact record is not a bounded ordinary file")
+    if digest is not None and before["digest"] != digest:
+        raise RuntimeError("Issued short retirement record changed")
     with _native(path).open("rb") as stream:
         content = stream.read(_MAX_RECORD_BYTES + 1)
     if len(content) > _MAX_RECORD_BYTES or _state(path, deadline) != before:
@@ -313,7 +319,7 @@ def prepare_cleanup(
 
 def remove_from_receipt(
     slot: Path, binding: dict[str, str], receipt: Path, *, deadline: float,
-    logical_version: str | None = None,
+    logical_version: str | None = None, _digest: str | None = None,
 ) -> None:
     """Finite cleanup callback under canonical custody; missing originals permit partial retry."""
     if any(Path(value).resolve().is_relative_to(slot.resolve()) for value in (
@@ -321,7 +327,7 @@ def remove_from_receipt(
     )):
         raise ValueError("application cleanup owner and receipt must be outside its candidate")
     expected = _base(slot, binding, deadline, logical_version)
-    record = _record(receipt, deadline)
+    record = _record(receipt, deadline, digest=_digest)
     if (
         set(record) != {*expected, "schema", "directory", "entries"}
         or record.get("schema") != "installer-engine.application-cleanup"
@@ -351,3 +357,81 @@ def remove_from_receipt(
         raise RuntimeError("application cleanup candidate changed before final removal")
     _native(slot).rmdir()
     _deadline(deadline)
+
+
+def retire_unpublished(
+    candidate: ShortApplicationSlot, runtime: ModuleType, binding: dict[str, str],
+    receipt: Path, *, deadline: float,
+) -> None:
+    root, version, slot = candidate.root, candidate.version, candidate.path
+    if not receipt.is_absolute() or ".." in receipt.parts or any(
+        Path(path).resolve().is_relative_to(root.resolve())
+        for path in (__file__, sys.executable, sys.prefix, receipt)
+    ):
+        raise ValueError("Short retirement requires an external owner and receipt.")
+    _deadline(deadline)
+    _plain(slot.parent)
+    if os.name != "nt":
+        info = root.lstat()
+        if info.st_uid != getattr(os, "geteuid")() or info.st_mode & 0o022:
+            raise PermissionError("Short retirement requires an owner-controlled installation root.")
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    issued = root / f".retirement-{slot.name}.json"
+
+    def check() -> None:
+        _deadline(deadline)
+
+    def unselected() -> None:
+        candidate._guard()
+        if os.path.lexists(_native(slot / "install-success.json")):
+            raise ValueError("Published short application retirement requires its publication owner.")
+        link = runtime.current_link(root)
+        target = runtime._link_target(link)
+        if (target is None and runtime._is_link(link)) or (
+            target is not None and runtime._slot_of_path(str(target), str(slot.parent), {slot.name})
+        ):
+            raise RuntimeError("Short application candidate is selected.")
+        protected = runtime._gc_protected_versions(root, None, True, runtime.CURRENT_LINK, check=check)
+        live = runtime._leases.versions_with_live_process(
+            root, versions=lambda _root, **_kw: (slot.name, version),
+            recorded=runtime._recorded_live_versions, pids=runtime._iter_all_pids,
+            running=runtime._running_pids, probes=(runtime._pid_cmdline_argv0, runtime._pid_image_path),
+            slot_of_path=runtime._slot_of_path, versions_abs=str(slot.parent), check=check,
+        )
+        if protected.intersection((slot.name, version.lower())) or live:
+            raise RuntimeError("Short application candidate is selected or in use.")
+
+    def state(path: Path, bound: int) -> Any:
+        return publication.state_path(_native(path), private=True, max_bytes=bound)
+
+    with runtime._cleanup_lease(root, version) as admitted:
+        if not admitted:
+            raise RuntimeError("Short application candidate retirement is busy.")
+        unselected()
+        issued_state = state(issued, 4096)
+        if issued_state is None:
+            if os.path.lexists(_native(receipt)):
+                raise ValueError("Short retirement receipt was not issued for this generation.")
+            if (
+                candidate.reader.find_short_runtime_slot(slot.parent, version) != slot
+                or runtime._check_admission_at(slot, version, payload_hash=binding["payload_hash"])
+                != runtime.ADMIT_REUSE
+            ):
+                raise ValueError("Short application retirement requires exact completed construction.")
+            prepare_cleanup(slot, binding, receipt, deadline=deadline, logical_version=version)
+        receipt_state = state(receipt, _MAX_RECORD_BYTES)
+        if receipt_state is None:
+            raise ValueError("Issued short retirement receipt is missing.")
+        evidence = {"receipt": str(receipt), "state": asdict(receipt_state)}
+        if issued_state is None:
+            with os.fdopen(publication._created_file(_native(issued)), "w", encoding="utf-8") as stream:
+                json.dump(evidence, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            issued_state = state(issued, 4096)
+        if issued_state is None or _record(issued, deadline) != evidence or state(issued, 4096) != issued_state:
+            raise ValueError("Short retirement requires its original issued receipt.")
+        unselected()
+        remove_from_receipt(
+            slot, binding, receipt, deadline=deadline, logical_version=version, _digest=receipt_state.digest,
+        )

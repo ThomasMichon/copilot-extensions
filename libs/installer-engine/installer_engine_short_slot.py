@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
 import stat
-import sys
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, cast
 
@@ -19,6 +19,8 @@ import versioned_runtime as runtime
 
 if TYPE_CHECKING:
     from installer_wheel_snapshot import WheelInstallInputs, WheelReuseInputs
+
+_ARTIFACT_OWNER_SHA256 = "2a240478176ffd2c07909b9ba726739282dd2dfdf05565a3d889577590c071ab"
 
 
 def guardian_identity(api: ModuleType, candidate: Path | None) -> dict[str, Any]:
@@ -205,16 +207,21 @@ class ShortApplicationSlot:
         )
 
     def _artifacts(self, owner: Path) -> ModuleType:
-        from runtime_application_install import _artifacts, _read, publication_directory
+        from runtime_application_install import _read, publication_directory
 
         tools = publication_directory(owner / "runtime")
         if tools.resolve().is_relative_to(self.root.resolve()):
             raise ValueError("Short application artifacts require an external prepared application.")
-        if _read(tools / "runtime_application_artifacts.py", limit=1 << 20) is None:
+        path = tools / "runtime_application_artifacts.py"
+        source = _read(path, limit=1 << 20)
+        if source is None:
             raise ValueError("Prepared application is missing its artifact owner.")
-        artifacts = _artifacts(owner)
-        if getattr(artifacts, "SHORT_ARTIFACTS_VERSION", None) != 1:
-            raise ValueError("Prepared application does not support sealed short artifacts.")
+        source = source.replace(b"\r\n", b"\n")
+        if hashlib.sha256(source).hexdigest() != _ARTIFACT_OWNER_SHA256:
+            raise ValueError("Prepared application artifact owner is unverified.")
+        artifacts = ModuleType("_short_application_artifacts")
+        artifacts.__file__ = str(path)
+        exec(compile(source, str(path), "exec"), vars(artifacts))
         return artifacts
 
     def seal(self, owner: Path, binding: dict[str, str], *, deadline: float) -> None:
@@ -226,53 +233,7 @@ class ShortApplicationSlot:
 
     def retire_unpublished(self, owner: Path, binding: dict[str, str], receipt: Path, *, deadline: float) -> None:
         """Use an admitted prepared application to retire one unpublished staging generation."""
-        if not receipt.is_absolute() or ".." in receipt.parts or any(
-            Path(path).resolve().is_relative_to(self.root.resolve())
-            for path in (__file__, sys.executable, sys.prefix, receipt)
-        ):
-            raise ValueError("Short retirement requires an external owner and receipt.")
-        artifacts = self._artifacts(owner)
-        artifacts._deadline(deadline)
-        artifacts._plain(self.path.parent)
-
-        def check() -> None:
-            artifacts._deadline(deadline)
-
-        def unselected() -> None:
-            self._guard()
-            if self._stat(self.path / "install-success.json") is not None:
-                raise ValueError("Published short application retirement requires its publication owner.")
-            link = runtime.current_link(self.root)
-            target = runtime._link_target(link)
-            if (target is None and runtime._is_link(link)) or (
-                target is not None and runtime._slot_of_path(str(target), str(self.path.parent), {self.path.name})
-            ):
-                raise RuntimeError("Short application candidate is selected.")
-            protected = runtime._gc_protected_versions(self.root, None, True, runtime.CURRENT_LINK, check=check)
-            live = runtime._leases.versions_with_live_process(
-                self.root, versions=lambda _root, **_kw: (self.path.name, self.version),
-                recorded=runtime._recorded_live_versions, pids=runtime._iter_all_pids,
-                running=runtime._running_pids, probes=(runtime._pid_cmdline_argv0, runtime._pid_image_path),
-                slot_of_path=runtime._slot_of_path, versions_abs=str(self.path.parent), check=check,
-            )
-            if protected.intersection((self.path.name, self.version.lower())) or live:
-                raise RuntimeError("Short application candidate is selected or in use.")
-
-        with runtime._cleanup_lease(self.root, self.version) as admitted:
-            if not admitted:
-                raise RuntimeError("Short application candidate retirement is busy.")
-            unselected()
-            if not os.path.lexists(self.native(receipt)):
-                if (
-                    self.reader.find_short_runtime_slot(self.path.parent, self.version) != self.path
-                    or runtime._check_admission_at(
-                        self.path, self.version, payload_hash=binding["payload_hash"],
-                    ) != runtime.ADMIT_REUSE
-                ):
-                    raise ValueError("Short application retirement requires exact completed construction.")
-                artifacts.prepare_cleanup(self.path, binding, receipt, deadline=deadline, logical_version=self.version)
-                unselected()
-            artifacts.remove_from_receipt(self.path, binding, receipt, deadline=deadline, logical_version=self.version)
+        self._artifacts(owner).retire_unpublished(self, runtime, binding, receipt, deadline=deadline)
 
     @contextmanager
     def retain(self, payload_hash: str, timeout: float) -> Iterator[tuple[Path, int]]:
