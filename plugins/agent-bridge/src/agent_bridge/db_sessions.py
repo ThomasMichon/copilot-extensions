@@ -656,13 +656,16 @@ class _SessionsMixin:
         self, session_id: str, *, release_ownership: bool = False,
         write_guard: EndRecoveryWriteGuard | None = None,
         prepare_retirement: Callable[[sqlite3.Connection], bool] | None = None,
+        retirement_deadline: float | None = None,
     ) -> None:
         from .db_end_retirement import release_or_transfer_worktree_ownership_in_tx, remove_retirement_hold_for_deletion
 
         self = cast("Database", self)
-        self.flush()
-        with self._write_lock, ExitStack() as guard:
-            conn = self._get_conn()
+        if retirement_deadline is None:
+            self.flush()
+        else:
+            self.flush_session_until(session_id, retirement_deadline)
+        with self._write_connection(nowait=retirement_deadline is not None) as conn, ExitStack() as guard:
             previous_sync = int(conn.execute("PRAGMA synchronous").fetchone()[0]) if release_ownership else None
             if previous_sync is not None:
                 conn.execute("PRAGMA synchronous=FULL")

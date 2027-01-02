@@ -33,9 +33,9 @@ class EventWriteQueue(Queue[object]):
                 self.task_done()
             self._changed.notify_all()
 
-    def wait_for_session(self, sid: str) -> None:
+    def wait_for_session(self, sid: str, *, timeout: float | None = None) -> bool:
         with self._changed:
-            self._changed.wait_for(lambda: sid not in self._pending)
+            return self._changed.wait_for(lambda: sid not in self._pending, timeout=timeout)
 
     @contextmanager
     def if_settled(self, sid: str) -> Iterator[bool]:

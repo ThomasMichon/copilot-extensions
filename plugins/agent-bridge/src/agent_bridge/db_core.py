@@ -9,6 +9,8 @@ import sqlite3
 import stat
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from .owner_membership_signal import MembershipSignal, commit as commit_membership
@@ -463,7 +465,7 @@ class _CoreMixin:
         """The resolved on-disk path of this database file."""
         return self._db_path
 
-    def _get_conn(self) -> sqlite3.Connection:
+    def _get_conn(self, *, nowait: bool = False) -> sqlite3.Connection:
         """Get a thread-local connection."""
         if not hasattr(self._local, "conn") or self._local.conn is None:
             target = (
@@ -474,7 +476,7 @@ class _CoreMixin:
 
             conn = sqlite3.connect(
                 target, uri=self._read_only, check_same_thread=False,
-                timeout=0 if self._read_only else 5.0,
+                timeout=0 if self._read_only or nowait else 5.0,
                 factory=MembershipConnection,
             )
             conn.membership_database = self
@@ -484,15 +486,38 @@ class _CoreMixin:
                 conn.execute("PRAGMA foreign_keys=ON")
                 self._local.conn = conn
                 return conn
-            conn.execute("PRAGMA journal_mode=WAL")
-            # NORMAL (vs the default FULL) skips the per-commit fsync of the WAL,
-            # syncing only at checkpoints. Safe under WAL -- a power loss can lose
-            # the last few commits but never corrupts the db. ~3x faster event
-            # ingestion, which runs on the loop draining the ACP/SSH pipe (#99).
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA foreign_keys=ON")
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                # NORMAL (vs the default FULL) skips the per-commit fsync of the WAL,
+                # syncing only at checkpoints. Safe under WAL -- a power loss can lose
+                # the last few commits but never corrupts the db. ~3x faster event
+                # ingestion, which runs on the loop draining the ACP/SSH pipe (#99).
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA foreign_keys=ON")
+                if nowait:
+                    conn.execute("PRAGMA busy_timeout=5000")
+            except BaseException:
+                conn.close()
+                raise
             self._local.conn = conn
         return cast(sqlite3.Connection, self._local.conn)
+
+    @contextmanager
+    def _write_connection(self, *, nowait: bool = False) -> Iterator[sqlite3.Connection]:
+        if not self._write_lock.acquire(blocking=not nowait):
+            raise BlockingIOError("database writer is busy")
+        try:
+            conn = self._get_conn(nowait=True) if nowait else self._get_conn()
+            timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0]) if nowait else None
+            if timeout is not None:
+                conn.execute("PRAGMA busy_timeout=0")
+            try:
+                yield conn
+            finally:
+                if timeout is not None:
+                    conn.execute(f"PRAGMA busy_timeout={timeout}")
+        finally:
+            self._write_lock.release()
 
     def start_writer(self) -> None:
         """Start the background event writer thread if it is not already running."""
@@ -538,6 +563,12 @@ class _CoreMixin:
             self._event_write_q.join()
         else:
             self._event_write_q.wait_for_session(session_id)
+        self._raise_writer_error()
+
+    def flush_session_until(self, session_id: str, deadline: float) -> None:
+        self.start_writer()
+        if not self._event_write_q.wait_for_session(session_id, timeout=max(0.0, deadline - time.monotonic())):
+            raise TimeoutError("session event writes did not settle")
         self._raise_writer_error()
 
     def close(self) -> None:

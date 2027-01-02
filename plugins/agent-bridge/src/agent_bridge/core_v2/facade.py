@@ -931,6 +931,10 @@ class CoreV2SessionFacade(
             return await self.end_session(sid, force=True, dedup_key=dedup_key)
 
         def check_idle() -> None:
+            from agent_bridge.session_manager import SessionBusyError
+
+            if (subscribers := self._peek_subscriber_state(sid)) is not None and subscribers.subscriber_count:
+                raise SessionBusyError(sid, ["subscriber"])
             self._require_end_not_busy(sid, check_persisted=True, extra_busy_check=extra_busy_check)
 
         def check_retirement() -> None:
@@ -950,7 +954,7 @@ class CoreV2SessionFacade(
                     from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, [])
                 if replay is not None:
-                    return await self._retire_ended_session(sid, replay, check_busy=check_retirement)
+                    return await self._retire_ended_session(sid, replay, check_busy=check_retirement, check_subscribers=True)
                 actor = await self._ensure_actor_for_record(fresh)
                 recovering_end = await self._has_end_stop_witness(sid, key, internal=internal)
                 absence_only = actor.driver is None
@@ -968,7 +972,7 @@ class CoreV2SessionFacade(
                 ):
                     self._sync_record(discovered, preserve_ownership=True)
                 if replay := await self._require_current_end_replay(sid, key, require_known_target=True, internal=internal):
-                    return await self._retire_ended_session(sid, replay, check_busy=check_retirement)
+                    return await self._retire_ended_session(sid, replay, check_busy=check_retirement, check_subscribers=True)
                 with self._stopping_scope(sid, dedup_key=key):
                     snap = await self._stop_exact_end(
                         sid, actor, key, force=False, check_idle=check_idle,
@@ -976,7 +980,7 @@ class CoreV2SessionFacade(
                     )
                     self._require_stopped_end_snapshot(snap, actor)
                     self._sync_record(snap, background_recovery_enabled=False, preserve_ownership=True)
-                    return await self._retire_ended_session(sid, snap, check_busy=check_retirement)
+                    return await self._retire_ended_session(sid, snap, check_busy=check_retirement, check_subscribers=True)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._legacy, name)

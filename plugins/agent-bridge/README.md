@@ -786,6 +786,12 @@ SSH-backed container rows can use this read path without Linux stop authority.
 Startup reconciles pending turn receipts under the lease and the turn lock.
 Final retirement joins outstanding mesh commands before deletion, and a
 failed deletion leaves the original proof path available to a retry.
+Non-forced exact end requires a live, bound ACP connection before stopping a
+registered Host, including an ordinary DELETE without a caller key. A proven
+absent Host can still be reconciled without a connection. Final database
+deletion runs off the serving loop: the target's event queue and writer
+admission share the remaining deadline, idle retirement rechecks subscribers
+at admission, and an admitted commit retains its fences through cancellation.
 While retirement is unresolved, ordinary selection may move to a successor
 that opened the verified shared stores, leaving the receipt and assignment
 held. An unresolved legacy/Core deletion split still blocks demotion of its

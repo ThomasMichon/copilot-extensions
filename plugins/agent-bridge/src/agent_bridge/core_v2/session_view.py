@@ -15,7 +15,7 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -395,20 +395,20 @@ class SessionRegistryStore:
             ).fetchone()
             return row is not None
 
-    def remove_session(self, session_id: str) -> None:
+    def remove_session(self, session_id: str, *, before_write: Callable[[], None] | None = None) -> None:
         """Atomically retire an ended session while preserving create-key tombstones."""
         now = time.time()
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                if before_write is not None:
+                    before_write()
                 self._conn.execute(
                     "INSERT OR REPLACE INTO v2_ended_sessions (session_id, ended_at) VALUES (?, ?)",
                     (session_id, now),
                 )
-                self._conn.execute("DELETE FROM v2_pending_prompts WHERE session_id = ?", (session_id,))
-                self._conn.execute("DELETE FROM v2_turns WHERE session_id = ?", (session_id,))
-                self._conn.execute("DELETE FROM v2_turn_keys WHERE session_id = ?", (session_id,))
-                self._conn.execute("DELETE FROM v2_sessions WHERE session_id = ?", (session_id,))
+                for table in ("v2_pending_prompts", "v2_turns", "v2_turn_keys", "v2_sessions"):
+                    self._conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
                 self._conn.execute("COMMIT")
             except BaseException:
                 if self._conn.in_transaction:

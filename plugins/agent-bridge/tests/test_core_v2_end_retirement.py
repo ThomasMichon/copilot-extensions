@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, closing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +17,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from test_core_v2_routes import _fake_attach, _FakeDriver, _FakeTransport, _running_incumbent
+from test_core_v2_routes import _bind_running_incumbent, _fake_attach, _FakeDriver, _FakeTransport, _running_incumbent
 from zdd.private_protocol import PrivateIPCError, Refusal
 
 from agent_bridge import hosting_policy
@@ -519,13 +519,9 @@ async def test_restart_recovers_attempted_end_without_reattaching_or_stopping_ag
         assert db.reserve_worktree_ownership("retained", sid, now=time.time())
         key = await before._idle_retirement_key(before._require_record(sid))
         assert key is not None
+        if mode == "public-delete" or mode.startswith("native"):
+            await _bind_running_incumbent(before, sid, observers)
         if mode.startswith("native"):
-            if mode == "native-idle":
-                actor = before.engine.get_actor(sid)
-                assert actor is not None and actor.driver is not None
-                cast(Any, actor.driver).acp_client = await observers.enter_async_context(
-                    _running_incumbent(),
-                )
             with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
                 await before.end_session_exact_v2(sid, f"acp-{sid}", if_idle=mode == "native-idle")
         else:
@@ -648,8 +644,10 @@ async def test_failed_registry_commit_never_reopens_a_legacy_deleted_end(
             "CREATE TRIGGER fail_delete BEFORE DELETE ON v2_sessions "
             "BEGIN SELECT RAISE(ABORT, 'fixture: registry commit failed'); END"
         )
-        with pytest.raises(sqlite3.IntegrityError, match="registry commit failed"):
-            await before.end_session(sid)
+        async with AsyncExitStack() as observers:
+            await _bind_running_incumbent(before, sid, observers)
+            with pytest.raises(sqlite3.IntegrityError, match="registry commit failed"):
+                await before.end_session(sid)
         assert db.get_session(sid) is None and db.get_worktree_ownership("retained") is None
         assert before._require_record(sid).exact_end_phase == "deleting"
         with pytest.raises(PlacementAdmissionError, match="Finish the exact end"):
@@ -669,6 +667,39 @@ async def test_failed_registry_commit_never_reopens_a_legacy_deleted_end(
         assert db.get_session(sid) is None and transport.launch_calls == transport.stop_calls == 1
     finally:
         await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_unforced_delete_without_incumbent_keeps_host_and_queues(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    from fastapi import FastAPI, HTTPException, Request
+
+    from agent_bridge.routes.sessions import end_session as delete_route
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "delete-disconnected-incumbent"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        async with AsyncExitStack() as observers:
+            await _bind_running_incumbent(facade, sid, observers)
+        facade._registry.enqueue_pending_prompt(sid, "retain direct work", caller_id=None)
+        db.enqueue_prompt(sid, "retain managed work", time.time())
+        original = transport.registrations[sid]
+        app = FastAPI()
+        app.state.session_manager = facade
+        request = Request({"type": "http", "app": app})
+        with pytest.raises(HTTPException) as exc:
+            await delete_route(sid, request)
+        assert exc.value.status_code == 409 and "hosted_activity_unavailable" in exc.value.detail
+        assert transport.registrations[sid] == original and transport.stop_calls == 0
+        assert facade._registry.count_pending_prompts(sid) == db.count_pending_prompts(sid) == 1
+        assert not db.exact_end_worktree_held(sid)
+    finally:
+        await facade.shutdown_core_v2()
         db.close()
 
 
@@ -701,6 +732,121 @@ async def test_delete_cleanup_deadline_returns_retryable_conflict_without_repeat
         await delete_route(sid, request, force=True)
         assert facade._registry.is_ended(sid) and transport.stop_calls == 1
     finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["deadline", "event-queue", "subscriber"])
+async def test_native_final_delete_rechecks_admission_after_sqlite_contention(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str,
+) -> None:
+    from agent_bridge import managed_exact_end
+    from agent_bridge.core_v2 import end_retirement_worker
+    from agent_bridge.core_v2.end_retirement import commit_end_retirement
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    loop = asyncio.get_running_loop()
+    entered, first_attempt_done, try_writer = asyncio.Event(), asyncio.Event(), threading.Event()
+    sid = "native-final-delete-contention"
+    ending = None
+
+    def observe_writer(*args: Any, **kwargs: Any) -> None:
+        loop.call_soon_threadsafe(entered.set)
+        if not try_writer.wait(2):
+            raise TimeoutError("fixture failed to release the writer")
+        try:
+            commit_end_retirement(*args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(first_attempt_done.set)
+
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        async with AsyncExitStack() as observers:
+            await _bind_running_incumbent(facade, sid, observers)
+            with monkeypatch.context() as patch:
+                patch.setattr(managed_exact_end, "_END_TIMEOUT_SECONDS", .75)
+                patch.setattr(end_retirement_worker, "commit_end_retirement", observe_writer)
+                ending = asyncio.create_task(facade.end_session_exact_v2(sid, f"acp-{sid}", if_idle=True))
+                await asyncio.wait_for(entered.wait(), 2)
+                with closing(sqlite3.connect(db.db_path, isolation_level=None, timeout=0)) as busy:
+                    busy.execute("BEGIN IMMEDIATE")
+                    if reason == "event-queue":
+                        db.append_event(sid, 2000, "queued-before-retirement", {}, time.time())
+                    try_writer.set()
+                    if reason != "event-queue":
+                        await asyncio.wait_for(first_attempt_done.wait(), .4)
+                    assert not ending.done()
+                    if reason != "subscriber":
+                        with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
+                            await asyncio.wait_for(ending, 1)
+                    else:
+                        facade.add_subscriber(sid)
+                        busy.rollback()
+                        with pytest.raises(ValueError, match="native_end_not_idle"):
+                            await asyncio.wait_for(ending, 1)
+                        facade.remove_subscriber(sid)
+        if reason == "event-queue":
+            events = await asyncio.to_thread(db.get_events, sid, after=1999)
+            assert [item["event_type"] for item in events] == ["queued-before-retirement"]
+        assert db.get_session(sid) is not None and db.exact_end_worktree_held(sid)
+        assert not facade._registry.is_ended(sid) and transport.stop_calls == 1
+        assert (await facade.end_session_exact_v2(sid, f"acp-{sid}", if_idle=True)).session_id == sid
+        assert facade._registry.is_ended(sid) and transport.stop_calls == 1
+    finally:
+        try_writer.set()
+        if ending is not None:
+            await asyncio.gather(ending, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_keeps_final_delete_owned_through_commit(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    loop = asyncio.get_running_loop()
+    admitted, release = asyncio.Event(), threading.Event()
+    delete = db.delete_session
+    sid = "final-delete-commit-owned"
+    ending = None
+
+    def hold_commit(session_id: str, **kwargs: Any) -> None:
+        prepare = kwargs.pop("prepare_retirement")
+
+        def held(conn: sqlite3.Connection) -> bool:
+            assert prepare(conn)
+            loop.call_soon_threadsafe(admitted.set)
+            if not release.wait(2):
+                raise TimeoutError("fixture failed to release the admitted transaction")
+            return True
+
+        delete(session_id, prepare_retirement=held, **kwargs)
+
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        monkeypatch.setattr(db, "delete_session", hold_commit)
+        ending = asyncio.create_task(facade.end_session(sid, force=True))
+        await asyncio.wait_for(admitted.wait(), 2)
+        ending.cancel()
+        await asyncio.sleep(0)
+        assert not ending.done() and facade._is_stopping(sid)
+        assert facade.engine.get_actor(sid) is not None
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(ending, 2)
+        assert facade.engine.get_actor(sid) is None and facade._registry.is_ended(sid)
+        assert db.get_session(sid) is None and transport.stop_calls == 1
+    finally:
+        release.set()
+        if ending is not None:
+            await asyncio.gather(ending, return_exceptions=True)
         await facade.shutdown_core_v2()
         db.close()
 
@@ -813,8 +959,10 @@ async def test_switching_end_routes_cannot_dispatch_around_a_pending_witness(
                 )
 
         match = "native_end_unconfirmed" if first_route == "native" else "lost reply"
-        with pytest.raises(RuntimeError, match=match):
-            await first_end()
+        async with AsyncExitStack() as observers:
+            await _bind_running_incumbent(facade, sid, observers)
+            with pytest.raises(RuntimeError, match=match):
+                await first_end()
         with pytest.raises(TransportUnavailableError, match="another-attempt-pending"):
             await facade.end_session(
                 sid, force=True, dedup_key=None if first_route == "keyed" else "competing-key",
@@ -3350,11 +3498,14 @@ async def test_local_teardown_crash_retains_custody_and_retries_without_a_stop(
             raise asyncio.CancelledError
 
         monkeypatch.setattr(store, "complete_end_stop", interrupted_commit)
-        with pytest.raises(asyncio.CancelledError):
-            if retry_mode == "native":
-                await before.end_session_exact_v2(sid, f"acp-{sid}")
-            else:
-                await before.end_session(sid, force=True, dedup_key=key)
+        async with AsyncExitStack() as observers:
+            if retry_mode == "native" and cached_registration:
+                await _bind_running_incumbent(before, sid, observers)
+            with pytest.raises(asyncio.CancelledError):
+                if retry_mode == "native":
+                    await before.end_session_exact_v2(sid, f"acp-{sid}")
+                else:
+                    await before.end_session(sid, force=True, dedup_key=key)
     finally:
         await before.shutdown_core_v2()
         db.close()
@@ -4613,6 +4764,7 @@ async def test_native_deadline_outlives_the_shielded_caller_without_dispatching(
     retain = facade._retain_end_worktree
     normal_timeout = managed_exact_end._END_TIMEOUT_SECONDS
     ending = None
+    observers = AsyncExitStack()
 
     def retain_after_timeout(sid: str, *, receipt: tuple[str, str] | None = None) -> int:
         loop.call_soon_threadsafe(entered.set)
@@ -4627,6 +4779,7 @@ async def test_native_deadline_outlives_the_shielded_caller_without_dispatching(
     try:
         session = await facade.start_session(session_id="expired-native-end", cwd=str(tmp_path))
         sid = session.session_id
+        await _bind_running_incumbent(facade, sid, observers)
         monkeypatch.setattr(managed_exact_end, "_END_TIMEOUT_SECONDS", .4)
         if stall_at == "hold":
             monkeypatch.setattr(facade, "_retain_end_worktree", retain_after_timeout)
@@ -4656,6 +4809,7 @@ async def test_native_deadline_outlives_the_shielded_caller_without_dispatching(
         if ending is not None:
             await asyncio.gather(ending, return_exceptions=True)
         await facade.shutdown_core_v2()
+        await observers.aclose()
         db.close()
 
 
@@ -4769,8 +4923,10 @@ async def test_exact_end_settles_the_owned_forward_before_probing_its_saved_witn
         session = await facade.start_session(session_id="retained-control-forward", cwd=str(tmp_path))
         sid = session.session_id
         monkeypatch.setattr(stop_forward_custody, "stop_forward_absent", lambda _: not forward_live)
-        with pytest.raises(TransportUnavailableError, match="stop was not confirmed"):
-            await facade.end_session(sid)
+        async with AsyncExitStack() as observers:
+            await _bind_running_incumbent(facade, sid, observers)
+            with pytest.raises(TransportUnavailableError, match="stop was not confirmed"):
+                await facade.end_session(sid)
         assert db.exact_end_worktree_held(sid)
         ended = await facade.end_session(sid)
         assert ended.status.value == "ended" and transport.stop_calls == cleanup_count == 1
@@ -4844,7 +5000,9 @@ async def test_internal_stop_receipt_can_retry_after_extra_registration_drains(
             await facade.end_session(sid)
         assert transport.stop_calls == 0
         transport.extra = None
-        result = await facade.end_session(sid)
+        async with AsyncExitStack() as observers:
+            await _bind_running_incumbent(facade, sid, observers)
+            result = await facade.end_session(sid)
         assert result.status.value == "ended" and transport.stop_calls == 1
     finally:
         await facade.shutdown_core_v2()
@@ -4869,8 +5027,10 @@ async def test_failed_legacy_hold_clears_only_the_provably_uncommitted_new_fence
             raise OSError("fixture: legacy hold returned an error")
 
         monkeypatch.setattr(db, "retain_worktree_for_exact_end", fail_around_commit)
-        with pytest.raises(TransportUnavailableError, match="assignment-unconfirmed"):
-            await facade.end_session(sid)
+        async with AsyncExitStack() as observers:
+            await _bind_running_incumbent(facade, sid, observers)
+            with pytest.raises(TransportUnavailableError, match="assignment-unconfirmed"):
+                await facade.end_session(sid)
         assert db.exact_end_worktree_held(sid) == legacy_committed
         assert (facade._require_record(sid).exact_end_phase == "stopping") == legacy_committed
         assert transport.stop_calls == 0 and sid in transport.registrations

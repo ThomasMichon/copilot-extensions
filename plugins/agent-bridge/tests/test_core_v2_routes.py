@@ -126,6 +126,12 @@ async def _running_incumbent() -> AsyncIterator[AcpClient]:
         await asyncio.gather(writer.wait_closed(), peer_writer.wait_closed(), return_exceptions=True)
 
 
+async def _bind_running_incumbent(facade: CoreV2SessionFacade, sid: str, observers: AsyncExitStack) -> None:
+    actor = facade.engine.get_actor(sid)
+    assert actor is not None and actor.driver is not None
+    cast(Any, actor.driver).acp_client = await observers.enter_async_context(_running_incumbent())
+
+
 class _FakeDriver:
     def __init__(self, connected: ConnectedHost, registry: SessionRegistryStore) -> None:
         self.connected = connected
@@ -772,10 +778,7 @@ async def test_unkeyed_end_retains_worktree_through_final_absence(
     try:
         sid = (await facade.start_session(session_id="unkeyed-end-dispatch", cwd=str(tmp_path))).session_id
         assert db.reserve_worktree_ownership("unkeyed-end-worktree", sid, now=time.time())
-        if if_idle:
-            actor = engine.get_actor(sid)
-            assert actor is not None and actor.driver is not None
-            cast(Any, actor.driver).acp_client = await observers.enter_async_context(_running_incumbent())
+        await _bind_running_incumbent(facade, sid, observers)
         if replacement:
             engine._reconciler._retain_tunnel(sid, HeldForward("127.0.0.1", 1))
         if native:

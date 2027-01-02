@@ -1005,7 +1005,11 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             class RemovalReached(Exception):
                 pass
 
-            def at_removal() -> None:
+            from agent_bridge.core_v2 import end_retirement_worker
+
+            commit_end = end_retirement_worker._retire_in_worker
+
+            async def at_removal(*args: object, **kwargs: object) -> None:
                 assert facade._transports[sid] is venue
                 assert close_calls == 2 and not venue._retained_readback_tunnels
                 assert facade._is_stopping(sid)
@@ -1013,7 +1017,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 raise RemovalReached
 
             monkeypatch.setattr(facade, "stop_session", stop, raising=False)
-            monkeypatch.setattr(facade, "_flush_meta_patches_sync", at_removal, raising=False)
+            monkeypatch.setattr(end_retirement_worker, "_retire_in_worker", at_removal)
             if case == "end-session-pending":
                 monkeypatch.setattr(deferred_cleanup, "CLOSE_TIMEOUT", .15)
             ending = asyncio.create_task(facade.end_session(sid, force=True, dedup_key="end-request"))
@@ -1040,7 +1044,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     record.state, record.launch_id = snapshot.state, snapshot.launch_id
                     deletes: list[tuple[str, bool]] = []
 
-                    def delete(session_id: str, *, release_ownership: bool) -> None:
+                    def delete(session_id: str, *, release_ownership: bool, **kwargs: object) -> None:
                         deletes.append((session_id, release_ownership))
                         raise OSError("fixture: legacy deletion failed")
 
@@ -1140,7 +1144,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         await facade.end_session(sid, force=True, dedup_key="end-request")
                     assert absence_reads == 2 and not deletes and facade._transports[sid] is venue
                     actor._transport = SimpleNamespace(list_registrations_for_end=absent)
-                    monkeypatch.setattr(facade, "_flush_meta_patches_sync", lambda: None, raising=False)
+                    facade._engine._store = store
+                    monkeypatch.setattr(end_retirement_worker, "_retire_in_worker", commit_end)
 
                     class RetainedAttach(DirectTunnel):
                         still_open = True
@@ -1289,10 +1294,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     monkeypatch.setattr(facade, "_adopt_if_reattached", adopt, raising=False)
                     monkeypatch.setattr(facade, "_is_adopted_turn_live", no_inflight, raising=False)
 
-                    def observe_removal() -> None:
+                    async def observe_removal(*args: object, **kwargs: object) -> None:
                         raise RemovalReached
 
-                    monkeypatch.setattr(facade, "_flush_meta_patches_sync", observe_removal, raising=False)
+                    monkeypatch.setattr(end_retirement_worker, "_retire_in_worker", observe_removal)
                     with pytest.raises(SessionBusyError, match="hosted_activity_unavailable"):
                         await facade.end_session_if_idle(sid, dedup_key="rediscovered-end")
                     snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, "rediscovered", 0, 0, None)
@@ -1326,12 +1331,12 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         actor.driver, snapshot = None, stopped
                         return stopped
 
-                    def remove_for_reaper(*_args: object, **_kwargs: object) -> object:
+                    async def remove_for_reaper(*_args: object, **_kwargs: object) -> tuple[object, bool]:
                         assert record.state is SessionState.STOPPED
-                        return object()
+                        return object(), False
 
                     actor._stop_for_end = stop_for_reaper
-                    monkeypatch.setattr(facade, "_remove_ended_session", remove_for_reaper)
+                    monkeypatch.setattr(end_retirement_worker, "remove_ended_session", remove_for_reaper)
                     assert await facade.sweep_idle_sessions(now=100.0) == 1
                 else:
                     finish_cleanup.set()

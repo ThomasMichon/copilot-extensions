@@ -341,22 +341,24 @@ def withdraw_end_worktree(facade: CoreV2SessionFacade, sid: str, revision: int) 
         return True
 
 
-def commit_end_retirement(facade: CoreV2SessionFacade, record: CoreV2SessionRecord) -> None:
+def commit_end_retirement(
+    facade: CoreV2SessionFacade, record: CoreV2SessionRecord, *,
+    deadline: float | None = None, admit: Callable[[], None] | None = None,
+) -> None:
+    """Commit only the durable retirement; the loop owner retires its live objects."""
     from agent_bridge.db_end_retirement import _HOLD_PATH, retirement_held_sql
     from .transports import TransportUnavailableError
 
     sid = record.session_id
     db = facade._legacy_db()
     registry, operations = facade._registry, facade._engine._store
-    if operations.end_writer_route is None:
-        facade._flush_meta_patches_sync()
-        if db is not None and callable(getattr(db, "delete_session", None)):
-            persist_fence(registry, sid, "deleting")
-            db.delete_session(sid, release_ownership=True)
-        facade._complete_end_retirement(sid)
+    routed = operations.end_writer_route is not None
+    if db is None or not callable(getattr(db, "delete_session", None)):
+        if routed:
+            raise TransportUnavailableError("session-end-retirement-store-unconfirmed")
+        with registry_nowait(registry):
+            registry.remove_session(sid, before_write=admit)
         return
-    if db is None:
-        raise TransportUnavailableError("session-end-retirement-store-unconfirmed")
 
     def current_record() -> CoreV2SessionRecord:
         current = registry.get(sid)
@@ -369,7 +371,7 @@ def commit_end_retirement(facade: CoreV2SessionFacade, record: CoreV2SessionReco
 
     @contextlib.contextmanager
     def write_guard() -> Iterator[None]:
-        with registry_nowait(registry), operations.end_writer_admission():
+        with operations.end_writer_admission():
             if (
                 verify_open_store(db.owner_database_identity, db.db_path) is None
                 or verify_open_store(registry.owner_store_identity, registry._db_path) is None
@@ -387,34 +389,45 @@ def commit_end_retirement(facade: CoreV2SessionFacade, record: CoreV2SessionReco
             "FROM sessions s WHERE s.id=?",
             (_HOLD_PATH, sid),
         ).fetchone()
-        if row is None and registry.get(sid) is None and registry.is_ended(sid):
-            settled = True
-            return False
-        current_record()
-        fence = read_fence(registry, sid)
-        if fence is None or (
-            fence.phase != "deleting" if row is None else row[0] != fence.revision
-        ):
-            raise TransportUnavailableError("session-end-retirement-custody-unconfirmed")
-        facade._flush_meta_patches_sync()
-        persist_fence(registry, sid, "deleting")
+        with registry_nowait(registry):
+            if row is None and registry.get(sid) is None and registry.is_ended(sid):
+                settled = True
+                return False
+            current_record()
+            if routed:
+                fence = read_fence(registry, sid)
+                if fence is None or (fence.phase != "deleting" if row is None else row[0] != fence.revision):
+                    raise TransportUnavailableError("session-end-retirement-custody-unconfirmed")
+            persist_fence(registry, sid, "deleting", before_write=admit)
         return True
 
-    db.delete_session(sid, release_ownership=True, write_guard=write_guard, prepare_retirement=prepare)
+    db.delete_session(
+        sid, release_ownership=True, write_guard=write_guard, prepare_retirement=prepare,
+        retirement_deadline=deadline,
+    )
     if settled:
         return
-    with db._runtime_transaction(write=True) as legacy, write_guard():
-        if current_record().exact_end_phase != "deleting" or legacy.execute(
-            "SELECT 1 FROM sessions WHERE id=?", (sid,),
-        ).fetchone() is not None:
-            raise TransportUnavailableError("session-end-retirement-incomplete")
-        facade._complete_end_retirement(sid)
+    if not routed:
+        with registry_nowait(registry):
+            registry.remove_session(sid)
+        return
+    with db._write_connection(nowait=deadline is not None) as legacy:
+        legacy.execute("BEGIN IMMEDIATE")
+        try:
+            with write_guard(), registry_nowait(registry):
+                if current_record().exact_end_phase != "deleting" or legacy.execute(
+                    "SELECT 1 FROM sessions WHERE id=?", (sid,),
+                ).fetchone() is not None:
+                    raise TransportUnavailableError("session-end-retirement-incomplete")
+                registry.remove_session(sid)
+        finally:
+            legacy.rollback()
 
 
 def persist_fence(
     store: SessionRegistryStore, session_id: str, phase: str | None, *,
     receipt: tuple[str, str] | None = None, expected_revision: int | None = None,
-    observer: ObserverBundle | None = None,
+    observer: ObserverBundle | None = None, before_write: Callable[[], None] | None = None,
 ) -> int:
     with store._lock:
         conn = store._conn
@@ -435,6 +448,8 @@ def persist_fence(
             if old is not None:
                 receipt = old.receipt
                 observer = old.observer
+            if before_write is not None:
+                before_write()
             if existing != phase and existing != "deleting" and (
                 expected_revision is None
                 or (old is not None and old.revision == expected_revision)

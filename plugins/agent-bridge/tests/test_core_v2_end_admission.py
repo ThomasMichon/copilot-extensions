@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +21,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from test_core_v2_driver_transport import _FakeRemoteTransport, _list_json
 from test_core_v2_end_retirement import reopen_facade as _reopen_facade
-from test_core_v2_routes import _FakeDriver, _FakeTransport, _FakeTunnel, _running_incumbent
+from test_core_v2_routes import _bind_running_incumbent, _FakeDriver, _FakeTransport, _FakeTunnel, _running_incumbent
 
 from agent_bridge.core_v2.actor import SessionActor, SessionState
 from agent_bridge.core_v2.end_retirement import persist_fence
@@ -835,11 +836,13 @@ async def test_regular_end_replays_with_an_admitted_turn_but_idle_end_still_refu
     try:
         await facade.start_session(session_id=sid, cwd=str(tmp_path))
         assert db.reserve_worktree_ownership("retained", sid, now=time.time())
-        facade._registry.allocate_turn_index(sid, prompt="queued but not dispatched")
         settle = AsyncMock(side_effect=[False, True])
         monkeypatch.setattr(facade.engine._reconciler, "settle_retained_tunnels", settle)
-        with pytest.raises(TransportUnavailableError, match="hosted-forward-cleanup-pending"):
-            await facade.end_session(sid)
+        async with AsyncExitStack() as observers:
+            await _bind_running_incumbent(facade, sid, observers)
+            facade._registry.allocate_turn_index(sid, prompt="queued but not dispatched")
+            with pytest.raises(TransportUnavailableError, match="hosted-forward-cleanup-pending"):
+                await facade.end_session(sid)
         assert db.exact_end_worktree_held(sid)
         assert facade._registry.peek_next_admitted_turn(sid) is not None
         with pytest.raises(SessionBusyError):
@@ -871,8 +874,10 @@ async def test_venue_and_assignment_remain_until_relay_cleanup_succeeds(
         assert db.reserve_worktree_ownership("retained", sid, now=time.time())
         facade._transports[sid] = venue
         venue._relays["fixture"] = relay
-        with pytest.raises(TransportUnavailableError, match="relay-cleanup-unconfirmed"):
-            await facade.end_session(sid)
+        async with AsyncExitStack() as observers:
+            await _bind_running_incumbent(facade, sid, observers)
+            with pytest.raises(TransportUnavailableError, match="relay-cleanup-unconfirmed"):
+                await facade.end_session(sid)
         assert facade._transports[sid] is venue and db.exact_end_worktree_held(sid)
         assert relay in venue._unclosed_relays
         ended = await facade.end_session(sid)

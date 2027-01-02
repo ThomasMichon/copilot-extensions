@@ -130,6 +130,7 @@ class _FacadeNativeCompatMixin:
                 await facade._retire_ended_session(
                     sid, snap, native=True, check_busy=check_idle if if_idle else check_identity,
                     remaining=lambda: _remaining(RuntimeError, "native_end_unconfirmed"),
+                    check_subscribers=if_idle,
                 )
             except SessionBusyError as exc:
                 if if_idle:
