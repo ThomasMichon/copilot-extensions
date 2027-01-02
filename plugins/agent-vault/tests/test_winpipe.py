@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import sys
 import threading
 import uuid
@@ -51,9 +52,9 @@ class _PipeEcho:
             reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
         ) -> None:
             try:
-                await reader.readline()
-                writer.write((json.dumps(self.response) + "\n").encode())
-                await writer.drain()
+                if await reader.readline():
+                    writer.write((json.dumps(self.response) + "\n").encode())
+                    await writer.drain()
             finally:
                 writer.close()
 
@@ -110,6 +111,23 @@ def test_pipe_round_trip() -> None:
     assert resp is not None
     assert resp["ok"] is True
     assert resp["value"] == "pong"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="named pipes are Windows-only")
+def test_pinned_pipe_binds_the_server_birth() -> None:
+    from zdd.private_protocol import PeerIdentity
+
+    from agent_vault.service_handoff import peer_identity
+
+    pipe = _unique_pipe()
+    server = _PipeEcho(pipe, {"ok": True})
+    try:
+        peer = peer_identity(os.getpid())
+        wrong = PeerIdentity(peer.pid, str(int(peer.start_time) + 1), peer.principal)
+        assert winpipe.pipe_send(pipe, {"action": "ping"}, expected_peer=wrong) is None
+        assert winpipe.pipe_send(pipe, {"action": "ping"}, expected_peer=peer) == {"ok": True}
+    finally:
+        server.close()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="named pipes are Windows-only")

@@ -1,0 +1,9 @@
+{
+  "comment": "Add a native cooperative-only Vault readiness check without startup or cold fallback",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}
