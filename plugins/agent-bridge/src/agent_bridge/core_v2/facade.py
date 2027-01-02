@@ -837,11 +837,7 @@ class CoreV2SessionFacade(
         if replay is not None:
             return self._view_from_record(self._require_record(sid), snapshot=replay)
 
-        bg_recovery = (
-            (not cancel_turn)
-            if allow_background_recovery is None
-            else bool(allow_background_recovery)
-        )
+        bg_recovery = not cancel_turn if allow_background_recovery is None else bool(allow_background_recovery)
         with self._stopping_scope(sid, dedup_key=dedup_key):
             exact_end = _require_end_stop and reap_host
             if not exact_end and not reap_host:

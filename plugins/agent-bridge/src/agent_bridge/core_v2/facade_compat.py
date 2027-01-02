@@ -370,9 +370,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             return None
         try:
             rows = db.execute_read(
-                "SELECT created_at FROM pending_prompts WHERE session_id = ? "
-                "ORDER BY id ASC LIMIT 1",
-                (session_id,),
+                "SELECT created_at FROM pending_prompts WHERE session_id = ? ORDER BY id ASC LIMIT 1", (session_id,),
             )
             return float(rows[0]["created_at"]) if rows else None
         except Exception as exc:

@@ -11,6 +11,7 @@ from agent_procutil import _daemon_instance_identity, process_retirement
 from zdd import diagnostics, process_exit, routing
 from zdd.routing import Endpoint
 
+from .retirement_store import STORE_UNCONFIRMED, same_retirement_store
 
 class _Client(Protocol):
     def health(self) -> dict[str, Any]: ...
@@ -28,6 +29,7 @@ _SUCCESSOR_NOT_READY = "central successor is not ready"
 _EXACT_RETIREMENT_HELD = "exact retirement keeps predecessor active"
 _REFUSALS = frozenset({
     _OWNERSHIP_CHANGED, _NO_NATIVE_IDENTITY, _PREDECESSOR_UNAVAILABLE, _SUCCESSOR_NOT_READY, _EXACT_RETIREMENT_HELD,
+    STORE_UNCONFIRMED,
 })
 
 
@@ -115,6 +117,8 @@ def retire_predecessor(
                 if source_retirement_db is not None:
                     with source_retirement_admission(source_retirement_db) as held:
                         with routing.routing_lock(root, deadline=time.monotonic()):
+                            if not same_retirement_store(source_retirement_db, previous):
+                                raise RuntimeError(STORE_UNCONFIRMED)
                             if held():
                                 raise RuntimeError(_EXACT_RETIREMENT_HELD)
                             verify_signal_boundary(successor_ref)

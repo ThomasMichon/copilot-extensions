@@ -307,6 +307,8 @@ def _cmd_deploy(
     ):
         raise ValueError("serving reconcile cannot force retirement or replace conditional recovery")
     if conditional is not None:
+        from dataclasses import replace
+
         from zdd.conditional import run_conditional_cutover
 
         if routing_dir is None:
@@ -314,7 +316,7 @@ def _cmd_deploy(
         if getattr(args, "force", False) or getattr(args, "recover", False):
             raise ValueError("conditional deployment cannot force retirement or run legacy recovery")
         result = run_conditional_cutover(
-            routing_dir, version=__version__, request=conditional,
+            routing_dir, version=__version__, request=replace(conditional, require_publication_admission=True),
             health_timeout=args.health_timeout, drain_timeout=args.drain_timeout,
             lock_timeout=getattr(args, "lock_timeout", None),
             refuse_old=lambda active: forwarded_skip if active_route_is_forward(active) else None,

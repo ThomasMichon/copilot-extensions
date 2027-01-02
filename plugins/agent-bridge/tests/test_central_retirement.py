@@ -266,12 +266,17 @@ def test_source_fallback_refuses_retirement_hold_committed_during_native_wait(
 ) -> None:
     from agent_bridge.central_retirement import retire_predecessor
     from agent_bridge.db import Database
+    from agent_bridge import retirement_store
     from agent_procutil import process_retirement
 
     root, old, new, client, calls = generations
     path = root / "bridge.db"
     db = Database(path)
     try:
+        monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: old.pid)
+            retirement_store.bind_retirement_store(db, old.port)
         db.create_session("held", "held", None, str(root), "local", "idle", time.time())
 
         def claim_at_wait(_process: Any, timeout: float = 0) -> bool:
@@ -290,18 +295,27 @@ def test_source_fallback_refuses_retirement_hold_committed_during_native_wait(
         db.close()
 
 
+@pytest.mark.parametrize("matching_store", [False, True])
 def test_source_fallback_keeps_the_writer_slot_only_during_the_central_signal(
-    generations: Generations, monkeypatch: pytest.MonkeyPatch,
+    generations: Generations, monkeypatch: pytest.MonkeyPatch, matching_store: bool,
 ) -> None:
     import sqlite3
 
     from agent_bridge.central_retirement import retire_predecessor
     from agent_bridge.db import Database
+    from agent_bridge import retirement_store
     from agent_procutil import process_retirement
 
     root, old, new, client, calls = generations
     path = root / "bridge.db"
-    Database(path).close()
+    db = Database(path)
+    try:
+        monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: old.pid)
+            retirement_store.bind_retirement_store(db, old.port)
+    finally:
+        db.close()
     normal_health = client.health
 
     def try_writer_slot() -> None:
@@ -332,9 +346,18 @@ def test_source_fallback_keeps_the_writer_slot_only_during_the_central_signal(
     monkeypatch.setattr(client, "health", health)
     monkeypatch.setattr(process_retirement.PinnedProcess, "request_termination", signal, raising=False)
     monkeypatch.setattr(process_retirement.PinnedProcess, "exited", exited)
-    outcome = retire_predecessor(root, old, new, make_client=client, source_retirement_db=path)
-    assert outcome == {"exit_confirmed": True, "forced": True}
-    assert "source-central-signal" in calls
+    requested = path
+    if not matching_store:
+        requested = root / "incoming" / "bridge.db"
+        Database(requested).close()
+    outcome = retire_predecessor(root, old, new, make_client=client, source_retirement_db=requested)
+    if matching_store:
+        assert outcome == {"exit_confirmed": True, "forced": True}
+        assert "source-central-signal" in calls
+    else:
+        assert outcome["exit_confirmed"] is False
+        assert outcome["detail"] == retirement_store.STORE_UNCONFIRMED
+        assert "source-central-signal" not in calls
 
 
 @pytest.mark.parametrize("old_exited", [False, True])

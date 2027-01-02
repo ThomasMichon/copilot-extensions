@@ -68,9 +68,11 @@ async def complete_source_start(
     from .app_lifecycle import settled_thread_call
     from .app_supersession import exact_end_reattach_options
     from .config import config_dir
+    from .db import Database
     from .elevated import is_subdaemon
     from .install_paths import install_dir
     from .relay_recovery import adopt_relay_after_exit, mark_relay_pending
+    from .retirement_store import bind_retirement_store
     from .routing_state import (
         ForwardedRouteRefused,
         skip_forwarded_daemon_start,
@@ -87,6 +89,8 @@ async def complete_source_start(
         else:
             return
         mark_relay_pending(app)
+        if isinstance(db := getattr(app.state, "db", None), Database):
+            await settled_thread_call(bind_retirement_store, db, app.state.bound_port)
         current, previous = await settled_thread_call(
             _publish_selected_route,
             install_dir(),
@@ -309,6 +313,7 @@ def _publish_selected_route(
         with source_retirement_admission(source_retirement_db) as held:
             return publish_daemon_route_unless_forwarded(
                 cfg_dir, bind=bind, port=port, pid=pid, version=version, source_retirement_held=held,
+                source_retirement_db=source_retirement_db,
             )
 
 

@@ -1,12 +1,5 @@
 """Active/passive cutover orchestration for graceful or best-effort redeploys.
 
-Adapters may opt into exact-owner retirement when predecessor drain or shutdown
-fails. That cleanup is separate from successor readiness: a healthy incoming
-generation stays authoritative, with unresolved retirement reported durably.
-
-OS-agnostic orchestration injects spawning, health, control and port collaborators
-for isolated tests; the application wires the real lifecycle implementations.
-
 Default sequence (each step before the commit point is reversible)::
 
     1. resolve the current active endpoint (routing table)         [reversible]
@@ -33,6 +26,7 @@ from __future__ import annotations
 import logging
 import socket
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
@@ -597,7 +591,7 @@ class CutoverOrchestrator:
                             "a route that must be re-checked first"
                         )
                     refused = self.routing.ActivePublicationRefused
-                    conditional_kwargs = routing_lock_kwargs(
+                    conditional_kwargs: dict[str, Any] = routing_lock_kwargs(
                         None if conditional else self.routing_lock_timeout,
                     )
                     if conditional:
@@ -605,19 +599,23 @@ class CutoverOrchestrator:
                         if candidate is None or not candidate.process_start_time:
                             raise CutoverError("candidate publication identity unavailable")
                         conditional_kwargs = {
-                            "lock_deadline": conditional.routing_deadline(),
+                            "lock_deadline": (
+                                time.monotonic() if conditional.snapshot.publication_admission is not None
+                                else conditional.routing_deadline()
+                            ),
                             "process_start_time": candidate.process_start_time,
                         }
                     elif self.expected_old is not None or self.self_retirement:
                         conditional_kwargs["process_start_time"] = new_process_start_time
-                    publication = self.routing.publish_active_with_previous_guarded(
-                        self.config_dir, bind=self.bind, port=new_port,
-                        pid=new_pid if self.expected_old is not None else getattr(handle, "pid", None),
-                        version=self.version,
-                        demote_existing=True, expected_active=old_for_cas,
-                        refuse_current=conditional.refuse_current if conditional else self.refuse_old,
-                        **conditional_kwargs,
-                    )
+                    with conditional.publication_admission() if conditional else nullcontext(None) as check:
+                        publication = self.routing.publish_active_with_previous_guarded(
+                            self.config_dir, bind=self.bind, port=new_port,
+                            pid=new_pid if self.expected_old is not None else getattr(handle, "pid", None),
+                            version=self.version,
+                            demote_existing=True, expected_active=old_for_cas,
+                            refuse_current=conditional.publication_refusal(check) if conditional else self.refuse_old,
+                            **conditional_kwargs,
+                        )
                     if conditional:
                         published, _ = publication
                         conditional.new = published

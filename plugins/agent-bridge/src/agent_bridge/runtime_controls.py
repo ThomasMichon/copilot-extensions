@@ -9,6 +9,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from zdd import diagnostics
+from zdd.conditional import PublicationAdmission
 from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal
 from zdd.private_receiver import GuardedChannel, Operation, PrivateReceiver, ReceiverCallback, ReversibleResult
 from zdd.routing import Endpoint
@@ -169,6 +170,15 @@ class RuntimeControls:
     def observe_continuity(self, read: ContinuityRead, deadline: Deadline) -> ContinuitySample:
         """Read only bound continuity evidence, not captured authentication or writer state."""
         return observe_owner(self._app, self.continuity_root(), read, self.endpoint(), deadline)
+
+    def capture_retirement_admission(self) -> PublicationAdmission:
+        """Capture a local publication check, not a wire capability."""
+        from functools import partial
+
+        from .retirement_store import conditional_retirement_admission
+
+        self.continuity_root()
+        return partial(conditional_retirement_admission, self._database)
 
     def execute(
         self, channel: GuardedChannel, request: dict[str, object],

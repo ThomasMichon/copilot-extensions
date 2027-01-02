@@ -13,6 +13,7 @@ import os
 import socket
 import time
 from dataclasses import dataclass, field
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, NoReturn, ParamSpec, TypeVar
 
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("zdd")
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
+PublicationAdmission = Callable[[Endpoint], AbstractContextManager[Callable[[], str | None]]]
 
 
 def _captured_call(
@@ -93,6 +95,7 @@ class RuntimeSnapshot:
     )
     activate_successor: Callable[[Endpoint], None] | None = field(default=None, repr=False)
     native_activation: NativeActivation | None = field(default=None, repr=False)
+    publication_admission: PublicationAdmission | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if (self.attest_prepared is None) != (self.activate_successor is None):
@@ -126,6 +129,7 @@ class ConditionalCutover:
     capture_runtime: Callable[[Endpoint], RuntimeSnapshot | None] = field(repr=False)
     routing_lock_timeout: float = 5.0
     retirement_timeout: float = 30.0
+    require_publication_admission: bool = False
 
 
 class PreparedCutover:
@@ -181,6 +185,8 @@ class PreparedCutover:
         snapshot = _captured_call("capture", request.capture_runtime, self.old)
         if snapshot is None or not snapshot.identity:
             raise CutoverError("authoritative effective runtime snapshot unavailable")
+        if request.require_publication_admission and snapshot.publication_admission is None:
+            raise CutoverError("captured predecessor store admission unavailable")
         self.snapshot = snapshot
         self._activated = False
         self._native_candidate: NativeUnit | None = None
@@ -202,6 +208,17 @@ class PreparedCutover:
     def routing_deadline(self) -> float:
         """Bound one routing acquisition, independently of capture/health/drain."""
         return time.monotonic() + self.request.routing_lock_timeout
+
+    def publication_admission(self) -> AbstractContextManager[Callable[[], str | None] | None]:
+        admit = self.snapshot.publication_admission
+        return nullcontext(None) if admit is None else admit(self.old)
+
+    def publication_refusal(
+        self, check: Callable[[], str | None] | None,
+    ) -> Callable[[dict[str, Any] | None], str | None]:
+        if check is None:
+            return self.refuse_current
+        return lambda active: self.refuse_current(active) or check()
 
     def refuse_current(self, raw: dict[str, Any] | None) -> str | None:
         if self.orch.refuse_old:

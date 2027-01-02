@@ -412,6 +412,16 @@ forwarded route is not started locally. This mode neither repairs stale
 cutovers nor substitutes for the effective-config conditional-repair contract.
 A reconcile failure does not publish a success manifest or fall back to
 stop/rebuild.
+
+Guarded publication and central retirement verify the live predecessor's
+store against its recorded native process identity and the opened store
+files. An empty incoming store cannot authorize retiring a different writer.
+An older live predecessor without a store record cannot be qualified by
+an incoming configuration path alone.
+Conditional publication needs a store check from its captured runtime and
+refuses before changing the route when that evidence is absent or retirement
+is held. This does not authorize handing off an unresolved retirement.
+
 Rollback validates the captured older predecessor rather than requiring the
 target version and permits undrain only after that same native process is
 verified at its restored route. A local-to-forwarded ownership change is a

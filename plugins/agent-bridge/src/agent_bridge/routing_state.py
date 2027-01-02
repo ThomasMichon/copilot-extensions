@@ -276,21 +276,23 @@ def set_aside_stale_forward(
 
 
 def _retirement_publication_refusal(
-    config_dir: str | Path, active: dict[str, Any] | None, held: Callable[[], bool],
+    config_dir: str | Path, active: dict[str, Any] | None, held: Callable[[], bool], database: Path,
 ) -> str | None:
     from zdd import process_exit, routing
 
-    if not held():
-        return None
+    from .retirement_store import STORE_UNCONFIRMED, same_retirement_store
+
     raw = active if active is not None else (routing.read_table(config_dir, strict=True) or {}).get("previous")
-    if raw is not None:
-        previous = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
-        if (
-            previous is None or previous.pid is None or not previous.process_start_time
-            or not process_exit.observe_original_exit(previous.pid, previous.process_start_time)
-        ):
-            return "Exact retirement keeps the current predecessor active"
-    return None
+    if raw is None:
+        return None
+    previous = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+    if previous is None or previous.pid is None or not previous.process_start_time:
+        return STORE_UNCONFIRMED
+    if process_exit.observe_original_exit(previous.pid, previous.process_start_time):
+        return None
+    if not same_retirement_store(database, previous):
+        return STORE_UNCONFIRMED
+    return "Exact retirement keeps the current predecessor active" if held() else None
 
 
 @dataclass(frozen=True)
@@ -422,7 +424,7 @@ class RetirementPublicationRouting:
         with source_retirement_admission(self._db) as held:
             def refuse(active: dict[str, Any] | None) -> str | None:
                 reason = prior_guard(active) if prior_guard is not None else None
-                return reason or _retirement_publication_refusal(self._root, active, held)
+                return reason or _retirement_publication_refusal(self._root, active, held, self._db)
 
             # The exact-end path takes the routing lock before touching assignment state.
             kwargs["lock_deadline"] = time.monotonic()
@@ -439,6 +441,7 @@ def publish_daemon_route_unless_forwarded(
     pid: int,
     version: str | None,
     source_retirement_held: Callable[[], bool] | None = None,
+    source_retirement_db: Path | None = None,
 ) -> tuple[Endpoint, Endpoint | None]:
     """Publish a local daemon route unless active.json is a venue forward.
 
@@ -456,7 +459,9 @@ def publish_daemon_route_unless_forwarded(
         if source_retirement_held is not None:
             from .serving_reconcile import ServingReconcileError
 
-            if refusal := _retirement_publication_refusal(config_dir, active, source_retirement_held):
+            if source_retirement_db is None:
+                raise ServingReconcileError("retirement store is not bound")
+            if refusal := _retirement_publication_refusal(config_dir, active, source_retirement_held, source_retirement_db):
                 raise ServingReconcileError(refusal)
         from .source_build import is_source_build_version
 
