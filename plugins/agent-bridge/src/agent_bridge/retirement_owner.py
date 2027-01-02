@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from agent_procutil import _daemon_instance_identity
 
-from .core_v2.end_retirement import _decode, end_stop_scope
+from .core_v2.end_retirement import REGISTRY_RETIREMENT_ROWS, _decode, end_stop_scope
 from .db_end_retirement import _HOLD_PATH, exact_end_operation_db, retirement_held_sql
 from .retirement_store import same_retirement_store
 
@@ -60,6 +60,9 @@ def holds_belong_to_successor(legacy: sqlite3.Connection, path: Path, successor:
         uri = exact_end_operation_db(path).absolute().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=.05)) as core:
             core.execute("BEGIN")
+            if any(sid not in held for sid, in core.execute(f"SELECT session_id {REGISTRY_RETIREMENT_ROWS}")):
+                log.debug("Successor retirement ownership has an unpaired registry fence")
+                return False
             pending: set[tuple[str, str]] = set()
             for scope, key, payload in core.execute(
                 "SELECT scope,dedup_key,result_json FROM v2_operations "

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 import sqlite3
@@ -33,7 +33,7 @@ def source_retirement_admission(
             blocked = (
                 (has_guard is not None and conn.execute("SELECT 1 FROM exact_end_legacy_guard LIMIT 1").fetchone() is not None)
                 or conn.execute(f"SELECT 1 FROM sessions s WHERE {retirement_held_sql()} LIMIT 1").fetchone() is not None
-                or _prepared_exact_end(path, timeout=timeout)
+                or _core_retirement_held(path, timeout=timeout)
             )
             if not blocked or successor is None:
                 return blocked
@@ -50,24 +50,30 @@ def exact_end_operation_db(path: Path) -> Path:
     return path.expanduser().parent / "core_v2.db"
 
 
-def _prepared_exact_end(legacy_path: Path, *, timeout: float) -> bool:
+def core_retirement_present(path: Path, *, timeout: float) -> bool:
+    from .core_v2.end_retirement import REGISTRY_RETIREMENT_SELECT
+    from .core_v2.operations import OPERATION_RETIREMENT_SELECT
+
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=timeout)) as conn:
+        conn.execute("BEGIN")
+        return (
+            conn.execute(REGISTRY_RETIREMENT_SELECT).fetchone() is not None
+            or conn.execute(OPERATION_RETIREMENT_SELECT).fetchone() is not None
+        )
+
+
+def _core_retirement_held(legacy_path: Path, *, timeout: float) -> bool:
     path = exact_end_operation_db(legacy_path)
     try:
-        path.stat()
+        path.lstat()
     except FileNotFoundError:
         return False
-    reader = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=timeout)
+    except OSError:
+        return True
     try:
-        if reader.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_operations'"
-        ).fetchone() is None:
-            return False
-        return reader.execute(
-            "SELECT 1 FROM v2_operations WHERE kind='end-stop' AND status='pending' "
-            "AND result_json IS NOT NULL LIMIT 1"
-        ).fetchone() is not None
-    finally:
-        reader.close()
+        return core_retirement_present(path, timeout=timeout)
+    except (OSError, sqlite3.Error, ValueError):
+        return True
 
 
 @contextmanager

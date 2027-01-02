@@ -25,7 +25,8 @@ _BLOCKING = (
     "OR json_type(metadata_json, '$.target.remote_acp.unsupported_contract') IS NOT NULL "
     "ELSE 1 END"
 )
-REGISTRY_RETIREMENT_SELECT = f"SELECT 1 FROM v2_sessions INDEXED BY idx_v2_end_blocking WHERE {_BLOCKING} LIMIT 1"
+REGISTRY_RETIREMENT_ROWS = f"FROM v2_sessions INDEXED BY idx_v2_end_blocking WHERE {_BLOCKING}"
+REGISTRY_RETIREMENT_SELECT = f"SELECT 1 {REGISTRY_RETIREMENT_ROWS} LIMIT 1"
 _UNSUPPORTED_TARGET = {
     "type": "remote-acp",
     "remote_acp": {"unsupported_contract": "exact_end_retirement"},

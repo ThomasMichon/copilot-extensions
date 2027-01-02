@@ -15,7 +15,7 @@ from agent_procutil._daemon_instance_identity import birth_identity
 from zdd import diagnostics
 
 from .core_v2.store_identity import StoreIdentity, observe_store
-from .db_end_retirement import exact_end_operation_db
+from .db_end_retirement import core_retirement_present, exact_end_operation_db
 
 if TYPE_CHECKING:
     from zdd.routing import Endpoint
@@ -92,18 +92,6 @@ def bind_retirement_store(db: Database, port: int, *, operations: StoreIdentity 
         )
 
 
-def _new_core_has_retirement(path: Path) -> bool:
-    from .core_v2.end_retirement import REGISTRY_RETIREMENT_SELECT
-    from .core_v2.operations import OPERATION_RETIREMENT_SELECT
-
-    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=.05)) as conn:
-        conn.execute("BEGIN")
-        return (
-            conn.execute(REGISTRY_RETIREMENT_SELECT).fetchone() is not None
-            or conn.execute(OPERATION_RETIREMENT_SELECT).fetchone() is not None
-        )
-
-
 def same_retirement_store(path: Path, owner: Endpoint, *, original_exited: bool = False) -> bool:
     """Verify every store the predecessor opened before relying on its custody."""
     pid, start = owner.pid, owner.process_start_time
@@ -122,7 +110,7 @@ def same_retirement_store(path: Path, owner: Endpoint, *, original_exited: bool 
         if row is None or row[:2] != (name, repr(legacy)):
             return False
         if row[2] != repr(operations) and (
-            row[2] != repr(None) or _new_core_has_retirement(exact_end_operation_db(path))
+            row[2] != repr(None) or core_retirement_present(exact_end_operation_db(path), timeout=.05)
         ):
             return False
         return (

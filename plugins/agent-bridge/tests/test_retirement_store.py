@@ -215,6 +215,53 @@ def test_publication_refuses_an_empty_replacement_store_without_changing_the_rou
         successor_db.close()
 
 
+@pytest.mark.parametrize("exited", [False, True])
+def test_core_deleting_fence_preserves_live_writer_but_allows_verified_exit_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exited: bool,
+) -> None:
+    import time
+
+    from agent_bridge.core_v2.actor import SessionState
+    from agent_bridge.core_v2.end_retirement import persist_fence, read_fence
+    from agent_bridge.core_v2.operations import OperationStore
+    from agent_bridge.core_v2.session_view import SessionRegistryStore
+
+    path, core_path = tmp_path / "bridge.db", tmp_path / "core_v2.db"
+    legacy, registry = Database(path), SessionRegistryStore(core_path)
+    try:
+        with OperationStore(core_path) as store:
+            owner = routing.publish_active(tmp_path, bind="127.0.0.1", port=40231, pid=os.getpid(), version="old")
+            bind_retirement_store(legacy, owner.port, operations=store.owner_store_identity)
+            registry.upsert(
+                session_id="split", venue_id="local", cwd=str(tmp_path), secret_hex="00" * 32,
+                state=SessionState.STOPPED,
+            )
+            legacy.create_session("split", "split", None, str(tmp_path), "local", "stopped", time.time())
+            persist_fence(registry, "split", "deleting")
+            legacy.delete_session("split", release_ownership=True)
+            assert legacy.get_session("split") is None and not store.has_retirement_witness()
+            monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_: exited)
+
+            def publish() -> None:
+                RetirementPublicationRouting(routing, tmp_path, path).publish_active_with_previous_guarded(
+                    tmp_path, bind="127.0.0.1", port=40232, pid=os.getpid(), version="new",
+                    demote_existing=True, expected_active=owner,
+                )
+
+            if exited:
+                publish()
+                assert (routing.read_table(tmp_path, strict=True) or {})["active"]["version"] == "new"
+            else:
+                with pytest.raises(routing.ActivePublicationRefused, match="Exact retirement"):
+                    publish()
+                assert routing.read_active_endpoint(tmp_path, verify_listener=False) == owner
+            fence = read_fence(registry, "split")
+            assert fence is not None and fence.phase == "deleting"
+    finally:
+        registry.close()
+        legacy.close()
+
+
 def test_crashed_writer_store_is_required_before_route_repair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import time
 
@@ -350,7 +397,7 @@ def test_conditional_check_revisits_retirement_at_publication_under_the_writer_s
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux exact preparer identity")
-@pytest.mark.parametrize("evidence", ["successor", "foreign", "unpaired", "fenceless", "mixed"])
+@pytest.mark.parametrize("evidence", ["successor", "foreign", "unpaired", "fenceless", "mixed", "extra-fence"])
 def test_only_the_exact_successors_paired_custody_is_exempt(
     tmp_path: Path, evidence: str, caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -401,6 +448,12 @@ def test_only_the_exact_successors_paired_custody_is_exempt(
                 assert store.reserve_end_preparation(
                     scope="session:other", alternate="unkeyed-end:other", dedup_key=key, owner="fixture", birth=birth,
                 )
+            if evidence == "extra-fence":
+                registry.upsert(
+                    session_id="split", venue_id="local", cwd=str(tmp_path), secret_hex="00" * 32,
+                    state=SessionState.STOPPED,
+                )
+                persist_fence(registry, "split", "deleting")
             with source_retirement_admission(path) as held:
                 assert held()
             with caplog.at_level("DEBUG"), source_retirement_admission(path, successor=owner) as held:
