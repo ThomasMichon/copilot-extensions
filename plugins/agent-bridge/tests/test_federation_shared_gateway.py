@@ -763,7 +763,12 @@ def test_hub_gateway_adapter_retries_transient_conduit_and_recovers(tmp_path: Pa
 
 def test_default_runtime_dependencies_include_shared_gateway_client() -> None:
     """Default installed agent-bridge runtimes must include fleet-manager[service-gateway]."""
-    import tomllib
+    import sys
+
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
 
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
