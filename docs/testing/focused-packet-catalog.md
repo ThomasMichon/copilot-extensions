@@ -1439,18 +1439,21 @@ exemption or unit budget is widened to run these integration controls.
 For isolated short application slots (#15675), run
 `tools/test_local_install_source.py::test_explicit_short_application_stage_keeps_incumbent_and_logical_identity`
 and `tools/test_runtime_application_binstub_paths.py` with the contained test
-runner. The first stages a real offline candidate and proves the installer and
-runtime activation still refuse it without publishing. The second uses the
+runner. The first prepares a request-private uv-managed Python, stages a real
+candidate offline, and proves the installer and runtime activation still
+refuse it without publishing. The second uses the
 canonical selector writer and failed-start rollback with synthetic slots and
 executes the generated launchers. It checks logical selection, preserved
 last-known-good, stale-attempt refusal, and rollback to the incumbent.
-The source fixture also exercises retirement of its unselected, sealed
+On POSIX the source fixture also exercises retirement of its unselected, sealed
 candidate, with no public launcher changes, a different external bootstrap
 path, and original-receipt retry after interrupted cleanup. Its controls
 refuse selected, retained, live, unsealed, published or modified candidates.
 The ordinary full-name installation and launcher cases remain controls.
-For Windows acceptance the isolated runner must execute the CMD and PowerShell
-variants; a POSIX result or a skipped shell does not establish that evidence.
+For Windows acceptance the isolated runner must seal the real short stage,
+verify retirement refuses before creating evidence, and execute the CMD and
+PowerShell variants; a POSIX result or a skipped shell does not establish that
+evidence.
 This packet does not admit production activation or qualify removal of
 published launchers.
 
