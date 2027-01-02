@@ -185,6 +185,44 @@ protocol. This check neither performs nor authorizes that operation. It never
 invokes the scheduler, ordinary startup, the legacy cold retirement path, or
 an authentication prompt. The normal service management path is unchanged.
 
+### Capable-peer prepare and commit (source contract)
+
+The internal `service_cooperative_transfer` contract is for a native owner
+that already controls the Vault runtime selection, route, and credential-work
+lease. A prepared candidate proves a successfully decrypted primary over an
+OS-authenticated private channel, rechecking its actual installed slot,
+endpoint, configuration selection and primary cache scope against the offer.
+Preparation does not hand over the lease, publish discovery, retire
+the predecessor, or move credentials. A missing or incompatible legacy
+peer cannot participate. The owner sends a fresh challenge for each private
+read; cancellation during preparation prevents any later commit. Two aliases
+for one native address are not distinct peers' routes. Unix listeners must
+also have distinct socket identities, rechecked under the commit fence.
+
+An explicit commit rechecks both peers, selection and the owner's
+pair-scoped consent inside the native fence. Both generations stay
+non-admitting during writer transfer. The sole incoming writer must supply
+an independently verified successful read of the required primary cache
+targets for that exact writer acquisition, without prompting, before the
+route can change. Incoming admission
+opens separately, after positive route readback while both peers are still
+non-admitting. Unknown admission is not proof of closure, and later readback
+cannot erase contradictory custody observed in the attempt. Before
+publication, abort recovery requires unambiguous
+custody (including a positively vacant lease) and positive incumbent route,
+writer and admission readback. Recovery and both readbacks share a bounded
+budget inside the native fence, independent of the expired commit deadline.
+A lost publication receipt is unconfirmed: the transaction cannot be
+replayed and does not try to reverse possibly landed effects. There is no
+cold fallback.
+
+The disposable fixtures exercise the native private IPC and shared exclusive
+lease on temporary inputs. No CLI, launcher, installer, or scheduler constructs
+this transaction. A production adopter still needs the native-owner adapter
+for an independently verified Console candidate, explicit consent, and
+durable settlement after an interrupted commit, followed by isolated native
+integration qualification.
+
 Prior generation observers send ordinary pings without the hint or a vault
 context. Those pings use the resident's default database selected at service
 initialization, not another configuration-owner lookup. Local public clients

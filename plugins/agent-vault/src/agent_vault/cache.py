@@ -263,11 +263,17 @@ class PersistentCache:
                     raise
                 return read_store(self)
 
-    def _read_selected_store(self, *, readonly: bool, strict: bool) -> Store:
+    def _read_selected_store(
+        self, *, readonly: bool, strict: bool, require_primary: bool = False,
+    ) -> Store:
+        from .cache_dpapi import CacheProtectionError
+
         self._refresh_selection()
         if not _path_exists(self._cache_file):
+            if require_primary:
+                raise CacheProtectionError("Primary protected cache is missing")
             if strict:
-                from .cache_dpapi import CacheProtectionError, DpapiCacheCipher
+                from .cache_dpapi import DpapiCacheCipher
 
                 if _path_exists(self._key_file):
                     self._get_fernet(readonly=True)
@@ -275,7 +281,7 @@ class PersistentCache:
                     raise CacheProtectionError("cache key disappeared; cache was not replaced")
             return {"v": 1, "entries": {}}
         if not _path_exists(self._key_file):
-            from .cache_dpapi import MAGIC, CacheProtectionError
+            from .cache_dpapi import MAGIC
 
             with self._cache_file.open("rb") as stream:
                 native = stream.read(len(MAGIC)) == MAGIC
@@ -283,6 +289,8 @@ class PersistentCache:
                 raise CacheProtectionError("existing cache key missing; cache was not replaced")
         f = self._get_fernet(readonly=True)
         if f is None or not _path_exists(self._cache_file):
+            if require_primary:
+                raise CacheProtectionError("Primary protected cache could not be decrypted")
             return {"v": 1, "entries": {}}
         try:
             plaintext = f.decrypt(self._read_input(self._cache_file))
@@ -291,13 +299,9 @@ class PersistentCache:
                 not isinstance(data, dict) or data.get("v") != 1
                 or not isinstance(data.get("entries"), dict)
             ):
-                from .cache_dpapi import CacheProtectionError
-
                 raise CacheProtectionError("unsupported protected cache schema; not replaced")
             return data
         except Exception as exc:
-            from .cache_dpapi import CacheProtectionError
-
             if isinstance(exc, CacheProtectionError):
                 raise
             raise CacheProtectionError("Protected cache data is invalid; not replaced") from exc
