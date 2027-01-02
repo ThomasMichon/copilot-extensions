@@ -253,14 +253,51 @@ def decode_metadata(raw: str) -> tuple[dict[str, Any], str | None]:
 
 def read_fence(store: SessionRegistryStore, session_id: str) -> EndFence | None:
     with store._lock:
-        row = store._conn.execute(
-            "SELECT metadata_json FROM v2_sessions WHERE session_id=?", (session_id,),
-        ).fetchone()
-        return _decode(row[0])[1] if row is not None else None
+        return _read_fence(store._conn, session_id)
+
+
+def _read_fence(conn: sqlite3.Connection, session_id: str) -> EndFence | None:
+    row = conn.execute("SELECT metadata_json FROM v2_sessions WHERE session_id=?", (session_id,)).fetchone()
+    return _decode(row[0])[1] if row is not None else None
 
 
 def registry_nowait(store: SessionRegistryStore) -> contextlib.AbstractContextManager[None]:
     return nonwaiting_store(store._conn, store._lock)
+
+
+@contextlib.contextmanager
+def _registry_retirement_writer(store: SessionRegistryStore) -> Iterator[sqlite3.Connection]:
+    from .transports import TransportUnavailableError
+
+    def verify_owner() -> None:
+        if verify_open_store(store.owner_store_identity, store._db_path) is None:
+            raise TransportUnavailableError("session-end-retirement-store-unconfirmed")
+
+    verify_owner()
+    uri = store._db_path.absolute().as_uri() + "?mode=rw"
+    with contextlib.closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=0)) as writer:
+        verify_owner()
+        writer.row_factory = sqlite3.Row
+        if writer.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+            raise TransportUnavailableError("session-end-retirement-store-unconfirmed")
+        # WAL readers keep using the owner connection; its synchronous writers
+        # must fail promptly rather than queue behind this separate transaction.
+        if not store._lock.acquire(blocking=False):
+            raise sqlite3.OperationalError("retirement store is busy")
+        try:
+            if not store._retirement_writers:
+                store._owner_busy_timeout = int(store._conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                store._conn.execute("PRAGMA busy_timeout=0")
+            store._retirement_writers += 1
+        finally:
+            store._lock.release()
+        try:
+            yield writer
+        finally:
+            with store._lock:
+                store._retirement_writers -= 1
+                if not store._retirement_writers:
+                    store._conn.execute(f"PRAGMA busy_timeout={store._owner_busy_timeout}")
 
 
 def clear_end_queues(facade: CoreV2SessionFacade, sid: str, invalidate: Callable[[], None]) -> int:
@@ -353,21 +390,37 @@ def commit_end_retirement(
     db = facade._legacy_db()
     registry, operations = facade._registry, facade._engine._store
     routed = operations.end_writer_route is not None
+
+    def require_current(conn: sqlite3.Connection) -> None:
+        if verify_open_store(registry.owner_store_identity, registry._db_path) is None:
+            raise TransportUnavailableError("session-end-retirement-store-unconfirmed")
+        current = conn.execute(
+            "SELECT created_at,venue_id,launch_id FROM v2_sessions WHERE session_id=?", (sid,),
+        ).fetchone()
+        if (
+            current is None or current["created_at"] != record.created_at
+            or current["venue_id"] != record.venue_id or current["launch_id"] is not None
+        ):
+            raise TransportUnavailableError("session-end-launch-changed")
+
+    def remove_registry(*, prior_fence: bool) -> None:
+        with _registry_retirement_writer(registry) as writer:
+            def authorize() -> None:
+                require_current(writer)
+                if prior_fence:
+                    fence = _read_fence(writer, sid)
+                    if fence is None or fence.phase != "deleting":
+                        raise TransportUnavailableError("session-end-retirement-incomplete")
+                elif admit is not None:
+                    admit()
+
+            delete_registry_session(writer, sid, before_write=authorize)
+
     if db is None or not callable(getattr(db, "delete_session", None)):
         if routed:
             raise TransportUnavailableError("session-end-retirement-store-unconfirmed")
-        with registry_nowait(registry):
-            registry.remove_session(sid, before_write=admit)
+        remove_registry(prior_fence=False)
         return
-
-    def current_record() -> CoreV2SessionRecord:
-        current = registry.get(sid)
-        if (
-            current is None or current.created_at != record.created_at
-            or current.venue_id != record.venue_id or current.launch_id is not None
-        ):
-            raise TransportUnavailableError("session-end-launch-changed")
-        return current
 
     @contextlib.contextmanager
     def write_guard() -> Iterator[None]:
@@ -389,16 +442,24 @@ def commit_end_retirement(
             "FROM sessions s WHERE s.id=?",
             (_HOLD_PATH, sid),
         ).fetchone()
-        with registry_nowait(registry):
-            if row is None and registry.get(sid) is None and registry.is_ended(sid):
+        with _registry_retirement_writer(registry) as writer:
+            if row is None and writer.execute(
+                "SELECT 1 FROM v2_ended_sessions WHERE session_id=? "
+                "AND NOT EXISTS (SELECT 1 FROM v2_sessions WHERE session_id=?)", (sid, sid),
+            ).fetchone() is not None:
                 settled = True
                 return False
-            current_record()
-            if routed:
-                fence = read_fence(registry, sid)
-                if fence is None or (fence.phase != "deleting" if row is None else row[0] != fence.revision):
-                    raise TransportUnavailableError("session-end-retirement-custody-unconfirmed")
-            persist_fence(registry, sid, "deleting", before_write=admit)
+
+            def authorize() -> None:
+                require_current(writer)
+                if routed:
+                    fence = _read_fence(writer, sid)
+                    if fence is None or (fence.phase != "deleting" if row is None else row[0] != fence.revision):
+                        raise TransportUnavailableError("session-end-retirement-custody-unconfirmed")
+                if admit is not None:
+                    admit()
+
+            _persist_fence_on(writer, sid, "deleting", before_write=authorize)
         return True
 
     db.delete_session(
@@ -408,18 +469,15 @@ def commit_end_retirement(
     if settled:
         return
     if not routed:
-        with registry_nowait(registry):
-            registry.remove_session(sid)
+        remove_registry(prior_fence=True)
         return
     with db._write_connection(nowait=deadline is not None) as legacy:
         legacy.execute("BEGIN IMMEDIATE")
         try:
-            with write_guard(), registry_nowait(registry):
-                if current_record().exact_end_phase != "deleting" or legacy.execute(
-                    "SELECT 1 FROM sessions WHERE id=?", (sid,),
-                ).fetchone() is not None:
+            with write_guard():
+                if legacy.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone() is not None:
                     raise TransportUnavailableError("session-end-retirement-incomplete")
-                registry.remove_session(sid)
+                remove_registry(prior_fence=True)
         finally:
             legacy.rollback()
 
@@ -427,14 +485,26 @@ def commit_end_retirement(
 def persist_fence(
     store: SessionRegistryStore, session_id: str, phase: str | None, *,
     receipt: tuple[str, str] | None = None, expected_revision: int | None = None,
-    observer: ObserverBundle | None = None, before_write: Callable[[], None] | None = None,
+    observer: ObserverBundle | None = None,
 ) -> int:
     with store._lock:
-        conn = store._conn
-        previous_sync = int(conn.execute("PRAGMA synchronous").fetchone()[0])
-        conn.execute("PRAGMA synchronous=FULL")
+        return _persist_fence_on(
+            store._conn, session_id, phase, receipt=receipt, expected_revision=expected_revision, observer=observer,
+        )
+
+
+def _persist_fence_on(
+    conn: sqlite3.Connection, session_id: str, phase: str | None, *,
+    receipt: tuple[str, str] | None = None, expected_revision: int | None = None,
+    observer: ObserverBundle | None = None, before_write: Callable[[], None] | None = None,
+) -> int:
+    previous_sync = int(conn.execute("PRAGMA synchronous").fetchone()[0])
+    conn.execute("PRAGMA synchronous=FULL")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            if before_write is not None:
+                before_write()
             row = conn.execute(
                 "SELECT metadata_json FROM v2_sessions WHERE session_id=?", (session_id,),
             ).fetchone()
@@ -448,8 +518,6 @@ def persist_fence(
             if old is not None:
                 receipt = old.receipt
                 observer = old.observer
-            if before_write is not None:
-                before_write()
             if existing != phase and existing != "deleting" and (
                 expected_revision is None
                 or (old is not None and old.revision == expected_revision)
@@ -472,5 +540,24 @@ def persist_fence(
         except BaseException:
             conn.rollback()
             raise
-        finally:
-            conn.execute(f"PRAGMA synchronous={previous_sync:d}")
+    finally:
+        conn.execute(f"PRAGMA synchronous={previous_sync:d}")
+
+
+def delete_registry_session(
+    conn: sqlite3.Connection, session_id: str, *, before_write: Callable[[], None] | None = None,
+) -> None:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if before_write is not None:
+            before_write()
+        conn.execute(
+            "INSERT OR REPLACE INTO v2_ended_sessions (session_id, ended_at) VALUES (?, ?)",
+            (session_id, time.time()),
+        )
+        for table in ("v2_pending_prompts", "v2_turns", "v2_turn_keys", "v2_sessions"):
+            conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise

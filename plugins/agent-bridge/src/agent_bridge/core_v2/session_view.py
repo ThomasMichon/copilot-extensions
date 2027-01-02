@@ -15,7 +15,7 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -260,6 +260,8 @@ class SessionRegistryStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         identity = ensure_store_identity(self._db_path)
         self._lock = threading.RLock()
+        self._retirement_writers = 0
+        self._owner_busy_timeout = 5000
         self._conn = sqlite3.connect(
             str(self._db_path),
             isolation_level=None,
@@ -395,25 +397,12 @@ class SessionRegistryStore:
             ).fetchone()
             return row is not None
 
-    def remove_session(self, session_id: str, *, before_write: Callable[[], None] | None = None) -> None:
+    def remove_session(self, session_id: str) -> None:
         """Atomically retire an ended session while preserving create-key tombstones."""
-        now = time.time()
+        from .end_retirement import delete_registry_session
+
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                if before_write is not None:
-                    before_write()
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO v2_ended_sessions (session_id, ended_at) VALUES (?, ?)",
-                    (session_id, now),
-                )
-                for table in ("v2_pending_prompts", "v2_turns", "v2_turn_keys", "v2_sessions"):
-                    self._conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
-                self._conn.execute("COMMIT")
-            except BaseException:
-                if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK")
-                raise
+            delete_registry_session(self._conn, session_id)
 
     def lookup_create_key(self, dedup_key: str) -> str | None:
         """Return the ``session_id`` already bound to ``dedup_key``, or ``None``."""

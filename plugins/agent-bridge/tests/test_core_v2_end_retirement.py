@@ -852,6 +852,89 @@ async def test_cancellation_keeps_final_delete_owned_through_commit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["fence", "tombstone"])
+async def test_session_route_stays_responsive_during_final_registry_write(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    import httpx
+    from fastapi import FastAPI
+
+    from agent_bridge import elevated
+    from agent_bridge.core_v2 import end_retirement, end_retirement_worker
+    from agent_bridge.routes import sessions
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    loop = asyncio.get_running_loop()
+    entered, timer = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    sid, other = "retiring-registry-row", "unaffected-registry-row"
+    ending = None
+    commit, delete = end_retirement.commit_end_retirement, end_retirement.delete_registry_session
+
+    def pause() -> None:
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(3):
+            raise TimeoutError("fixture failed to release the registry transaction")
+
+    def fence(*args: Any, admit: Callable[[], None], **kwargs: Any) -> None:
+        def held() -> None:
+            admit()
+            pause()
+
+        commit(*args, admit=held, **kwargs)
+
+    def tombstone(conn: sqlite3.Connection, session_id: str, *, before_write: Callable[[], None] | None = None) -> None:
+        def held() -> None:
+            assert before_write is not None
+            before_write()
+            pause()
+
+        delete(conn, session_id, before_write=held)
+
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        other_cwd = tmp_path / "unaffected"
+        other_cwd.mkdir()
+        await facade.start_session(session_id=other, cwd=str(other_cwd))
+        if phase == "fence":
+            monkeypatch.setattr(end_retirement_worker, "commit_end_retirement", fence)
+        else:
+            monkeypatch.setattr(end_retirement, "delete_registry_session", tombstone)
+        monkeypatch.setattr(elevated, "is_subdaemon", lambda: True)
+        app = FastAPI()
+        app.state.session_manager = facade
+        app.include_router(sessions.router)
+        ending = asyncio.create_task(facade.end_session(sid, force=True))
+        await asyncio.wait_for(entered.wait(), 2)
+        started = loop.time()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as api:
+            tick = loop.call_later(.01, timer.set)
+            try:
+                listing = await asyncio.wait_for(api.get("/api/v1/sessions"), 1)
+                listing.raise_for_status()
+                assert other in {item["session_id"] for item in listing.json()["sessions"]}
+                await asyncio.wait_for(timer.wait(), 1)
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    facade._registry.merge_metadata(other, {"name": "retry when writable"})
+                assert loop.time() - started < 1 and not ending.done()
+            finally:
+                tick.cancel()
+                release.set()
+        await asyncio.wait_for(ending, 2)
+        assert facade._registry.is_ended(sid)
+        facade._registry.merge_metadata(other, {"name": "unaffected"})
+        assert facade._require_record(other).metadata["name"] == "unaffected"
+    finally:
+        release.set()
+        if ending is not None:
+            await asyncio.gather(ending, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("native", [False, True])
 async def test_unkeyed_idle_end_refuses_incomplete_discovery_before_dispatch(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
