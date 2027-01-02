@@ -171,6 +171,9 @@ native endpoint, its process matches the durable instance record, it supports
 compatible private auth handoff, and its own fresh check can read the primary
 protected cache (a valid empty cache is allowed). The check does not unlock,
 read through a replica, use TCP or an endpoint override, or change selection.
+Before dialing, it requires the resident's capability record to match the
+current endpoint, native process birth and immutable slot. Older residents
+have no matching record and receive no readiness request or keepalive.
 
 On a missing, stale, foreign, or incompatible owner or unavailable cache
 context, exit 1 leaves the incumbent and route in place. A different

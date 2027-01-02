@@ -23,7 +23,7 @@ from agent_vault import (
     serving_context,
 )
 from agent_vault import service_cooperative_readiness as readiness
-from agent_vault.rendezvous import Endpoint
+from agent_vault.rendezvous import Endpoint, read_endpoint_strict
 from agent_vault.service_handoff import peer_identity
 
 
@@ -88,6 +88,12 @@ def selected_owner(
     monkeypatch.setattr(service_generation, "PROCESS_SLOT", slot)
     monkeypatch.setattr(service_generation, "PROCESS_GENERATION", identity)
     monkeypatch.setenv(config.INSTALLATION_ID_ENV, "fixture")
+    published = read_endpoint_strict(tmp_path)
+    assert published is not None
+    (tmp_path / "cooperative-readiness.json").write_text(
+        json.dumps(readiness._capability(published, readiness._slot_evidence(), record["birth"])),
+        encoding="ascii",
+    )
 
     monkeypatch.setattr(
         service_predecessor, "inspect_instances", lambda *_: [dict(record)] if record else []
@@ -95,6 +101,7 @@ def selected_owner(
     monkeypatch.setattr(service_predecessor, "peer_identity", lambda _pid: peer)
     monkeypatch.setattr(service_predecessor, "identity_state", lambda *_: "matching")
     monkeypatch.setattr(readiness, "peer_identity", lambda _pid: peer)
+    monkeypatch.setattr(readiness, "birth_identity", lambda _pid: record["birth"])
     monkeypatch.setattr(readiness, "_probe", lambda *_: response)
 
     def forbidden(*_args: object, **_kwargs: object) -> Any:
@@ -120,6 +127,8 @@ def selected_owner(
         ("foreign", "owner_evidence_unavailable"),
         ("missing_record", "owner_evidence_unavailable"),
         ("other_slot", "cooperative_prepublication_unavailable"),
+        ("legacy_no_capability", "cooperative_capability_unproved"),
+        ("stale_capability", "cooperative_capability_unproved"),
         ("timeout", "cooperative_readiness_unproved"),
         ("legacy", "cooperative_readiness_unproved"),
         ("incompatible", "cooperative_readiness_unproved"),
@@ -153,6 +162,21 @@ def test_opt_in_checks_only_the_existing_selected_owner(
         monkeypatch.setattr(
             readiness, "_probe", lambda *_: pytest.fail("contacted a displaced generation"),
         )
+    elif case in ("legacy_no_capability", "stale_capability"):
+        capability = endpoint.with_name("cooperative-readiness.json")
+        if case == "legacy_no_capability":
+            capability.unlink()
+        else:
+            capability.write_text(capability.read_text().replace("fixture-birth", "older-birth"))
+        legacy = service.VaultService()
+        activity = legacy.last_activity
+
+        def probe_legacy(*_args: object) -> dict[str, Any]:
+            return legacy._dispatch_request(
+                {"action": "ping", "health_only": True}, "fixture", "unix",
+            )
+
+        monkeypatch.setattr(readiness, "_probe", probe_legacy)
     elif case == "timeout":
         monkeypatch.setattr(readiness, "_probe", lambda *_: None)
     elif case == "legacy":
@@ -181,9 +205,13 @@ def test_opt_in_checks_only_the_existing_selected_owner(
     else:
         assert f"({code})" in capsys.readouterr().err
     assert (endpoint.read_bytes() if endpoint.exists() else None) == before
+    if case in ("legacy_no_capability", "stale_capability"):
+        assert legacy.last_activity == activity
 
 
-@pytest.mark.parametrize("argument", ["--stop", "--export-handoff", "--handoff-stdin"])
+@pytest.mark.parametrize(
+    "argument", ["--stop", "--export-handoff", "--handoff-stdin", "--ensure-selected"],
+)
 def test_cooperative_opt_in_refuses_conflicting_actions(
     monkeypatch: pytest.MonkeyPatch, argument: str,
 ) -> None:
@@ -191,6 +219,25 @@ def test_cooperative_opt_in_refuses_conflicting_actions(
     with pytest.raises(SystemExit) as result:
         service.main()
     assert result.value.code == 2
+
+
+def test_capability_publication_cannot_certify_another_resident(
+    selected_owner: tuple[Path, Path, dict[str, str], dict[str, Any]],
+) -> None:
+    endpoint, _marker, record, _response = selected_owner
+    capability = endpoint.with_name("cooperative-readiness.json")
+    capability.unlink()
+    readiness.publish_capability(endpoint.parent)
+    assert not capability.exists()
+
+    published = read_endpoint_strict(endpoint.parent)
+    assert published is not None
+    ours = Endpoint(published.transport, published.address, os.getpid(), installation_id="fixture")
+    endpoint.write_text(json.dumps(ours.to_record()), encoding="ascii")
+    readiness.publish_capability(endpoint.parent)
+    assert json.loads(capability.read_text()) == readiness._capability(
+        ours, readiness._slot_evidence(), record["birth"],
+    )
 
 
 def test_readiness_ping_is_native_only_and_never_enters_regular_dispatch(

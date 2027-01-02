@@ -60,7 +60,8 @@ def parse_service_arguments() -> argparse.Namespace:
     if args.native_default_owner and args.configuration_root is None:
         parser.error("--native-default-owner requires --configuration-root")
     if args.cooperative_only and (
-        args.ping or args.stop or args.export_handoff or args.handoff_stdin or args.tcp_port is not None
+        args.ping or args.stop or args.export_handoff or args.handoff_stdin
+        or args.ensure_selected or args.tcp_port is not None
     ):
         parser.error("--cooperative-only cannot be combined with other service actions or a listener port")
     if args.configuration_root is not None:

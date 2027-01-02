@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import stat
+import tempfile
 from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from agent_procutil._daemon_instance_identity import path_identity
+from agent_procutil._daemon_instance_identity import birth_identity, path_identity
 from zdd.private_protocol import Deadline, PeerIdentity
 
 from . import config, serving_context
 from . import service_generation as generation
 from .cutover import negotiate_auth_state
-from .rendezvous import Endpoint, is_local_native_endpoint, read_endpoint_strict
+from .rendezvous import Endpoint, _open_endpoint, is_local_native_endpoint, read_endpoint_strict
 from .service_handoff import peer_identity
 from .service_predecessor import Predecessor
 
@@ -25,6 +27,7 @@ if TYPE_CHECKING:
 
 _REQUEST: dict[str, Any] = {"action": "ping", "health_only": True, "cooperative_readiness": True}
 _PROTOCOL = 1
+_CAPABILITY_FILE = "cooperative-readiness.json"
 _BOUND = 4096
 _TIMEOUT = 2.0
 
@@ -75,6 +78,65 @@ def _probe(endpoint: Endpoint, peer: PeerIdentity) -> dict[str, Any] | None:
     return None
 
 
+def _capability(
+    endpoint: Endpoint, slot: tuple[str, tuple[str, str]], birth: str,
+) -> dict[str, object]:
+    return {
+        "protocol": _PROTOCOL,
+        "endpoint": endpoint.to_record(),
+        "generation": slot[0],
+        "slot_identity": list(slot[1]),
+        "birth": birth,
+    }
+
+
+def publish_capability(root: Path) -> None:
+    """Advertise non-mutating probing for this exact installed native owner."""
+    temporary: Path | None = None
+    try:
+        endpoint = read_endpoint_strict(root)
+        if endpoint is None or endpoint.pid != os.getpid():
+            return
+        record = _capability(endpoint, _slot_evidence(), birth_identity(endpoint.pid))
+        with tempfile.NamedTemporaryFile(dir=root, prefix=".cooperative-", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(json.dumps(record).encode("utf-8"))
+        temporary.replace(root / _CAPABILITY_FILE)
+    except (OSError, ValueError, RuntimeError):
+        # Ordinary service startup never depends on this optional proof.
+        pass
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _advertises(root: Path, expected: dict[str, object]) -> bool:
+    path = root / _CAPABILITY_FILE
+    try:
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & 0x400
+            or path.resolve(strict=True) != path
+        ):
+            return False
+        with _open_endpoint(path) as stream:
+            raw = stream.read(_BOUND + 1)
+        if len(raw) > _BOUND:
+            return False
+        actual = json.loads(raw)
+        return (
+            isinstance(actual, dict)
+            and type(actual.get("protocol")) is int
+            and actual == expected
+        )
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def _refuse(code: str, reason: str) -> serving_context.ServingContextError:
     return serving_context.ServingContextError(code, reason)
 
@@ -106,9 +168,17 @@ def check() -> None:
             "A different Vault generation owns discovery; "
             "private auth transfer does not prove a safe replacement",
         )
+    expected = _capability(endpoint, slot, previous.record["birth"])
+    if not _advertises(root, expected):
+        raise _refuse(
+            "cooperative_capability_unproved",
+            "No non-mutating readiness capability is bound to this incumbent",
+        )
     peer: PeerIdentity | None = None
     try:
         peer = peer_identity(previous.pid)
+        if birth_identity(previous.pid) != previous.record["birth"]:
+            raise ValueError("Incumbent process changed")
         response = _probe(endpoint, peer)
     except (OSError, ValueError, RuntimeError):
         response = None
@@ -133,6 +203,7 @@ def check() -> None:
             or peer_identity(previous.pid) != peer
             or read_endpoint_strict(root) != endpoint
             or _slot_evidence() != slot
+            or not _advertises(root, expected)
         ):
             raise ValueError("Vault proof changed")
     except (OSError, ValueError, RuntimeError):

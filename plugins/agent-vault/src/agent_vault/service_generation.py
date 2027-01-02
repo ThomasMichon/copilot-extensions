@@ -346,6 +346,9 @@ class ServiceGeneration:
             )
             self._write_pid()
             self.service._runtime_can_work = can_work
+            from .service_cooperative_readiness import publish_capability
+
+            publish_capability(self.root)
             if self.legacy_predecessor or self.writer_predecessor is not None:
                 from .service_predecessor import GRACE_SECONDS
 
