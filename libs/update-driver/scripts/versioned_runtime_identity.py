@@ -94,7 +94,7 @@ def parse_source_identity(
 
 
 def assembly_files(
-    payload: Path, *, native_path: Callable[[Path], Path],
+    payload: Path, *, native_root: Path,
     on_progress: Callable[[], None] | None = None,
 ) -> list[Path]:
     reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
@@ -107,7 +107,7 @@ def assembly_files(
     if not stat.S_ISDIR(root_info.st_mode):
         raise SourceIdentityError("Materialized runtime payload is empty")
     files: list[Path] = []
-    stack: list[tuple[Path, bool]] = [(native_path(payload), True)]
+    stack: list[tuple[Path, bool]] = [(native_root, True)]
     while stack:
         directory, is_root = stack.pop()
         with os.scandir(directory) as scanned:
@@ -151,7 +151,7 @@ def assembly_hash(
     payload: Path, *, native_path: Callable[[Path], Path], fingerprint: Callable[..., str],
     on_progress: Callable[[], None] | None = None,
 ) -> str:
-    files = assembly_files(payload, native_path=native_path, on_progress=on_progress)
+    files = assembly_files(payload, native_root=native_path(payload), on_progress=on_progress)
     return fingerprint(
         files, **({"on_progress": on_progress} if on_progress is not None else {}),
     )

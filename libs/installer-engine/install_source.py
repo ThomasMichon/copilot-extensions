@@ -174,7 +174,7 @@ def _read_closed_wheel_identity(
     norm = runtime._normalize_windows_extended_path if os.name == "nt" else str
     resolved = payload.resolve(strict=True)
     try:
-        afiles = sources._identity.assembly_files(resolved, native_path=native_fn)
+        afiles = sources._identity.assembly_files(resolved, native_root=native_fn(resolved))
     except sources._identity.SourceIdentityError as error:
         raise sources.SourceIdentityError(str(error)) from error
     sfiles = engine._source_input_files(engine._package_roots(resolved, closed_wheels=True), closed_wheel_source=True)

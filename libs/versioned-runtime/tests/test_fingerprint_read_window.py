@@ -452,7 +452,7 @@ def test_assembly_files_scandir_skips_generated_and_preserves_subproject_rules(
     (root / "src" / "dist").mkdir()
     (root / "src" / "dist" / "kept.py").write_text("keep", encoding="utf-8")
 
-    files = vri.assembly_files(root, native_path=fingerprint.native_path)
+    files = vri.assembly_files(root, native_root=fingerprint.native_path(root))
     rels = sorted(
         Path(fingerprint.normalize_windows_extended_path(str(p))).relative_to(root).as_posix()
         for p in files
@@ -502,8 +502,8 @@ def test_assembly_files_skips_vanished_pyc_before_stat(
         def __exit__(self, *exc: object) -> None:
             self._ctx.__exit__(*exc)
 
-    monkeypatch.setattr(vri.os, "scandir", lambda path: _WrappedScan(path))
-    files = vri.assembly_files(root, native_path=fingerprint.native_path)
+    monkeypatch.setattr(os, "scandir", lambda path: _WrappedScan(path))
+    files = vri.assembly_files(root, native_root=fingerprint.native_path(root))
     rels = [Path(fingerprint.normalize_windows_extended_path(str(p))).relative_to(root).as_posix() for p in files]
     assert rels == ["mod.py"]
 
