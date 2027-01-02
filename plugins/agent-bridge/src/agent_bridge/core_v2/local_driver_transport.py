@@ -14,7 +14,7 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
@@ -303,7 +303,7 @@ class LocalDriverVenueTransport:
         input_bytes: bytes | None = None,
         env: Mapping[str, str] | None = None,
         internal_env: Mapping[str, str] | None = None,
-        before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        before_dispatch: LaunchAdmission | None = None,
     ) -> tuple[int, str, str]:
         bundle = await self._ensure_bundle()
         argv = [self._python_executable, "-I", "-S", str(bundle), *args]
@@ -342,8 +342,11 @@ class LocalDriverVenueTransport:
             if before_dispatch is not None:
                 if input_bytes is not None:
                     require_input_pipe()
-                await before_dispatch()
+                permit = await before_dispatch()
                 if input_bytes is not None:
+                    if permit is not None and not permit.is_current():
+                        await permit.withdraw()
+                        raise LaunchNotStarted("local driver launch admission was withdrawn")
                     pipe = require_input_pipe()
                     with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                         pipe.write(input_bytes)
@@ -581,11 +584,9 @@ class LocalDriverVenueTransport:
             args.append(f"--repository-policy-context={self._policy_context}")
         args.extend(["--", *child_argv])
 
-        # Cache before dispatch so lost-reply recovery can still authenticate stop_host().
-        async def admit_launch() -> None:
-            if before_dispatch is not None:
-                await before_dispatch()
-            self._secrets[(session_id, launch_id)] = secret_hex
+        from .launch_input import remember_admission
+
+        admit_launch = remember_admission(before_dispatch, self._secrets, (session_id, launch_id), secret_hex)
 
         try:
             rc, out, _err = await self._run_bundle(

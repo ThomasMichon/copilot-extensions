@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -887,6 +887,34 @@ async def test_strict_end_discovery_does_not_install_a_missing_remote_observer(
         install.assert_not_awaited()
     finally:
         await venue.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_launch_withdraws_a_revoked_permit_before_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2.transports import LaunchInputPermit, LaunchNotStarted
+
+    transport = LocalDriverVenueTransport(child_argv=["copilot"], bundle_path=tmp_path / "unused.pyz")
+    monkeypatch.setattr(transport, "_ensure_bundle", AsyncMock(return_value=tmp_path / "unused.pyz"))
+    pipe = SimpleNamespace(write=Mock(), close=Mock(), is_closing=lambda: False)
+    launcher = SimpleNamespace(stdin=pipe, returncode=None, kill=Mock(), wait=AsyncMock(), communicate=AsyncMock())
+    prepare = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(_prepare_json().encode(), b"")))
+
+    async def spawn(*argv: str, **_kwargs: Any) -> Any:
+        return prepare if "--prepare-launch" in argv else launcher
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    withdraw = AsyncMock()
+    admit = AsyncMock(return_value=LaunchInputPermit(lambda: False, withdraw))
+    with pytest.raises(LaunchNotStarted, match="launch admission was withdrawn"):
+        await transport.launch(session_id="sess-1", launch_id=_LAUNCH_ID, secret_hex=_SECRET_HEX, before_dispatch=admit)
+    admit.assert_awaited_once()
+    withdraw.assert_awaited_once()
+    pipe.write.assert_not_called()
+    launcher.communicate.assert_not_awaited()
+    launcher.kill.assert_called_once()
+    assert transport._lookup_secret("sess-1", _LAUNCH_ID) is None
 
 
 @pytest.mark.asyncio
