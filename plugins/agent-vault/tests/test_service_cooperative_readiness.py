@@ -43,12 +43,13 @@ def selected_owner(
     source.parent.mkdir()
     source.touch()
     endpoint = tmp_path / "endpoint.json"
+    windows = os.name == "nt"
+    transport, address = (
+        ("pipe", r"\\.\pipe\vault-readiness-fixture") if windows
+        else ("unix", str(tmp_path / "vault.sock"))
+    )
     endpoint.write_text(
-        json.dumps(
-            Endpoint(
-                "unix", str(tmp_path / "vault.sock"), 4321, installation_id="fixture"
-            ).to_record(),
-        ),
+        json.dumps(Endpoint(transport, address, 4321, installation_id="fixture").to_record()),
         encoding="ascii",
     )
     device, inode = path_identity(tmp_path)
@@ -77,11 +78,11 @@ def selected_owner(
         "accepting_work": True,
         "serving_context": {
             "state": "verified",
-            "context": "unix-user",
+            "context": "windows-interactive" if windows else "unix-user",
             "primary_at_start": "readable",
         },
     }
-    monkeypatch.setattr(config, "IS_WINDOWS", False)
+    monkeypatch.setattr(config, "IS_WINDOWS", windows)
     monkeypatch.setattr(config, "home_dir", lambda: tmp_path)
     monkeypatch.setattr(config, "run_dir", lambda: tmp_path)
     monkeypatch.setattr(service_generation, "home_dir", lambda: tmp_path)
@@ -219,6 +220,35 @@ def test_cooperative_opt_in_refuses_conflicting_actions(
     with pytest.raises(SystemExit) as result:
         service.main()
     assert result.value.code == 2
+
+
+def test_cooperative_inspection_does_not_require_caller_activation(
+    monkeypatch: pytest.MonkeyPatch,
+    selected_owner: tuple[Path, Path, dict[str, str], dict[str, Any]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_vault import service_arguments
+
+    endpoint, _marker, _record, _response = selected_owner
+    monkeypatch.setattr(service_arguments, "runtime_enabled", lambda: False)
+    # Restore this process-local binding when the fixture ends.
+    from agent_vault import configuration_scope
+
+    monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", None)
+    monkeypatch.setattr(configuration_scope, "_SERVICE_NATIVE_DEFAULT", False)
+    monkeypatch.setenv("AGENT_CONFIGURATION_CONTEXT", "")
+    arguments = ["service", "--foreground", "--configuration-root", str(endpoint.parent)]
+    monkeypatch.setattr(sys, "argv", [*arguments, "--cooperative-only"])
+    with pytest.raises(SystemExit) as inspected:
+        service.main()
+    assert inspected.value.code == 0
+    assert "no transition performed" in capsys.readouterr().out
+
+    monkeypatch.setattr(sys, "argv", arguments)
+    with pytest.raises(SystemExit) as ordinary_launch:
+        service.main()
+    assert ordinary_launch.value.code == 2
+    assert "activation requires enabled=true" in capsys.readouterr().err
 
 
 def test_capability_publication_cannot_certify_another_resident(

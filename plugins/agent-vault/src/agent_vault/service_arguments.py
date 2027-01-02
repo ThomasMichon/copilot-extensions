@@ -68,7 +68,8 @@ def parse_service_arguments() -> argparse.Namespace:
         config.bind_service_configuration(
             args.configuration_root, native_default=args.native_default_owner,
         )
-        if not (args.ping or args.stop or args.export_handoff) and not runtime_enabled():
+        read_only = args.ping or args.cooperative_only
+        if not (read_only or args.stop or args.export_handoff) and not runtime_enabled():
             parser.error('Agent Vault is inactive; runtime activation requires enabled=true')
     return args
 
