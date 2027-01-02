@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import sys
 import uuid
 from collections.abc import Iterator
@@ -360,6 +361,12 @@ def native_channel(
         ("replayed_prepare", "refused", []),
         ("no_consent", "refused", []),
         ("changed_selection", "refused", []),
+        pytest.param(
+            "hardlink_alias",
+            "refused",
+            [],
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="Unix socket hard link"),
+        ),
         ("transfer", "aborted", ["transfer", "restore"]),
         ("transfer_raises", "aborted", ["transfer", "restore"]),
         ("transfer_cancelled", "aborted", ["transfer", "restore"]),
@@ -388,6 +395,7 @@ def test_private_prepare_to_commit(
     operations: list[str],
     hermetic_vault_ipc: Path,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     root = hermetic_vault_ipc / "run"
     server = peer_identity(os.getpid())
@@ -401,6 +409,11 @@ def test_private_prepare_to_commit(
         transport = "unix"
         first, second = str(root / "old.sock"), str(root / "next.sock")
         context = "unix-user"
+        for address in (first, second):
+            listener = socket.socket(getattr(socket, "AF_UNIX"))
+            request.addfinalizer(listener.close)
+            listener.bind(address)
+            listener.listen(1)
     original_endpoint = Endpoint(transport, first, incumbent.pid, installation_id="fixture")
     candidate = transfer.Candidate(
         server,
@@ -494,10 +507,18 @@ def test_private_prepare_to_commit(
             transaction.abort()
         if case == "changed_selection":
             owner.observed = replace(initial, selection="changed")
+        if case == "hardlink_alias":
+            Path(second).unlink()
+            os.link(first, second)
+            assert os.path.realpath(first) != os.path.realpath(second)
         with native_channel(root, server, deadline) as (client, remote):
             if case == "expired":
                 owner.cancelled.set()
-            if expected == "refused" and case not in {"no_consent", "replayed_prepare"}:
+            if expected == "refused" and case not in {
+                "no_consent",
+                "replayed_prepare",
+                "hardlink_alias",
+            }:
                 assert transaction.commit(client) == expected
             else:
                 with ThreadPoolExecutor(max_workers=1) as worker:

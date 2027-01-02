@@ -196,7 +196,8 @@ Preparation does not hand over the lease, publish discovery, retire
 the predecessor, or move credentials. A missing or incompatible legacy
 peer cannot participate. The owner sends a fresh challenge for each private
 read; cancellation during preparation prevents any later commit. Two aliases
-for one native address are not distinct peers' routes.
+for one native address are not distinct peers' routes. Unix listeners must
+also have distinct socket identities, rechecked under the commit fence.
 
 An explicit commit rechecks both peers, selection and the owner's
 pair-scoped consent inside the native fence. Both generations stay

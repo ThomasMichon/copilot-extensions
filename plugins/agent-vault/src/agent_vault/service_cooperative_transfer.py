@@ -18,12 +18,14 @@ from . import serving_context
 from .rendezvous import Endpoint, is_local_native_endpoint
 from .service_cooperative_readiness import _slot_evidence
 from .service_handoff import peer_identity
+from .service_unix_alias import socket_identity
 
 _CONTRACT = "agent-vault.cooperative-prepare"
 _VERSION = 1
 _RECOVERY_SECONDS = 2.0
 Verdict = Literal["committed", "aborted", "refused", "unconfirmed"]
 _TransferVerdict = Literal["ready", "restore", "unconfirmed"]
+_RouteProof = tuple[str, str, tuple[int, int] | None, tuple[int, int] | None]
 
 
 def _route_address(endpoint: Endpoint) -> str:
@@ -279,6 +281,9 @@ class CooperativeTransfer:
                     or self._observe(self._deadline) != self._incumbent
                 ):
                     return "refused"
+                routes = self._route_proof()
+                if routes is None:
+                    return "refused"
                 self._deadline.remaining()
                 effects_started = True
                 transferred = self._transfer_and_read()
@@ -286,6 +291,9 @@ class CooperativeTransfer:
                     return "unconfirmed"
                 if transferred == "restore":
                     return self._abort_transfer()
+                if self._route_proof() != routes:
+                    return "unconfirmed"
+                self._deadline.remaining()
                 if self._owner.publish_route(self._deadline) is not True:
                     return "unconfirmed"
                 published = Observation(
@@ -294,7 +302,7 @@ class CooperativeTransfer:
                     None,
                     successor.selection,
                 )
-                if self._observe(self._deadline) != published:
+                if self._observe(self._deadline) != published or self._route_proof() != routes:
                     return "unconfirmed"
                 self._deadline.remaining()
                 if self._owner.open_admission(self._deadline) is not True:
@@ -309,6 +317,24 @@ class CooperativeTransfer:
         except (OSError, RuntimeError, ValueError):
             pass
         return "unconfirmed" if effects_started else "refused"
+
+    def _route_proof(self) -> _RouteProof | None:
+        original = self._incumbent.route
+        successor = self._candidate.endpoint
+        left, right = _route_address(original), _route_address(successor)
+        if left == right:
+            return None
+        if original.transport == "pipe":
+            return left, right, None, None
+        if os.name == "nt":
+            return None
+        old_inode, new_inode = (
+            socket_identity(original.address),
+            socket_identity(successor.address),
+        )
+        if old_inode is None or new_inode is None or old_inode == new_inode:
+            return None
+        return left, right, old_inode, new_inode
 
     def _transfer_and_read(self) -> _TransferVerdict:
         successor = self._candidate
