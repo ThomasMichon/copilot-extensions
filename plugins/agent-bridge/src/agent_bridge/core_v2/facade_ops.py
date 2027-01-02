@@ -114,7 +114,7 @@ class _FacadeOpsMixin:
 
             markers = _parse_progress_markers(str(data.get("text", "")))
             if markers:
-                prog = dict(facade._progress.get(session_id, {}))
+                prog = facade._progress.setdefault(session_id, {})
                 prog.update(markers)
                 meta_patch["progress"] = dict(prog)
 
@@ -200,7 +200,7 @@ class _FacadeOpsMixin:
     def _restore_progress_from_events(self, session_id: str) -> None:
         """Rebuild in-memory progress projection from durable metadata and EventLog."""
         facade = cast("CoreV2SessionFacade", self)
-        prog = facade._progress.setdefault(session_id, {})
+        prog = dict(facade._progress.get(session_id, {}))
         rec = facade._registry.get(session_id)
         if rec is not None and isinstance(rec.metadata.get("progress"), dict):
             prog.update(rec.metadata["progress"])

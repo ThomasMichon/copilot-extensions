@@ -3300,9 +3300,10 @@ async def test_absence_only_preparation_without_an_assignment_is_reclaimable(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fenced", [True, False])
 async def test_no_predecessor_heartbeat_retries_dormant_unsent_end_with_backoff(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fenced: bool,
 ) -> None:
     from fastapi import FastAPI
     from zdd import diagnostics, routing
@@ -3324,7 +3325,8 @@ async def test_no_predecessor_heartbeat_retries_dormant_unsent_end_with_backoff(
         assert store.reserve_end_preparation(
             scope=scope, alternate=f"unkeyed-end:{sid}", dedup_key=key, owner="old", birth=prior_birth,
         )
-        assert before._retain_end_worktree(sid, receipt=(scope, key))
+        if fenced:
+            assert before._retain_end_worktree(sid, receipt=(scope, key))
     finally:
         await before.shutdown_core_v2()
         db.close()
@@ -3344,8 +3346,16 @@ async def test_no_predecessor_heartbeat_retries_dormant_unsent_end_with_backoff(
             withdraw(*args, **kwargs)
 
         monkeypatch.setattr(db, "withdraw_exact_end_worktree_hold", sometimes_busy)
-        assert await after.reattach_session_hosts() == 0
-        assert attempts == 1 and db.exact_end_worktree_held(sid)
+        store = after.engine._store
+        with monkeypatch.context() as transient:
+            if not fenced:
+                transient.setattr(store, "pending_end_preparation_scopes", Mock(
+                    side_effect=sqlite3.OperationalError("fixture: startup census unavailable"),
+                ))
+            assert await after.reattach_session_hosts() == 0
+        assert db.exact_end_worktree_held(sid) is fenced
+        before_heartbeat = store.get(scope=scope, dedup_key=key)
+        assert before_heartbeat is not None and before_heartbeat.result is not None
         monkeypatch.setattr(after._registry, "list_all", Mock(side_effect=AssertionError("heartbeat scanned retained rows")))
         route = tmp_path / "routing"
         route.mkdir()
@@ -3357,22 +3367,23 @@ async def test_no_predecessor_heartbeat_retries_dormant_unsent_end_with_backoff(
         app.state.ready = app.state.cold_recovery_ready = True
         app.state.session_manager = after
 
-        with monkeypatch.context() as transient:
-            transient.setattr(after._registry, "get", Mock(side_effect=sqlite3.OperationalError("fixture: registry busy")))
+        if fenced:
+            with monkeypatch.context() as transient:
+                transient.setattr(after._registry, "get", Mock(side_effect=sqlite3.OperationalError("fixture: registry busy")))
+                await app_supersession.recover_owned_cold(app, owner)
+            assert attempts == 1 and db.exact_end_worktree_held(sid)
+            _, delay = after.__dict__["_dormant_startup_end_backoff"]
+            after.__dict__["_dormant_startup_end_backoff"] = (0, delay)
             await app_supersession.recover_owned_cold(app, owner)
-        assert attempts == 1 and db.exact_end_worktree_held(sid)
-        _, delay = after.__dict__["_dormant_startup_end_backoff"]
-        after.__dict__["_dormant_startup_end_backoff"] = (0, delay)
+            assert attempts == 2 and db.exact_end_worktree_held(sid)
+            await app_supersession.recover_owned_cold(app, owner)
+            assert attempts == 2 and db.exact_end_worktree_held(sid)
+            due, delay = after.__dict__["_dormant_startup_end_backoff"]
+            assert due > 0 and delay > 0
+            after.__dict__["_dormant_startup_end_backoff"] = (0, delay)
         await app_supersession.recover_owned_cold(app, owner)
-        assert attempts == 2 and db.exact_end_worktree_held(sid)
-        await app_supersession.recover_owned_cold(app, owner)
-        assert attempts == 2 and db.exact_end_worktree_held(sid)
-        due, delay = after.__dict__["_dormant_startup_end_backoff"]
-        assert due > 0 and delay > 0
-        after.__dict__["_dormant_startup_end_backoff"] = (0, delay)
-        await app_supersession.recover_owned_cold(app, owner)
-        assert attempts == 3 and not db.exact_end_worktree_held(sid)
-        receipt = after.engine._store.get(scope=scope, dedup_key=key)
+        assert attempts == (3 if fenced else 0) and not db.exact_end_worktree_held(sid)
+        receipt = store.get(scope=scope, dedup_key=key)
         assert receipt is not None and receipt.result is None
         assert after._require_record(sid).state is SessionState.STOPPED
         assert transport.launch_calls == 1 and transport.stop_calls == 0
@@ -3964,6 +3975,13 @@ async def test_status_recovers_dormant_progress_only_on_first_public_read(
         assert (await get_session_status(sid, request))["progress"] == {"build": "done"}
         restore.assert_called_once_with(sid)
         assert transport.launch_calls == 1 and transport.stop_calls == 0
+        await after.resume_session(sid)
+        after._reduce_acp_event(sid, "agent_message", {"text": "PROGRESS: build=verified"})
+        after._reduce_acp_event(sid, "agent_message", {"text": "PROGRESS: tests=ok"})
+        expected = {"build": "verified", "tests": "ok"}
+        assert (await get_session_status(sid, request))["progress"] == expected
+        after._flush_meta_patches_sync()
+        assert after._require_record(sid).metadata["progress"] == expected
     finally:
         await after.shutdown_core_v2()
         db.close()

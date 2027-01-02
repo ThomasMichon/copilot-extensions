@@ -63,13 +63,14 @@ async def reattach_startup_v2(
         dormant_receipts.update(record.session_id for record in records if dormant_startup_session(record))
         receipt_sessions = set()
     dormant_receipts.update(receipt_sessions)
+    dormant_ends.update({
+        record.session_id: _receipt_incarnation(record) for record in records
+        if dormant_startup_session(record) and record.exact_end_phase in (None, "stopping")
+        and (preparations is None or record.session_id in preparations)
+    })
     if preparations is None:
         record_v2_reattach_outcomes(facade, {}, [(record.session_id, False) for record in records])
         return 0
-    dormant_ends.update({
-        record.session_id: _receipt_incarnation(record) for record in records
-        if dormant_startup_session(record) and record.session_id in preparations
-    })
     eligible_states: dict[str, SessionState] = {}
 
     dormant = dormant_startup_session
