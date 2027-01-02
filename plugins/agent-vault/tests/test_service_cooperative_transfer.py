@@ -20,7 +20,7 @@ from zdd.private_receiver import GuardedChannel
 
 from agent_vault import cache_protection, cache_recovery, serving_context
 from agent_vault import service_cooperative_transfer as transfer
-from agent_vault.cache import PersistentCache
+from agent_vault.cache import CACHE_ENABLE_ENV, PersistentCache
 from agent_vault.rendezvous import Endpoint
 from agent_vault.service_handoff import peer_identity
 
@@ -48,6 +48,7 @@ class FixtureOwner:
         self.cancelled = Event()
         self.recovery_cancelled = Event()
         self.recovery: Deadline | None = None
+        self.transfer_attempt: str | None = None
 
     @contextmanager
     def fence(self, deadline: Deadline) -> Iterator[None]:
@@ -85,10 +86,11 @@ class FixtureOwner:
             self.fail != "no_consent" and incumbent == self.original and successor == self.incoming
         )
 
-    def transfer_writer(self, deadline: Deadline) -> bool:
+    def transfer_writer(self, attempt_id: str, deadline: Deadline) -> bool:
         assert self.locked
         deadline.remaining()
         self.trace.append("transfer")
+        self.transfer_attempt = attempt_id
         assert self.observed == self.original
         with pytest.raises(AlreadyRunningError):
             self.incoming_lease.acquire(expected_file_identity=self.identity)
@@ -99,6 +101,8 @@ class FixtureOwner:
             return False
         self.incoming_lease.acquire(expected_file_identity=self.identity)
         admitted = self.original.admitted if self.fail == "contradictory" else None
+        if self.fail == "unknown_admission":
+            admitted = "unknown"
         self.observed = replace(self.observed, writer=self.incoming.peer, admitted=admitted)
         if self.fail == "transfer_raises":
             raise RuntimeError("fixture failure after transfer")
@@ -114,15 +118,18 @@ class FixtureOwner:
     def read_primary(
         self,
         candidate: transfer.Candidate,
+        attempt_id: str,
         deadline: Deadline,
     ) -> transfer.PrimaryRead | None:
         assert self.locked and self.observed.admitted is None
         deadline.remaining()
         assert self.incoming_lease.held_file_identity() == self.identity
+        assert self.transfer_attempt == attempt_id
         self.trace.append("read-primary")
         if self.fail == "foreign_read":
             candidate = replace(candidate, cache_scope=("another", "cache"))
-        return transfer.PrimaryRead(candidate, self.fail != "missing_primary", True)
+        read_attempt = "previous-attempt" if self.fail == "stale_read" else attempt_id
+        return transfer.PrimaryRead(candidate, read_attempt, self.fail != "missing_primary", True)
 
     def publish_route(self, deadline: Deadline) -> bool:
         assert self.locked
@@ -165,9 +172,11 @@ class Listener(Protocol):
     def close(self) -> None: ...
 
 
+@pytest.mark.parametrize("disable_during_read", [False, True])
 def test_scoped_primary_pins_the_store_during_selection_aba(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    disable_during_read: bool,
 ) -> None:
     root, original, alternate = (tmp_path / name for name in ("configured", "a", "b"))
     for path in (original, alternate):
@@ -176,26 +185,57 @@ def test_scoped_primary_pins_the_store_during_selection_aba(
     selected = original
     reads = []
     monkeypatch.setenv("AGENT_VAULT_CACHE_DIR", str(root))
+    monkeypatch.setenv(CACHE_ENABLE_ENV, "1")
     monkeypatch.setattr(cache_recovery, "selected_cache", lambda _root: (selected, None))
     monkeypatch.setattr(cache_recovery, "source_key", lambda path: path.name)
     instance = PersistentCache(root)
     monkeypatch.setattr(instance, "_crypto_available", lambda: True)
 
-    def read(*, readonly: bool, strict: bool) -> dict[str, object]:
+    def read(*, readonly: bool, strict: bool, require_primary: bool) -> dict[str, object]:
         nonlocal selected
-        assert readonly and strict
+        assert readonly and strict and require_primary
         selected = alternate
         try:
             instance._refresh_selection()
             reads.append(instance._base_dir)
+            if disable_during_read:
+                monkeypatch.setenv(CACHE_ENABLE_ENV, "0")
             return {"v": 1, "entries": {}}
         finally:
             selected = original
 
     monkeypatch.setattr(instance, "_read_selected_store", read)
-    assert cache_protection.inspect_scoped_primary(instance) == ("readable", ("configured", "a"))
+    expected = ("unreadable", None) if disable_during_read else ("readable", ("configured", "a"))
+    assert cache_protection.inspect_scoped_primary(instance) == expected
     assert reads == [original]
     assert not instance._store_pinned
+
+
+@pytest.mark.parametrize("decrypts", [False, True])
+def test_scoped_primary_never_attests_a_synthesized_empty_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    decrypts: bool,
+) -> None:
+    root = tmp_path / "cache"
+    root.mkdir()
+    (root / "credential-cache.enc").write_bytes(b"fixture")
+    (root / "credential-cache.key").write_bytes(b"fixture")
+    monkeypatch.setenv(CACHE_ENABLE_ENV, "1")
+    monkeypatch.setattr(cache_recovery, "selected_cache", lambda _root: (root, None))
+    monkeypatch.setattr(cache_recovery, "source_key", lambda path: path.name)
+    instance = PersistentCache(root)
+    decrypted = []
+
+    class Cipher:
+        def decrypt(self, raw: bytes) -> bytes:
+            decrypted.append(raw)
+            return b'{"v":1,"entries":{}}'
+
+    monkeypatch.setattr(instance, "_get_fernet", lambda **_: Cipher() if decrypts else None)
+    actual = cache_protection.inspect_scoped_primary(instance)
+    assert actual == (("readable", ("cache", "cache")) if decrypts else ("unreadable", None))
+    assert decrypted == ([b"fixture"] if decrypts else [])
 
 
 @contextmanager
@@ -259,8 +299,10 @@ def native_channel(
         ("stalled_before_restore", "unconfirmed", ["transfer"]),
         ("stalled_after_restore", "unconfirmed", ["transfer", "restore"]),
         ("contradictory", "unconfirmed", ["transfer"]),
+        ("unknown_admission", "unconfirmed", ["transfer"]),
         ("missing_primary", "aborted", ["transfer", "read-primary", "restore"]),
         ("foreign_read", "aborted", ["transfer", "read-primary", "restore"]),
+        ("stale_read", "aborted", ["transfer", "read-primary", "restore"]),
         ("early_admit", "unconfirmed", ["transfer", "read-primary", "publish"]),
         ("publication_receipt", "unconfirmed", ["transfer", "read-primary", "publish"]),
     ],

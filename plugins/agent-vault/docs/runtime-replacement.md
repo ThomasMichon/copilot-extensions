@@ -189,7 +189,7 @@ an authentication prompt. The normal service management path is unchanged.
 
 The internal `service_cooperative_transfer` contract is for a native owner
 that already controls the Vault runtime selection, route, and credential-work
-lease. A prepared candidate proves a readable primary over an
+lease. A prepared candidate proves a successfully decrypted primary over an
 OS-authenticated private channel, rechecking its actual installed slot,
 endpoint, configuration selection and primary cache scope against the offer.
 Preparation does not hand over the lease, publish discovery, retire
@@ -201,9 +201,11 @@ An explicit commit rechecks both peers, selection and the owner's
 pair-scoped consent inside the native fence. Both generations stay
 non-admitting during writer transfer. The sole incoming writer must supply
 an independently verified successful read of the required primary cache
-targets without prompting before the route can change. Incoming admission
+targets for that exact writer acquisition, without prompting, before the
+route can change. Incoming admission
 opens separately, after positive route readback while both peers are still
-non-admitting. Before publication, abort recovery requires unambiguous
+non-admitting. Unknown admission is not proof of closure. Before
+publication, abort recovery requires unambiguous
 custody (including a positively vacant lease) and positive incumbent route,
 writer and admission readback. Recovery and both readbacks share a bounded
 budget inside the native fence, independent of the expired commit deadline.

@@ -132,11 +132,11 @@ def verify_candidate(
 
 @dataclass(frozen=True)
 class Observation:
-    """Native owner readback; ``vacant`` is positive proof, ``None`` is unknown."""
+    """Distinguish a vacant writer and closed admission from unknown custody."""
 
     route: Endpoint
     writer: PeerIdentity | Literal["vacant"] | None
-    admitted: PeerIdentity | None
+    admitted: PeerIdentity | Literal["unknown"] | None
     selection: str
 
 
@@ -145,6 +145,7 @@ class PrimaryRead:
     """Verified consumer receipt after writer acquisition, not the preparation reply."""
 
     candidate: Candidate
+    attempt_id: str
     complete_primary: bool
     noninteractive: bool
 
@@ -172,9 +173,14 @@ class TransferOwner(Protocol):
         """Check fresh consent for this exact pair under the native fence."""
         ...
 
-    def transfer_writer(self, deadline: Deadline) -> bool: ...
-    def read_primary(self, candidate: Candidate, deadline: Deadline) -> PrimaryRead | None:
-        """Verify approved required primary reads on the acquired writer without prompting."""
+    def transfer_writer(self, attempt_id: str, deadline: Deadline) -> bool: ...
+    def read_primary(
+        self,
+        candidate: Candidate,
+        attempt_id: str,
+        deadline: Deadline,
+    ) -> PrimaryRead | None:
+        """Verify required primary reads on this exact writer acquisition without prompting."""
         ...
 
     def publish_route(self, deadline: Deadline) -> bool: ...
@@ -290,15 +296,17 @@ class CooperativeTransfer:
         successor = self._candidate
         ready = Observation(self._incumbent.route, successor.peer, None, successor.selection)
         try:
+            attempt_id = uuid.uuid4().hex
             if (
-                self._owner.transfer_writer(self._deadline) is not True
+                self._owner.transfer_writer(attempt_id, self._deadline) is not True
                 or self._observe(self._deadline) != ready
             ):
                 return False
-            read = self._owner.read_primary(successor, self._deadline)
+            read = self._owner.read_primary(successor, attempt_id, self._deadline)
             verified = bool(
                 type(read) is PrimaryRead
                 and read.candidate == successor
+                and read.attempt_id == attempt_id
                 and read.complete_primary is True
                 and read.noninteractive is True
                 and self._observe(self._deadline) == ready

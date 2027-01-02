@@ -30,15 +30,15 @@ def inspect_scoped_primary(cache: PersistentCache) -> tuple[str, tuple[str, str]
                     cache_recovery.source_key(cache._root_dir),
                     cache_recovery.source_key(cache._base_dir),
                 )
-                primary = _read_primary(cache)
+                cache._read_selected_store(readonly=True, strict=True, require_primary=True)
             finally:
                 cache._store_pinned = pinned
             cache._refresh_selection()
-            if scope == (
+            if cache_enabled_state() is True and scope == (
                 cache_recovery.source_key(cache._root_dir),
                 cache_recovery.source_key(cache._base_dir),
             ):
-                return primary, scope
+                return "readable", scope
     except (OSError, RuntimeError, ValueError, ImportError):
         pass
     return "unreadable", None
