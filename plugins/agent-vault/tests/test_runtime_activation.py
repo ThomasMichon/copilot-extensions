@@ -1612,6 +1612,7 @@ function Register-ScheduledTask { param($TaskName,$Action,$Trigger,$Settings,$De
 """
     (payload / "scripts" / "install.ps1").write_text(
         prefix + harness + _installer_function("Get-VaultServiceConfiguration")
+        + _installer_function("Get-VaultLauncherBytes")
         + _installer_function("Publish-RuntimeHelperFile")
         + _installer_function("Publish-VaultServiceLauncher")
         + _installer_function("Register-AgentVaultTask")

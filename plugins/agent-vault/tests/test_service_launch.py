@@ -980,8 +980,8 @@ def test_generated_task_launcher_routes_late_imports_outside_the_slot(
     ending = 'Publish-RuntimeHelperFile -Content $launcherBody -Destination $TaskLauncher'
     body_end = source.index('\n"@\n', start) + len('\n"@\n')
     emission = source[start:body_end] + ending
-    publisher_start = source.index("function Publish-RuntimeHelperFile {")
-    publisher = source[publisher_start:source.index("\nfunction ", publisher_start + 1)]
+    publisher_start = source.index("function Get-VaultLauncherBytes {")
+    publisher = source[publisher_start:source.index("\nfunction Publish-VaultServiceLauncher")]
     values = {
         "InstallDir": root, "RunDir": root / "run", "SocketPath": root / "run/socket",
         "PipePath": "fixture-pipe", "PidFile": root / "run/pid", "LogFile": root / "logs/service.log",

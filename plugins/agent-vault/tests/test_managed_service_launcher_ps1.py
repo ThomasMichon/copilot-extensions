@@ -172,6 +172,7 @@ def windows_service(tmp_path_factory: pytest.TempPathFactory) -> ServiceFixture:
         "function Stop-ScheduledTask { throw 'task stop forbidden' }\n"
         "function powershell.exe { $global:LASTEXITCODE=0 }\n"
         + _function("Get-VaultServiceConfiguration")
+        + _function("Get-VaultLauncherBytes")
         + _function("Publish-RuntimeHelperFile")
         + _function("Publish-VaultServiceLauncher")
         + _function("Register-AgentVaultTask")
@@ -434,10 +435,13 @@ def _assert_launcher_only_publication(fixture: ServiceFixture, shell: str, tmp_p
                 "  }\n"
                 "}\n"
                 "$expected = if ($env:FIXTURE_REFUSE -eq 'digest') {'0' * 64} else {$oldHash}\n"
+                "if ($env:FIXTURE_LAUNCHER_HASH) {$expected=$env:FIXTURE_LAUNCHER_HASH}\n"
+                f"$resolverHash='{hashes[resolver]}'\n"
+                "if ($env:FIXTURE_RESOLVER_HASH) {$resolverHash=$env:FIXTURE_RESOLVER_HASH}\n"
                 "$version = if ($env:FIXTURE_REFUSE -eq 'version') {'1.0.0'} else {'2.0.0'}\n"
                 "$preview = @{DryRun = ($env:FIXTURE_REFUSE -eq 'preview')}\n"
                 f"& {_quote(scripts / 'install.ps1')} -Action publish-service-launcher "
-                f"-ExpectedLauncherSha256 $expected -ExpectedResolverSha256 '{hashes[resolver]}' "
+                "-ExpectedLauncherSha256 $expected -ExpectedResolverSha256 $resolverHash "
                 f"-ExpectedServiceVersion $version -PreparedServiceUv {_quote(fixture.uv)} "
                 f"-ExpectedServiceUvSha256 '{hashes[fixture.uv]}' @preview\n"
                 "exit $LASTEXITCODE\n",
@@ -493,6 +497,24 @@ def _assert_launcher_only_publication(fixture: ServiceFixture, shell: str, tmp_p
                        for name in ("resolve-runtime.ps1", *SUPPORT))
             assert not (stable / "run").exists() and not (selected / "run").exists()
             assert not (stable / "cache").exists() and not (selected / "cache").exists()
+            canonical_bytes = launcher.read_bytes()
+            launcher.write_bytes(canonical_bytes.decode("utf-8-sig").encode("utf-8"))
+            differently_encoded = launcher.read_bytes()
+            assert differently_encoded != canonical_bytes
+            environment.update(
+                FIXTURE_LAUNCHER_HASH=hashlib.sha256(differently_encoded).hexdigest(),
+                FIXTURE_RESOLVER_HASH=hashlib.sha256(resolver.read_bytes()).hexdigest(),
+                FIXTURE_REFUSE="preview",
+            )
+            result = _run(shell, harness, environment)
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout)["LauncherSha256"] == report["LauncherSha256"]
+            assert launcher.read_bytes() == differently_encoded
+            environment.pop("FIXTURE_REFUSE")
+            result = _run(shell, harness, environment)
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout)["LauncherSha256"] == report["LauncherSha256"]
+            assert launcher.read_bytes() == canonical_bytes
             current.write_text("3.0.0", encoding="ascii")
             missing = _run(shell, launcher, environment)
             assert missing.returncode != 0 and not missing.stdout.strip()

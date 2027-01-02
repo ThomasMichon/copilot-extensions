@@ -37,8 +37,7 @@ def test_vault_schedule_dry_run_refuses_before_installer_entry(tmp_path: Path) -
         env=env, cwd=tmp_path, capture_output=True, text=True, timeout=12, check=False,
     )
     assert result.returncode != 0
-    expected = "Vault installer -DryRun is supported only for uninstall and launcher publication"
-    assert expected in result.stderr
+    assert "Unsupported Vault installer -DryRun action" in result.stderr
     assert not list(root.iterdir())
 
 
@@ -52,7 +51,8 @@ def _installer_function(name: str, source: Path = PLUGIN / "scripts" / "install.
 def _scheduling_functions() -> str:
     return "".join(_installer_function(name) for name in (
         "Assert-OwnedVaultTask", "Get-SchedulingPolicyTask", "Assert-VaultTaskPrincipal", "Test-LegacyVaultTask",
-        "Get-VaultServiceConfiguration", "Publish-RuntimeHelperFile", "Publish-VaultServiceLauncher",
+        "Get-VaultServiceConfiguration", "Get-VaultLauncherBytes", "Publish-RuntimeHelperFile",
+        "Publish-VaultServiceLauncher",
         "Register-AgentVaultTask",
     ))
 

@@ -70,7 +70,7 @@ if ($env:COPILOT_EXTENSIONS_HUMAN_UTF8 -eq '1') {
 
 $launcherOnly = $Action -eq 'publish-service-launcher'
 if ($DryRun -and $Action -notin @('uninstall', 'publish-service-launcher')) {
-    throw 'Vault installer -DryRun is supported only for uninstall and launcher publication. No action was performed.'
+    throw 'Unsupported Vault installer -DryRun action. Use uninstall or publish-service-launcher.'
 }
 if ($launcherOnly) {
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or
@@ -1362,11 +1362,18 @@ function Get-VaultServiceConfiguration {
     return $snapshot
 }
 
+function Get-VaultLauncherBytes {
+    param([string]$Content)
+    $encoding = [Text.UTF8Encoding]::new($true)
+    return ,([byte[]]($encoding.GetPreamble() + $encoding.GetBytes($Content)))
+}
+
 function Publish-RuntimeHelperFile {
     [CmdletBinding(DefaultParameterSetName='Source')]
     param(
         [Parameter(Mandatory, Position=0, ParameterSetName='Source')][string]$Source,
         [Parameter(Mandatory, ParameterSetName='Content')][string]$Content,
+        [Parameter(ParameterSetName='Content')][switch]$ExactEncoding,
         [Parameter(Mandatory, Position=1)][string]$Destination
     )
     $invalid = [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint
@@ -1374,12 +1381,19 @@ function Publish-RuntimeHelperFile {
         ([IO.File]::GetAttributes($Source) -band $invalid) -ne 0) {
         throw "Runtime helper source must be an ordinary file: $Source"
     }
+    $contentBytes = if ($PSCmdlet.ParameterSetName -eq 'Content') {
+        ,(Get-VaultLauncherBytes $Content)
+    } else { $null }
     if (Test-Path -LiteralPath $Destination) {
         if (([IO.File]::GetAttributes($Destination) -band $invalid) -ne 0) {
             throw "Runtime helper destination must be an ordinary file: $Destination"
         }
-        if ($PSCmdlet.ParameterSetName -eq 'Content' -and
-            [IO.File]::ReadAllText($Destination) -ceq $Content) { return }
+        if ($PSCmdlet.ParameterSetName -eq 'Content') {
+            if ($ExactEncoding) {
+                if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($Destination)) -ceq
+                    [Convert]::ToBase64String($contentBytes)) { return }
+            } elseif ([IO.File]::ReadAllText($Destination) -ceq $Content) { return }
+        }
         if ($PSCmdlet.ParameterSetName -eq 'Source' -and
             [Convert]::ToBase64String([IO.File]::ReadAllBytes($Destination)) -ceq
                 [Convert]::ToBase64String([IO.File]::ReadAllBytes($Source))) { return }
@@ -1396,9 +1410,7 @@ function Publish-RuntimeHelperFile {
                 [IO.FileAccess]::Write, [IO.FileShare]::None)
             $created = $true
             try {
-                $bytes = [Text.UTF8Encoding]::new($true).GetPreamble() +
-                    [Text.UTF8Encoding]::new($true).GetBytes($Content)
-                $stream.Write($bytes, 0, $bytes.Length)
+                $stream.Write($contentBytes, 0, $contentBytes.Length)
             } finally { $stream.Dispose() }
         }
         if (Test-Path -LiteralPath $Destination) {
@@ -1598,7 +1610,8 @@ exit `$_exitCode
         if ($AfterHelper) { & $AfterHelper $helper }
     }
     if ($BeforeWrite) { & $BeforeWrite }
-    Publish-RuntimeHelperFile -Content $launcherBody -Destination $TaskLauncher
+    Publish-RuntimeHelperFile -Content $launcherBody -Destination $TaskLauncher `
+        -ExactEncoding:([bool]$QualifiedUv)
     if ($QualifiedUv -and [IO.File]::ReadAllText($TaskLauncher) -cne $launcherBody) {
         throw 'Launcher publication readback was unconfirmed; inspect without replaying.'
     }
@@ -2476,10 +2489,9 @@ function Invoke-PublishVaultServiceLauncher {
     if ($DryRun) {
         $body = Publish-VaultServiceLauncher -QualifiedUv $PreparedServiceUv -RuntimeRoot $app `
             -BeforeWrite $beforeWrite -Capture $invoke -Preview
-        $encoding = [Text.UTF8Encoding]::new($true)
         $digest = [Security.Cryptography.SHA256]::Create()
         try {
-            $bytes = [byte[]]($encoding.GetPreamble() + $encoding.GetBytes($body))
+            $bytes = Get-VaultLauncherBytes $body
             $launcherHash = [BitConverter]::ToString($digest.ComputeHash($bytes)).Replace('-', '')
         } finally { $digest.Dispose() }
         [pscustomobject]@{
