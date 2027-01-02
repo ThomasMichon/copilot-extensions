@@ -795,7 +795,12 @@ at admission, and an admitted commit retains its fences through cancellation.
 Registry retirement uses a separate WAL connection so read routes can still
 serve committed state while the registry write is in flight. Unrelated turn
 outcomes settle after that writer releases without dropping the result or
-blocking the serving loop.
+blocking the serving loop. If Core stays busy through shutdown, the legacy
+turn store retains an incarnation-bound outcome for restart reconciliation.
+New prompts can retry while the writer is occupied; existing keys can still
+be replayed or rejected as conflicts without waiting for a write.
+A retired route retains its original storage proof outside the client
+fallback slots. It cannot supply an HTTP or stream endpoint.
 While retirement is unresolved, ordinary selection may move to a successor
 that opened the verified shared stores, leaving the receipt and assignment
 held. An unresolved legacy/Core deletion split still blocks demotion of its

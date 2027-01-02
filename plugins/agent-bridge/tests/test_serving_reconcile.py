@@ -606,7 +606,10 @@ def test_auto_adopt_checks_retirement_inside_installer_publication_lease(
     from collections.abc import Iterator
 
     from zdd import cutover
-    from agent_bridge import auto_adopt, auto_adopt_gates, config, db_end_retirement, install_paths, source_start, venue_cli
+    from agent_bridge import (
+        auto_adopt, auto_adopt_gates, config, db_end_retirement, install_paths, retirement_store, source_start, venue_cli,
+    )
+    from agent_bridge.db import Database
 
     root, row, _, _, core, _ = serving
     core._active_endpoint_is_forward.return_value = False
@@ -617,6 +620,14 @@ def test_auto_adopt_checks_retirement_inside_installer_publication_lease(
     monkeypatch.setattr(auto_adopt_gates, "revalidate_auto_adopt_request", Mock(return_value=(True, None)))
     monkeypatch.setattr(auto_adopt, "write_auto_adopt_outcome", Mock())
     monkeypatch.setattr(process_exit, "observe_original_exit", Mock(return_value=False))
+    monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+    db = Database(root / "bridge.db")
+    try:
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: int(row["pid"]))
+            retirement_store.bind_retirement_store(db, int(row["port"]), operations=None)
+    finally:
+        db.close()
     events: list[str] = []
 
     @contextmanager
@@ -795,10 +806,10 @@ def test_serving_reconcile_actual_cutover_requires_native_retirement(
     import urllib.request
     from urllib.parse import urlparse
     import agent_bridge
-    from agent_bridge import config, venue_cli
+    from agent_bridge import config, retirement_store, venue_cli
     from agent_bridge.client import BridgeClient
     from agent_bridge.db import Database
-    from zdd import cutover
+    from zdd import cutover, storage_binding
 
     root, row, _, old_reference, core, _ = serving
     state = {
@@ -820,8 +831,12 @@ def test_serving_reconcile_actual_cutover_requires_native_retirement(
     monkeypatch.setattr(config, "config_dir", lambda: root)
     db_path = root / "bridge.db"
     monkeypatch.setattr(config, "load_config", lambda: Namespace(bind="127.0.0.1", db_path=db_path))
+    monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
     db = Database(db_path)
     try:
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: int(row["pid"]))
+            retirement_store.bind_retirement_store(db, int(row["port"]), operations=None)
         if scenario == "exact-end-held":
             import time
 
@@ -860,6 +875,13 @@ def test_serving_reconcile_actual_cutover_requires_native_retirement(
         nonlocal launch_id
 
         launch_id = command[command.index("--serving-launch-id") + 1]
+        incoming_db = Database(db_path)
+        try:
+            with monkeypatch.context() as native_owner:
+                native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: 2222)
+                retirement_store.bind_retirement_store(incoming_db, int(command[command.index("--port") + 1]), operations=None)
+        finally:
+            incoming_db.close()
         if scenario == "initial-health-failed":
             state["draining"] = True  # Operator drains after observation, before health.
         return handle
@@ -886,6 +908,7 @@ def test_serving_reconcile_actual_cutover_requires_native_retirement(
             ),
             "service": "agent-bridge",
             "ready": not (pid == 2222 and scenario == "initial-health-failed"),
+            "credential_relay_ready": True,
             "version": row["version"] if pid == row["pid"] else "1.2.3",
             "protocol_version": HTTP_PROTOCOL_VERSION,
             "draining": (
@@ -1011,12 +1034,16 @@ def test_serving_reconcile_actual_cutover_requires_native_retirement(
             )
             successor = routing.Endpoint(
                 kwargs["bind"], kwargs["port"], kwargs["pid"], kwargs["version"],
-                (active or table["previous"])["generation"] + 1,
+                (active or storage_binding.predecessor_evidence(table))["generation"] + 1,
                 kwargs.get("process_start_time", "123456"),
             )
-            (directory / "active.json").write_text(json.dumps({
-                "active": successor.to_dict(), "previous": active,
-            }))
+            following = {"active": successor.to_dict(), "previous": active}
+            if attest_storage := kwargs.get("attest_storage"):
+                boundary = attest_storage(successor)
+                assert boundary is not None
+                if scenario == "clean-rollback-retry":
+                    storage_binding.attest_active_storage(following, boundary)
+            (directory / "active.json").write_text(json.dumps(following))
             return successor, routing.Endpoint.from_dict(active) if active else None
 
     real_orchestrator = cutover.CutoverOrchestrator

@@ -277,6 +277,25 @@ def set_aside_stale_forward(
     return True
 
 
+def resolve_client_endpoint(root: Path) -> tuple[str | None, bool]:
+    from zdd import routing
+
+    forwarded = forwarded_route_base_url(root)
+    if forwarded is not None:
+        return forwarded, True
+    endpoint = routing.read_active_endpoint(root)
+    return (endpoint.base_url if endpoint is not None else None), False
+
+
+def retired_client_endpoint(root: Path) -> str | None:
+    """Return a known retired address only so clients can reject it."""
+    from zdd import routing, storage_binding
+
+    raw = (routing.read_table(root) or {}).get(storage_binding.RETIREMENT_ONLY)
+    endpoint = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+    return endpoint.base_url if endpoint is not None else None
+
+
 def _retirement_publication_refusal(
     selection: StoragePublication, active: dict[str, Any] | None, held: Callable[[], bool],
 ) -> str | None:
@@ -288,7 +307,7 @@ def _retirement_publication_refusal(
 
     root, database = selection.root, selection.database
     table = routing.read_table(root, strict=True) or {}
-    raw = active if active is not None else table.get("previous")
+    raw = active if active is not None else storage_binding.predecessor_evidence(table)
     if raw is None:
         return None
     previous = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None

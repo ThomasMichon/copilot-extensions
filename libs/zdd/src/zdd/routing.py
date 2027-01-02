@@ -352,7 +352,7 @@ def _atomic_write(path: Path, data: dict[str, Any]) -> None:
 
 
 def _validate_endpoint_rows(table: dict[str, Any] | None) -> None:
-    for key in ("active", "previous"):
+    for key in ("active", "previous", storage_binding.RETIREMENT_ONLY):
         raw = table.get(key) if table is not None else None
         if raw is not None and (
             publication_history._endpoint(raw) is None
@@ -393,7 +393,7 @@ def _next_generation(data: dict[str, Any] | None) -> int:
     if not data:
         return 1
     best = 0
-    for key in ("active", "previous"):
+    for key in ("active", "previous", storage_binding.RETIREMENT_ONLY):
         raw = data.get(key)
         if isinstance(raw, dict):
             try:
@@ -751,8 +751,8 @@ def clear_if_owner(config_dir: str | os.PathLike[str], pid: int) -> bool:
         if active is None or active.pid != pid:
             return False
         path = routing_table_path(config_dir)
-        table: dict[str, Any] = {"previous": active.to_dict(),
-                       "epoch": datetime.now(timezone.utc).isoformat()}
+        retired = storage_binding.retired_route(data, active.to_dict()) or {"previous": active.to_dict()}
+        table = {"epoch": datetime.now(timezone.utc).isoformat(), **retired}
         try:
             _atomic_write(path, table)
         except OSError:

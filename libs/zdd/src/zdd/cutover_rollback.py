@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from . import routing_persistence
+from . import routing_persistence, storage_binding
 from .cutover_selection import routing_lock_kwargs
 from .routing import Endpoint
 
@@ -128,7 +128,7 @@ def _rollback(
                     table = self.routing.read_table(self.config_dir) or {}
                     current_raw = table.get("active")
                     current = Endpoint.from_dict(current_raw) if isinstance(current_raw, dict) else None
-                    previous_raw = table.get("previous")
+                    previous_raw = storage_binding.predecessor_evidence(table)
                     previous = Endpoint.from_dict(previous_raw) if isinstance(previous_raw, dict) else None
                     retracted = (
                         successor_stopped and flipped and current_raw is None
@@ -141,15 +141,15 @@ def _rollback(
                         ))
                     ):
                         raise CutoverError("active owner changed; cannot restore predecessor")
-                    expected_previous = previous_raw
-
-                    def refuse_retraction(active: dict | None) -> str | None:
+                    def refuse_retraction(active: dict[str, Any] | None) -> str | None:
                         retained = self.routing.read_table(self.config_dir) or {}
-                        if active is not None or retained.get("previous") != expected_previous:
+                        if active is not None or any(
+                            retained.get(slot) != table.get(slot) for slot in ("previous", storage_binding.RETIREMENT_ONLY)
+                        ):
                             return "successor retraction changed before predecessor restoration"
                         return None
 
-                    def refuse_restoration(active: dict | None) -> str | None:
+                    def refuse_restoration(active: dict[str, Any] | None) -> str | None:
                         if self.refuse_restoration is not None:
                             refusal = self.refuse_restoration(old.to_dict())
                             if refusal:

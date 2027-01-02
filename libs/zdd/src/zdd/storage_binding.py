@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 KEY = "selected_storage"
+RETIREMENT_ONLY = "retirement_only"
 
 
 def _validated(value: object) -> bool:
@@ -15,7 +16,7 @@ def storage_boundary(table: dict[str, Any], endpoint: dict[str, Any]) -> str | N
     records = table.get(KEY)
     if not isinstance(records, dict):
         return None
-    for slot in ("active", "previous"):
+    for slot in ("active", "previous", RETIREMENT_ONLY):
         proof = records.get(slot)
         if table.get(slot) != endpoint or not isinstance(proof, dict) or proof.get("endpoint") != endpoint:
             continue
@@ -28,7 +29,7 @@ def storage_boundary(table: dict[str, Any], endpoint: dict[str, Any]) -> str | N
 def carry_storage(previous: dict[str, Any], following: dict[str, Any]) -> dict[str, Any]:
     """Keep state proofs only for the exact route rows a mutation retains."""
     proofs = {}
-    for slot in ("active", "previous"):
+    for slot in ("active", "previous", RETIREMENT_ONLY):
         endpoint = following.get(slot)
         if isinstance(endpoint, dict):
             proof = storage_boundary(following, endpoint) or storage_boundary(previous, endpoint)
@@ -57,7 +58,13 @@ def verified_republication(table: dict[str, Any], endpoint: dict[str, Any]) -> s
 
 
 def retired_route(table: dict[str, Any], active: dict[str, Any]) -> dict[str, Any]:
-    return {"previous": active} if storage_boundary(table, active) else {}
+    return {RETIREMENT_ONLY: active} if storage_boundary(table, active) else {}
+
+
+def predecessor_evidence(table: dict[str, Any]) -> Any:
+    """Return a predecessor for storage verification, never client routing."""
+    previous = table.get("previous")
+    return table.get(RETIREMENT_ONLY) if previous is None else previous
 
 
 def selection(current: dict[str, Any], table: dict[str, Any], boundary: str | None, republish: bool) -> str | None:

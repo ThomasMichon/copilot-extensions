@@ -190,7 +190,7 @@ def observe_serving(
 ) -> Iterator[ServingRuntime | None]:
     """Capture a native reference only after the routed daemon identifies itself."""
     try:
-        from zdd import breadcrumb
+        from zdd import breadcrumb, storage_binding
 
         if breadcrumb.breadcrumb_path(root).exists():
             raise ServingReconcileError(
@@ -211,7 +211,7 @@ def observe_serving(
             yield None
             return
         routing._validate_endpoint_rows(table)
-        if active is None and _previous_has_exited(table.get("previous")):
+        if active is None and _previous_has_exited(storage_binding.predecessor_evidence(table)):
             if routing.read_table(root, strict=True) != table:
                 raise ServingReconcileError("stopped predecessor route changed during observation")
             if _route_state_out is not None:

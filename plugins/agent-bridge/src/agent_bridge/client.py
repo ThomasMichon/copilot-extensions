@@ -28,6 +28,7 @@ from .remote_timeouts import REMOTE_CARRIER_STARTUP_TIMEOUT
 from .sessions_loading import LoadingRetry, error_detail
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 DEFAULT_RESTART_GRACE = 30.0
 DEFAULT_SESSION_SETTLE_GRACE = 5.0
 
@@ -179,6 +180,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         )
         self._session_settle_grace = min(self._connect_grace, requested_settle_grace)
         self._reresolve = reresolve
+        self._routing_root: Path | None = None
         self._forwarded_endpoint = forwarded_endpoint.rstrip("/") if forwarded_endpoint else None
         self._daemon_proto: tuple[int, int] | None = None
 
@@ -221,42 +223,31 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         explicit = os.environ.get("AGENT_BRIDGE_BASE_URL")
         reresolve: "Callable[[], str | None] | None" = None
         initial_forwarded: str | None = None
+        routing_root: Path | None = None
         client_ref: list[BridgeClient] = []
         if explicit:
             base_url = explicit.rstrip("/")
         elif os.environ.get("AGENT_BRIDGE_NO_ROUTING_TABLE") not in ("1", "true"):
-            def _reresolve_from_table() -> str | None:
-                """Current listener-verified active endpoint, including forwards."""
-                try:
-                    from .routing_state import forwarded_route_base_url
-                    from zdd.routing import read_active_endpoint
+            from .routing_state import resolve_client_endpoint, retired_client_endpoint
 
-                    forwarded = forwarded_route_base_url(config_dir())
-                    if forwarded is not None:
-                        if client_ref:
-                            client_ref[0]._forwarded_endpoint = forwarded.rstrip("/")
-                        return forwarded
-                    ep = read_active_endpoint(config_dir(), verify_listener=True)
+            root = routing_root = config_dir()
+
+            def _reresolve_from_table() -> str | None:
+                try:
+                    endpoint, forwarded = resolve_client_endpoint(root)
                 except Exception:
                     return None
-                if ep is not None:
-                    if client_ref:
-                        client_ref[0]._forwarded_endpoint = None
-                    return ep.base_url
-                return None
+                if endpoint is not None and client_ref:
+                    client_ref[0]._forwarded_endpoint = endpoint.rstrip("/") if forwarded else None
+                return endpoint
 
             reresolve = _reresolve_from_table
             try:
-                from .routing_state import forwarded_route_base_url
-                from zdd.routing import read_active_endpoint
-
-                forwarded = forwarded_route_base_url(config_dir())
-                if forwarded is not None:
-                    base_url, initial_forwarded = forwarded, forwarded
-                else:
-                    ep = read_active_endpoint(config_dir())
-                    if ep is not None:
-                        base_url = ep.base_url
+                endpoint, forwarded = resolve_client_endpoint(root)
+                if endpoint is not None:
+                    base_url, initial_forwarded = endpoint, endpoint if forwarded else None
+                elif retired_client_endpoint(root) is not None:
+                    base_url = ""
             except Exception:
                 pass
 
@@ -284,6 +275,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             connect_grace=0.0 if passive else DEFAULT_RESTART_GRACE,
             reresolve=reresolve, forwarded_endpoint=initial_forwarded,
         )
+        instance._routing_root = routing_root
         if passive:
             configure_passive_client(instance, timeout=timeout)
         client_ref.append(instance)
@@ -384,6 +376,12 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         loading = LoadingRetry(self._connect_grace)
         backoff = 0.25
         while True:
+            if self._is_retired_endpoint(self._base if _endpoint is None else _endpoint) and (
+                _endpoint is not None or not _follow_active_endpoint()
+            ):
+                if _endpoint is None:
+                    self._base = ""
+                raise BridgeConnectionError("The selected agent-bridge endpoint is retired")
             try:
                 with open_response(req, timeout=sock_timeout) as resp:
                     self._mark_connected()
@@ -516,18 +514,13 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
                     f"Cannot connect to agent-bridge at {self._base}: {exc}"
                 ) from exc
 
-    def refresh_endpoint(self) -> bool:
-        """Re-resolve the daemon endpoint from the routing table.
+    def _is_retired_endpoint(self, endpoint: str) -> bool:
+        from .routing_state import retired_client_endpoint
 
-        Follows a ZDD cutover to a **new dynamic port** (post-#694): the
-        streaming path (:meth:`_stream_sse`) pins ``self._base`` at construction
-        and, unlike :meth:`_request`, does not re-resolve mid-flight, so a
-        streaming caller (``wait``/``read``) that loses the connection across a
-        daemon restart must call this to follow the daemon to its new port
-        before reconnecting -- otherwise it retries a dead port forever. Returns
-        True when the base actually changed. Safe/no-op when the client was built
-        without a re-resolver.
-        """
+        return self._routing_root is not None and retired_client_endpoint(self._routing_root) == endpoint.rstrip("/")
+
+    def refresh_endpoint(self) -> bool:
+        """Follow routing changes between requests or SSE reconnections; return whether the base changed."""
         self._daemon_proto = None
         if self._reresolve is None:
             return False
@@ -547,7 +540,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         stream_factory: Callable[[Any], SseStream] = SseStream,
     ) -> SseStream:
         """Stream SSE through the selected parser (the legacy parser by default)."""
-        if not self._base and not self.refresh_endpoint():
+        if (not self._base or self._is_retired_endpoint(self._base)) and not self.refresh_endpoint():
             raise BridgeConnectionError(
                 "No live dynamic agent-bridge endpoint is active in active.json "
                 "(config.yaml sets port: 0; start it with `agent-bridge service start`)"

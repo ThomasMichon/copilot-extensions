@@ -54,3 +54,24 @@ def test_native_republication_preserves_the_verified_original_storage(
     table = routing.read_table(tmp_path, strict=True)
     assert table is not None and table["active"]["generation"] > new.generation
     assert storage_binding.storage_boundary(table, table["active"]) == "a" * 64
+
+
+@pytest.mark.parametrize("transition", ["watchdog", "clean-shutdown"])
+def test_retired_storage_proof_is_not_a_fallback_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transition: str,
+) -> None:
+    old, _ = routing.publish_active_with_previous_guarded(
+        tmp_path, bind="127.0.0.1", port=9281, pid=101, attest_storage=lambda _: "a" * 64,
+    )
+    if transition == "watchdog":
+        assert routing.reap_stale_active(tmp_path, listening=lambda *_: False, pid_alive=lambda _: False)["reaped"]
+    else:
+        assert routing.clear_if_owner(tmp_path, pid=101)
+    table = routing.read_table(tmp_path, strict=True)
+    assert table is not None and "active" not in table and "previous" not in table
+    assert storage_binding.predecessor_evidence(table) == old.to_dict()
+    assert storage_binding.storage_boundary(table, old.to_dict()) == "a" * 64
+    monkeypatch.setattr(routing, "_listening", lambda *_args, **_kwargs: True)
+    assert routing.read_active_endpoint(tmp_path) is None
+    successor = routing.publish_active(tmp_path, bind="127.0.0.1", port=9282, pid=202)
+    assert successor.generation > old.generation

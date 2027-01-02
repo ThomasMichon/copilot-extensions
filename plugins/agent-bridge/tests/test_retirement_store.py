@@ -260,6 +260,36 @@ def test_publication_refuses_an_empty_replacement_store_without_changing_the_rou
         successor_db.close()
 
 
+def test_watchdog_retains_original_store_proof_without_a_routable_predecessor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.retirement_store import storage_boundary
+    from agent_bridge.routing_state import repair_retirement_safe_route
+    from zdd import storage_binding
+
+    path = tmp_path / "bridge.db"
+    legacy = Database(path)
+    try:
+        bind_retirement_store(legacy, 40231, operations=None)
+        old, _ = routing.publish_active_with_previous_guarded(
+            tmp_path, bind="127.0.0.1", port=40231, pid=os.getpid(), attest_storage=lambda _: storage_boundary(tmp_path, path),
+        )
+        monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_: True)
+        monkeypatch.setattr(routing, "_listening", lambda *_args, **_kwargs: False)
+        table = repair_retirement_safe_route(tmp_path, path).table
+        assert routing.read_active_endpoint(tmp_path, verify_listener=False) is None
+        assert storage_binding.predecessor_evidence(table) == old.to_dict()
+        assert storage_binding.storage_boundary(table, old.to_dict()) == storage_boundary(tmp_path, path)
+        bind_retirement_store(legacy, 40232, operations=None)
+        successor, _ = RetirementPublicationRouting(routing, tmp_path, path).publish_active_with_previous_guarded(
+            tmp_path, bind="127.0.0.1", port=40232, pid=os.getpid(), demote_existing=True, expected_active=None,
+        )
+        assert routing.read_active_endpoint(tmp_path, verify_listener=False) == successor
+        assert successor.generation > old.generation
+    finally:
+        legacy.close()
+
+
 @pytest.mark.parametrize(("exited", "incoming_opened"), [(False, True), (True, False), (True, True)])
 def test_core_deleting_fence_preserves_live_writer_but_allows_verified_exit_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exited: bool, incoming_opened: bool,
