@@ -762,7 +762,7 @@ def test_hub_gateway_adapter_retries_transient_conduit_and_recovers(tmp_path: Pa
 
 
 def test_default_runtime_dependencies_include_shared_gateway_client() -> None:
-    """Default installed agent-bridge runtimes must include fleet-manager[service-gateway]."""
+    """Default installed agent-bridge runtimes ship self-contained Gateway client deps."""
     import sys
 
     if sys.version_info >= (3, 11):
@@ -773,10 +773,15 @@ def test_default_runtime_dependencies_include_shared_gateway_client() -> None:
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     deps = data["project"]["dependencies"]
-    assert any(
-        dep.startswith("fleet-manager[service-gateway]")
-        for dep in deps
-    ), f"fleet-manager[service-gateway] missing from default dependencies: {deps}"
+    for required in ("aiohttp", "cryptography", "joserfc"):
+        assert any(dep.startswith(required) for dep in deps), (
+            f"{required} missing from default dependencies: {deps}"
+        )
+    assert not any(dep.startswith("fleet-manager") for dep in deps), (
+        "standalone application fleet-manager must remain in optional-dependencies.fleet"
+    )
+    fleet_extra = data["project"]["optional-dependencies"]["fleet"]
+    assert any(dep.startswith("fleet-manager[service-gateway]") for dep in fleet_extra)
     sources = data["tool"]["copilot-extensions"]["application-sources"]
     assert sources.get("fleet-manager") == "standalone:fleet-manager"
 
