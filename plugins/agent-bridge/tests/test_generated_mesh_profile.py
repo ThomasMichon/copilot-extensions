@@ -37,6 +37,7 @@ _MACHINE = "3" * 32
 class _Manager:
     def __init__(self, *_args: Any, **_kwargs: Any) -> None:
         self.config: SSHConfig | None = None
+        self.disconnect = AsyncMock()
 
     async def ensure_connected(self, _key: str, source: Any, *_args: Any, **_kwargs: Any) -> None:
         self.config = source.get_ssh_config()
@@ -109,7 +110,7 @@ async def test_profile_swap_after_admission_cannot_change_commands_forward_or_re
 
 @pytest.mark.parametrize("options", [
     b"  RemoteForward 1234\n", b"  ForwardAgent yes\n", b"  ForkAfterAuthentication yes\n",
-    b"Match exec fixture\n", b"  ProxyCommand fixture\n", b"  Include fixture\n",
+    b"Match exec fixture\n", b"  ProxyCommand fixture\n", b"  ProxyJump fixture\n", b"  Include fixture\n",
     b"  HostName replacement.example.com\n",
 ])
 def test_unowned_directives_are_refused_before_config_creation(options: bytes) -> None:
@@ -284,8 +285,8 @@ async def test_driver_teardown_retains_profile_until_deferred_command_and_forwar
     await owner.open_tunnel(reg)
     close_remote = remote.aclose
 
-    async def bounded_close() -> None:
-        await close_remote(timeout=.01)
+    async def bounded_close(_timeout: float, **kwargs: Any) -> bool:
+        return await close_remote(timeout=.01, **kwargs)
 
     monkeypatch.setattr(remote, "aclose", bounded_close)
     command = asyncio.create_task(remote.run("fixture-held-command", timeout=.10))
@@ -294,9 +295,11 @@ async def test_driver_teardown_retains_profile_until_deferred_command_and_forwar
         with pytest.raises(SshTransportError, match="timed out"):
             await command
         await asyncio.wait_for(cancelled.wait(), 1)
-        await owner.aclose()
+        with pytest.raises(TransportUnavailableError, match="generated-forward-cleanup-pending"):
+            await owner.aclose()
         assert copy.read_bytes() == _ORIGINAL
         forward.cancel.assert_not_awaited()
+        cast(_Manager, remote._manager).disconnect.assert_not_awaited()
         with pytest.raises(TransportUnavailableError, match="forward-owner-closing"):
             await owner.open_tunnel(reg)
     finally:
@@ -304,6 +307,9 @@ async def test_driver_teardown_retains_profile_until_deferred_command_and_forwar
         await close_remote()
     assert not copy.parent.exists()
     forward.cancel.assert_awaited_once()
+    cast(_Manager, remote._manager).disconnect.assert_awaited_once_with(
+        remote._key, redact_diagnostics=True, require_exit=True,
+    )
 
 
 @pytest.mark.asyncio
@@ -360,8 +366,9 @@ async def test_cancelled_venue_close_still_settles_forward_and_private_copy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fails_late", [False, True])
 async def test_venue_close_retries_forward_failure_after_its_deadline(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fails_late: bool,
 ) -> None:
     profile = GeneratedHostProfile(_ALIAS, "a" * 64, _ORIGINAL)
     owner = build_venue_transport("fixture-session", {
@@ -389,7 +396,8 @@ async def test_venue_close_retries_forward_failure_after_its_deadline(
         if calls == 1:
             entered.set()
             await release.wait()
-            raise OSError("fixture close failed after deadline")
+            if fails_late:
+                raise OSError("fixture close failed after deadline")
 
     forward = SimpleNamespace(establish=AsyncMock(return_value=40500), cancel=cancel)
     monkeypatch.setattr(remote, "ensure_route", AsyncMock())
@@ -398,22 +406,26 @@ async def test_venue_close_retries_forward_failure_after_its_deadline(
     await owner.open_tunnel(reg)
     close_remote = remote.aclose
 
-    async def bounded_close() -> None:
-        await close_remote(timeout=.01 if calls < 1 else 1)
+    async def bounded_close(_timeout: float, **kwargs: Any) -> bool:
+        return await close_remote(timeout=.01 if calls < 1 else 1, **kwargs)
 
     monkeypatch.setattr(remote, "aclose", bounded_close)
     try:
-        await owner.aclose()
+        with pytest.raises(TransportUnavailableError, match="generated-forward-cleanup-pending"):
+            await owner.aclose()
         await asyncio.wait_for(entered.wait(), 1)
         assert copy.is_file() and owner._close_task is not None and owner._close_task.done()
         retirement = remote._cleanup._retirement
         assert retirement is not None and not retirement.done()
         release.set()
-        with pytest.raises(OSError, match="fixture close failed"):
+        if fails_late:
+            with pytest.raises(OSError, match="fixture close failed"):
+                await asyncio.wait_for(asyncio.shield(retirement), 1)
+            assert copy.is_file()
+        else:
             await asyncio.wait_for(asyncio.shield(retirement), 1)
-        assert copy.is_file()
         await owner.aclose()
-        assert calls == 2 and not copy.parent.exists()
+        assert calls == (2 if fails_late else 1) and not copy.parent.exists()
     finally:
         release.set()
         await close_remote()

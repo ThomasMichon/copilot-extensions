@@ -78,6 +78,11 @@ def register_process_cleanup(
     _CLEANUPS[id(process)] = _ProcessCleanup(process, close, redact=redact)
 
 
+def process_cleanup_pending(process: asyncio.subprocess.Process) -> bool:
+    entry = _CLEANUPS.get(id(process))
+    return entry is not None and entry.process is process
+
+
 async def run_process_cleanup(
     process: asyncio.subprocess.Process, *, timeout: float | None = None,
 ) -> None:

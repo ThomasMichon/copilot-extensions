@@ -30,6 +30,7 @@ from .placement_resume import (
     resume_placement_guard as resume_placement_guard,
 )
 from .singleton_anchor import anchor_session_key, repo_name_from_anchor_key
+from .db_end_retirement import retirement_held_sql
 
 if TYPE_CHECKING:
     from .session_manager import SessionManager
@@ -44,11 +45,13 @@ _DIR_OWNERSHIP_PREFIX = "dir:"
 _ACTIVE_SESSION_STATUSES = frozenset({"created", "starting", "running", "idle"})
 _ACTIVE_OR_UNSUPERSEDED_SQL = (
     "(successor_id IS NULL OR status IN ('created', 'starting', 'running', 'idle') "
-    "OR (json_valid(config_json) = 1 AND json_extract(config_json, '$.placement_reactivated') = 1))"
+    "OR (json_valid(config_json) = 1 AND json_extract(config_json, '$.placement_reactivated') = 1) "
+    f"OR {retirement_held_sql('')})"
 )
 _JOIN_ACTIVE_OR_UNSUPERSEDED_SQL = (
     "(s.successor_id IS NULL OR s.status IN ('created', 'starting', 'running', 'idle') "
-    "OR (json_valid(s.config_json) = 1 AND json_extract(s.config_json, '$.placement_reactivated') = 1))"
+    "OR (json_valid(s.config_json) = 1 AND json_extract(s.config_json, '$.placement_reactivated') = 1) "
+    f"OR {retirement_held_sql()})"
 )
 
 
@@ -495,6 +498,8 @@ def assert_placement_free_in_tx(
     )
 
     if require_no_anchor_custody and eff_anchor_keys:
+        from .db_end_retirement import retirement_held_sql
+
         anchor_k = worktree_id if worktree_id and repo_name_from_anchor_key(worktree_id) else None
         historical_anchor = _anchor_historical_session_ids(
             conn, anchor_keys=eff_anchor_keys, anchor_key=anchor_k,
@@ -504,7 +509,7 @@ def assert_placement_free_in_tx(
             pred = retained_recovery_predicate or "0"
             held = conn.execute(
                 "SELECT 1 FROM sessions WHERE id=? AND "
-                f"(runtime_custody_json IS NOT NULL OR ({pred})) "
+                f"(runtime_custody_json IS NOT NULL OR ({pred}) OR ({retirement_held_sql('')})) "
                 "UNION ALL SELECT 1 FROM turns WHERE session_id=? "
                 "AND runtime_custody_json IS NOT NULL",
                 (sid, sid),

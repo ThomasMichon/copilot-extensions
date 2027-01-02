@@ -13,6 +13,7 @@ import os
 import socket
 import time
 from dataclasses import dataclass, field
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, NoReturn, ParamSpec, TypeVar
 
@@ -28,6 +29,19 @@ if TYPE_CHECKING:
 log = logging.getLogger("zdd")
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
+PublicationAdmission = Callable[[Endpoint], AbstractContextManager[Callable[[], str | None]]]
+
+
+@dataclass(frozen=True)
+class BoundPublicationAdmission:
+    """Predecessor and successor checks from the same captured publication authority."""
+
+    routing_root: Path
+    refuse: Callable[[], str | None]
+    attest_storage: Callable[[Endpoint], str]
+
+    def __call__(self) -> str | None:
+        return self.refuse()
 
 
 def _captured_call(
@@ -93,6 +107,7 @@ class RuntimeSnapshot:
     )
     activate_successor: Callable[[Endpoint], None] | None = field(default=None, repr=False)
     native_activation: NativeActivation | None = field(default=None, repr=False)
+    publication_admission: PublicationAdmission | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if (self.attest_prepared is None) != (self.activate_successor is None):
@@ -126,6 +141,8 @@ class ConditionalCutover:
     capture_runtime: Callable[[Endpoint], RuntimeSnapshot | None] = field(repr=False)
     routing_lock_timeout: float = 5.0
     retirement_timeout: float = 30.0
+    require_publication_admission: bool = False
+    require_storage_attestation: bool = False
 
 
 class PreparedCutover:
@@ -181,6 +198,8 @@ class PreparedCutover:
         snapshot = _captured_call("capture", request.capture_runtime, self.old)
         if snapshot is None or not snapshot.identity:
             raise CutoverError("authoritative effective runtime snapshot unavailable")
+        if (request.require_publication_admission or request.require_storage_attestation) and snapshot.publication_admission is None:
+            raise CutoverError("captured predecessor store admission unavailable")
         self.snapshot = snapshot
         self._activated = False
         self._native_candidate: NativeUnit | None = None
@@ -202,6 +221,34 @@ class PreparedCutover:
     def routing_deadline(self) -> float:
         """Bound one routing acquisition, independently of capture/health/drain."""
         return time.monotonic() + self.request.routing_lock_timeout
+
+    def publication_admission(self) -> AbstractContextManager[Callable[[], str | None] | None]:
+        admit = self.snapshot.publication_admission
+        return nullcontext(None) if admit is None else admit(self.old)
+
+    def publication_kwargs(self, check: Callable[[], str | None] | None) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"refuse_current": self._publication_refusal(check)}
+        if isinstance(check, BoundPublicationAdmission):
+            if self.orch.config_dir.resolve() != check.routing_root:
+                raise routing.ActivePublicationRefused("captured storage admission belongs to a different routing root")
+
+            def attest(endpoint: Endpoint) -> str:
+                proof = check.attest_storage(endpoint)
+                if not isinstance(proof, str):
+                    raise routing.ActivePublicationRefused("captured successor storage attestation unavailable")
+                return proof
+
+            kwargs["attest_storage"] = attest
+        elif self.request.require_storage_attestation:
+            raise routing.ActivePublicationRefused("captured successor storage attestation unavailable")
+        return kwargs
+
+    def _publication_refusal(
+        self, check: Callable[[], str | None] | None,
+    ) -> Callable[[dict[str, Any] | None], str | None]:
+        if check is None:
+            return self.refuse_current
+        return lambda active: self.refuse_current(active) or check()
 
     def refuse_current(self, raw: dict[str, Any] | None) -> str | None:
         if self.orch.refuse_old:

@@ -537,10 +537,28 @@ def prepare_launch(session_id: str) -> dict[str, object]:
     }
 
 
-def list_registrations(session_id: str) -> dict[str, object]:
+def list_registrations(session_id: str, *, require_complete: bool = False) -> dict[str, object]:
     with session_dir(session_id, create=False) as dirfd:
         instance = instance_check(dirfd)
+        if require_complete and dirfd is not None and instance["dir_token"] is None:
+            raise RegistrationError("instance-unreadable")
         found = scan(dirfd, session_id) if dirfd is not None else Scan([], [], [], True)
+    if require_complete:
+        if instance["boot_id"] is None or instance["pidns"] is None:
+            raise RegistrationError("instance-unreadable")
+        if not found.complete or found.unreadable:
+            raise RegistrationError("bad-registration")
+        published = {entry["launch_id"]: entry for entry in found.hints}
+        for claim in found.claims:
+            body = claim["body"]
+            if not isinstance(body, dict) or body["kind"] != "host" or body["boot_id"] != instance["boot_id"]:
+                continue
+            hint = published.get(claim["launch_id"])
+            if (
+                hint is None or any(body[key] != instance[key] for key in ("pidns", "init_start"))
+                or any(hint[key] != body[key] for key in ("boot_id", "host_pid", "host_start_ticks", "host_sid"))
+            ):
+                raise RegistrationError("bad-registration")
     # Rediscovery skips what it cannot read (design section 5.4).
     return {
         "contract": REGISTRATION_LIST, "version": VERSION,
@@ -613,6 +631,8 @@ def _dispatch(argv: list[str]) -> dict[str, object]:
     parser = _Parser(add_help=False, allow_abbrev=False)
     if command != "--identity":
         parser.add_argument("--session", required=True, type=_matching(_SID))
+    if command == "--list-registrations":
+        parser.add_argument("--require-complete", action="store_true")
     if command == "--fence-launch":
         for flag, pattern in (
             ("--launch-id", _HEX32), ("--token", _HEX32), ("--boot-id", _UUID),
@@ -626,7 +646,7 @@ def _dispatch(argv: list[str]) -> dict[str, object]:
     if command == "--prepare-launch":
         return prepare_launch(args.session)
     if command == "--list-registrations":
-        return list_registrations(args.session)
+        return list_registrations(args.session, require_complete=args.require_complete)
     recorded = {
         "boot_id": args.boot_id, "pidns": args.pidns,
         "init_start": args.init_start, "dir_token": args.dir_token,

@@ -52,7 +52,7 @@ async def test_real_recovery_adopts_relay_before_pending_initial_host_task(
     monkeypatch.setattr(cold_outages, "recover", recover)
     relay_ready, host_ready = asyncio.Event(), asyncio.Event()
     app = FastAPI()
-    app.state.config = SimpleNamespace(enable_credential_relay=True)
+    app.state.config = SimpleNamespace(enable_credential_relay=True, db_path=tmp_path / "bridge.db")
     app.state.ready = True
     app.state.shutting_down = False
     app.state.auth_token = "fixture-token"
@@ -64,8 +64,11 @@ async def test_real_recovery_adopts_relay_before_pending_initial_host_task(
         relay_ready.set()
         return True
 
+    async def await_host_ready() -> None:
+        await host_ready.wait()
+
     app.state.adopt_relay = adopt
-    initial = asyncio.create_task(host_ready.wait())
+    initial = asyncio.create_task(await_host_ready())
     task = asyncio.create_task(app_module._retire_previous_daemon(
         app, old, new, initial_recovery_task=initial,
     ))
@@ -122,7 +125,7 @@ async def test_late_exit_does_not_adopt_after_successor_is_reselected(
     app = FastAPI()
     app.state.independent_runtime_start = True
     app.state.auth_token = "fixture-token"
-    app.state.config = SimpleNamespace(enable_credential_relay=True)
+    app.state.config = SimpleNamespace(enable_credential_relay=True, db_path=tmp_path / "bridge.db")
     app.state.adopt_relay = AsyncMock(return_value=True)
     task = asyncio.create_task(app_module._retire_previous_daemon(app, old, new))
     try:

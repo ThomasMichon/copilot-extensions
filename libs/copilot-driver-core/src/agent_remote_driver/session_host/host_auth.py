@@ -35,6 +35,7 @@ remaining count to both nonces of that connection, so a relay can withhold
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 import hashlib
 import hmac
@@ -52,7 +53,9 @@ MAC_BYTES = 32
 MAX_PREAUTH_FRAME = 512
 PREAUTH_DEADLINE_S = 5.0
 MAX_PREAUTH = 8
-PURPOSES = frozenset({"inspect", "attach", "terminate"})
+ATTACHMENT_INSPECTION = "inspect-attachment"
+ATTACH_WITH_EVIDENCE = "attach-evidence"
+PURPOSES = frozenset({"inspect", ATTACHMENT_INSPECTION, "attach", ATTACH_WITH_EVIDENCE, "terminate"})
 TERM_STATUSES = frozenset({"complete", "incomplete"})
 
 _LEN = struct.Struct(">I")
@@ -192,17 +195,17 @@ def _nonce(raw: bytes, size: int) -> bytes:
 
 def op_args(purpose: str, last_acked: int | None) -> bytes:
     """The canonical operation arguments for ``purpose``."""
-    if purpose == "attach":
+    if purpose in ("attach", ATTACH_WITH_EVIDENCE):
         if type(last_acked) is not int or not 0 <= last_acked < 2**64:
             raise ValueError("attach needs a last-acked cursor")
         return str(last_acked).encode("ascii")
-    if purpose in ("inspect", "terminate") and last_acked is None:
+    if purpose in ("inspect", ATTACHMENT_INSPECTION, "terminate") and last_acked is None:
         return b""
     raise ValueError("unsupported purpose or arguments")
 
 
 def _parse_op_args(purpose: str, raw: bytes) -> int | None:
-    if purpose == "attach":
+    if purpose in ("attach", ATTACH_WITH_EVIDENCE):
         return _decimal(raw)
     if raw:
         raise proto.ProtocolError("unexpected handshake arguments")
@@ -377,6 +380,8 @@ async def client_handshake(
 async def client_terminate(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     auth: HostAuth, expected: HostIdentity,
+    *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
+    write_prove: Callable[[Callable[[], None]], Awaitable[None]] | None = None,
 ) -> tuple[str, int]:
     """Bridge side: ask the Host to shut down and return its verified outcome.
 
@@ -386,7 +391,7 @@ async def client_terminate(
     raises :class:`HandshakeError` and proves nothing.
     """
     _generation, c1, c2 = await _client_handshake(
-        reader, writer, auth, expected, purpose="terminate",
+        reader, writer, auth, expected, purpose="terminate", before_prove=before_dispatch, write_prove=write_prove,
     )
     message = await proto.read_message(reader, max_bytes=MAX_PREAUTH_FRAME)
     if message is None:
@@ -406,6 +411,8 @@ async def _client_handshake(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     auth: HostAuth, expected: HostIdentity, *, purpose: str,
     last_acked: int | None = None,
+    before_prove: Callable[[], Awaitable[None]] | None = None,
+    write_prove: Callable[[Callable[[], None]], Awaitable[None]] | None = None,
 ) -> tuple[str, bytes, bytes]:
     args = op_args(purpose, last_acked)
     c1 = secrets.token_bytes(NONCE_BYTES)
@@ -420,7 +427,15 @@ async def _client_handshake(
     ident = replace(expected, host_generation=generation)
     if not hmac.compare_digest(host_mac(auth, c1, c2, ident, purpose), mac_h):
         raise HandshakeError("host proof rejected")
-    await proto.write_message(writer, proto.MsgType.PROVE, pack_prove(
+    if before_prove is not None:
+        await before_prove()
+    payload = pack_prove(
         purpose, args, client_mac(auth, c1, c2, expected.port, purpose, args),
-    ))
+    )
+    if write_prove is None:
+        await proto.write_message(writer, proto.MsgType.PROVE, payload)
+    else:
+        frame = proto.encode(proto.MsgType.PROVE, payload)
+        await write_prove(lambda: writer.write(frame))
+        await writer.drain()
     return generation, c1, c2

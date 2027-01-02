@@ -22,6 +22,7 @@ from .routing_state import active_route_is_forward
 
 if TYPE_CHECKING:
     from .client import BridgeClient
+    from .routing_state import ClientRoute
 
 
 def _core() -> ModuleType:
@@ -190,7 +191,7 @@ def observe_serving(
 ) -> Iterator[ServingRuntime | None]:
     """Capture a native reference only after the routed daemon identifies itself."""
     try:
-        from zdd import breadcrumb
+        from zdd import breadcrumb, storage_binding
 
         if breadcrumb.breadcrumb_path(root).exists():
             raise ServingReconcileError(
@@ -211,7 +212,7 @@ def observe_serving(
             yield None
             return
         routing._validate_endpoint_rows(table)
-        if active is None and _previous_has_exited(table.get("previous")):
+        if active is None and _previous_has_exited(storage_binding.predecessor_evidence(table)):
             if routing.read_table(root, strict=True) != table:
                 raise ServingReconcileError("stopped predecessor route changed during observation")
             if _route_state_out is not None:
@@ -302,6 +303,7 @@ def guarded_client(serving: ServingRuntime, base_url: str, token: str, timeout: 
             request_timeout: float | None = None,
             allow_retry: bool = True,
             _endpoint: str | None = None,
+            _route: ClientRoute | None = None,
         ) -> dict[str, Any] | None:
             if method == "POST" and path in (
                 "/api/v1/drain", "/api/v1/undrain", "/api/v1/shutdown",
@@ -311,7 +313,7 @@ def guarded_client(serving: ServingRuntime, base_url: str, token: str, timeout: 
                 )
             response = super()._request(
                 method, path, body, params=params, request_timeout=request_timeout,
-                allow_retry=allow_retry, _endpoint=_endpoint,
+                allow_retry=allow_retry, _endpoint=_endpoint, _route=_route,
             )
             if method == "POST" and path == "/api/v1/shutdown":
                 if not serving.process.wait(15.0):

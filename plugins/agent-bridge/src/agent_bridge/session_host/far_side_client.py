@@ -15,7 +15,7 @@ import math
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from agent_remote_driver.session_host import host_auth, host_shutdown, inspection
 from agent_remote_driver.session_host import protocol as proto
@@ -50,16 +50,28 @@ _SNAPSHOT_KEYS = (
 _T = TypeVar("_T")
 
 
+class StopFrameDispatch(Protocol):
+    def __call__(self, write: Callable[[], None] | None = None, /) -> None: ...
+
+
+class StopDispatch(Protocol):
+    def __call__(self, deadline: float | None = None, /) -> Awaitable[StopFrameDispatch | None]: ...
+
+
 def parse_pong(
     payload: bytes, auth: host_auth.HostAuth, expected: host_auth.HostIdentity,
-    generation: str,
+    generation: str, *, include_attachment: bool = False,
 ) -> dict[str, Any]:
     """A v2 inspection snapshot bound to the authenticated Host."""
     _require(len(payload) <= inspection.MAX_BYTES)
     try:
-        value = _obj(strict_loads(payload), _PONG_KEYS)
+        value = _obj(strict_loads(payload))
     except StrictJsonError:
         raise FarSideError("bad-reply") from None
+    epoch = value.get(inspection.ATTACHMENT_EPOCH)
+    keys = _PONG_KEYS | {inspection.ATTACHMENT_EPOCH} if include_attachment else _PONG_KEYS
+    _require(set(value) == keys
+             and (epoch is None or _int_in(epoch, 1, (1 << 64) - 1)))
     age = value["last_child_frame_age_s"]
     _require(
         value["contract"] == inspection.CONTRACT
@@ -79,7 +91,10 @@ def parse_pong(
         )
         and (age is None or (type(age) in (int, float) and math.isfinite(age) and age >= 0))
     )
-    return {key: value[key] for key in _SNAPSHOT_KEYS}
+    snapshot = {key: value[key] for key in _SNAPSHOT_KEYS}
+    if inspection.ATTACHMENT_EPOCH in value:
+        snapshot[inspection.ATTACHMENT_EPOCH] = epoch
+    return snapshot
 
 
 def _failure(error: BaseException) -> str:
@@ -178,6 +193,7 @@ async def _exchange(
 async def inspect(
     connect_host: str | UnixEndpoint, connect_port: int | None, auth: host_auth.HostAuth,
     expected: host_auth.HostIdentity, *, timeout: float = INSPECT_TIMEOUT_S,
+    include_attachment: bool = False,
 ) -> dict[str, Any]:
     """One authenticated inspection over an existing route; never retries.
 
@@ -192,13 +208,13 @@ async def inspect(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     ) -> tuple[str, dict[str, Any]]:
         generation = await host_auth.client_handshake(
-            reader, writer, auth, expected, purpose="inspect",
+            reader, writer, auth, expected, purpose=host_auth.ATTACHMENT_INSPECTION if include_attachment else "inspect",
         )
         reply = await proto.read_message(reader, max_bytes=inspection.MAX_BYTES + 1)
         if reply is None:
             raise FarSideError("unavailable")
         _require(reply[0] is proto.MsgType.PONG, "invalid")
-        return generation, parse_pong(reply[1], auth, expected, generation)
+        return generation, parse_pong(reply[1], auth, expected, generation, include_attachment=include_attachment)
 
     try:
         generation, snapshot = await _exchange(
@@ -220,27 +236,37 @@ class Attachment:
     client: SessionHostClient = field(repr=False)
     hello: Hello
     generation: str
+    attachment_epoch: int | None = None
 
 
-def _parse_hello(payload: bytes) -> Hello:
+def _parse_hello(payload: bytes) -> tuple[Hello, int | None]:
     _require(len(payload) >= 16, "invalid")
     child_pid = proto.unpack_u64(payload[8:16])
     receipt = None
+    epoch: int | None = None
     if 16 < len(payload) <= 16 + MAX_RECEIPT_BYTES:
         # An optional receipt that fails validation in any way, including a field
         # of the wrong JSON type, is dropped rather than failing the attach.
         with contextlib.suppress(ValueError, TypeError, UnicodeError):
-            receipt = validate_receipt(strict_loads(payload[16:]), child_pid)
+            value = strict_loads(payload[16:])
+            if type(value) is dict and inspection.ATTACHMENT_EPOCH in value:
+                marker = value[inspection.ATTACHMENT_EPOCH]
+                if set(value) == {inspection.ATTACHMENT_EPOCH, "preference_receipt"}:
+                    if _int_in(marker, 1, (1 << 64) - 1):
+                        epoch = marker
+                    value = value["preference_receipt"]
+            receipt = validate_receipt(value, child_pid)
     return Hello(
         max_seq=proto.unpack_u64(payload[:8]), child_pid=child_pid,
         preference_receipt=receipt,
-    )
+    ), epoch
 
 
 async def open_attach(
     connect_host: str | UnixEndpoint, connect_port: int | None, auth: host_auth.HostAuth,
     expected: host_auth.HostIdentity, *, last_acked: int,
     timeout: float = ATTACH_TIMEOUT_S,
+    include_attachment: bool = False,
 ) -> Attachment:
     """Authenticate, attach with ``last_acked`` and read the HELLO.
 
@@ -249,14 +275,16 @@ async def open_attach(
     """
     async def body(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> Attachment:
         generation = await host_auth.client_handshake(
-            reader, writer, auth, expected, purpose="attach", last_acked=last_acked,
+            reader, writer, auth, expected, last_acked=last_acked,
+            purpose=host_auth.ATTACH_WITH_EVIDENCE if include_attachment else "attach",
         )
         # The frame length counts the type byte as well as the HELLO payload.
         message = await proto.read_message(reader, max_bytes=1 + 16 + MAX_RECEIPT_BYTES)
         if message is None:
             raise FarSideError("refused")
         _require(message[0] is proto.MsgType.HELLO, "invalid")
-        return Attachment(SessionHostClient(reader, writer), _parse_hello(message[1]), generation)
+        hello, epoch = _parse_hello(message[1])
+        return Attachment(SessionHostClient(reader, writer), hello, generation, epoch)
 
     return await _exchange(
         connect_host, connect_port, proto.MAX_MESSAGE_BYTES, timeout, body,
@@ -267,16 +295,36 @@ async def open_attach(
 async def terminate(
     connect_host: str | UnixEndpoint, connect_port: int | None, auth: host_auth.HostAuth,
     expected: host_auth.HostIdentity, *, timeout: float = TERMINATE_TIMEOUT_S,
+    before_dispatch: Callable[[], Awaitable[None]] | None = None,
+    exact_dispatch: StopDispatch | None = None,
 ) -> tuple[str, int]:
     """Ask the Host to shut down; return its MAC-verified ``(status, remaining)``.
 
     Only ``("complete", 0)`` reports a full drain. Any failure, including a
     close without ``X``, raises :class:`FarSideError` and proves nothing.
     """
+    guarded_write = None
+    if exact_dispatch is not None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + min(timeout, host_auth.PREAUTH_DEADLINE_S)
+
+        async def dispatch_exact(write: Callable[[], None]) -> None:
+            begin = await exact_dispatch(deadline)
+            if loop.time() >= deadline:
+                raise host_auth.HandshakeError("terminate preauthentication deadline elapsed")
+            if begin is None:
+                raise host_auth.HandshakeError("terminate dispatch was not admitted")
+            begin(write)
+
+        guarded_write = dispatch_exact
+
     async def body(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     ) -> tuple[str, int]:
-        return await host_auth.client_terminate(reader, writer, auth, expected)
+        return await host_auth.client_terminate(
+            reader, writer, auth, expected,
+            before_dispatch=before_dispatch if guarded_write is None else None, write_prove=guarded_write,
+        )
 
     return await _exchange(
         connect_host, connect_port, host_auth.MAX_PREAUTH_FRAME + 5, timeout, body,

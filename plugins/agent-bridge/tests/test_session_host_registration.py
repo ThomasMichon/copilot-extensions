@@ -152,10 +152,22 @@ def test_a_malformed_dir_token_is_unreadable_not_replaced(home: Path, capsys: Ca
     status, reply = _cli(["--prepare-launch", "--session", _SID], capsys)
     assert (status, reply["error"]) == (2, "instance-unreadable")
     assert (_session(home) / reg.DIR_TOKEN).read_text() == "not-a-token"
+    status, reply = _cli(["--list-registrations", "--session", _SID, "--require-complete"], capsys)
+    assert (status, reply["error"]) == (2, "instance-unreadable")
+    assert (_session(home) / reg.DIR_TOKEN).read_text() == "not-a-token"
 
 
-def test_list_on_an_absent_session_creates_nothing(home: Path, capsys: Cap) -> None:
-    status, reply = _cli(["--list-registrations", "--session", _SID], capsys)
+def test_strict_list_refuses_a_directory_without_its_token(home: Path, capsys: Cap) -> None:
+    _cli(["--prepare-launch", "--session", _SID], capsys)
+    (_session(home) / reg.DIR_TOKEN).unlink()
+    status, reply = _cli(["--list-registrations", "--session", _SID, "--require-complete"], capsys)
+    assert (status, reply["error"]) == (2, "instance-unreadable")
+    assert not (_session(home) / reg.DIR_TOKEN).exists()
+
+
+@pytest.mark.parametrize("options", [[], ["--require-complete"]])
+def test_list_on_an_absent_session_creates_nothing(home: Path, capsys: Cap, options: list[str]) -> None:
+    status, reply = _cli(["--list-registrations", "--session", _SID, *options], capsys)
     assert status == 0 and reply["contract"] == reg.REGISTRATION_LIST
     assert reply["hints"] == [] and reply["claims"] == []
     assert reply["instance"]["dir_token"] is None
@@ -207,12 +219,46 @@ def test_list_skips_what_prepare_reports_as_unreadable(
     assert status == 0 and set(listed) == {"contract", "version", "instance", "hints", "claims"}
     assert listed["hints"] == [_hint()]
     assert listed["claims"] == [{"launch_id": _LAUNCH, "body": {"kind": "fence", "token": _TOKEN}}]
+    status, refused = _cli(["--list-registrations", "--session", _SID, "--require-complete"], capsys)
+    assert (status, refused["error"]) == (2, "bad-registration")
     status, prepared = _cli(["--prepare-launch", "--session", _SID], capsys)
     assert status == 0 and prepared["complete"] is True
     assert (prepared["hints"], prepared["claims"]) == (listed["hints"], listed["claims"])
     unreadable = [*skipped, *(stem * 32 for stem in "bcdef")]
     assert prepared["unreadable"] == sorted(unreadable)
     assert _files(home) == before
+
+
+@pytest.mark.parametrize("difference", ["missing", "spent", "boot_id", "host_pid", "host_start_ticks", "host_sid", "none"])
+def test_strict_list_requires_a_matching_published_host_identity(home: Path, capsys: Cap, difference: str) -> None:
+    _, prepared = _cli(["--prepare-launch", "--session", _SID], capsys)
+    instance = prepared["instance"]
+    pid = os.getpid()
+    ticks = int(Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()[19])
+    identity = {
+        "host_pid": pid, "host_start_ticks": ticks + int(difference == "spent"), "host_sid": pid,
+        "boot_id": instance["boot_id"],
+    }
+    with reg.session_dir(_SID, create=False) as dirfd:
+        assert dirfd is not None
+        assert reg.create_claim(dirfd, _LAUNCH, {
+            "kind": "host", **identity, "pidns": instance["pidns"], "init_start": instance["init_start"],
+        })
+        if difference not in ("missing", "spent"):
+            changed = dict(identity)
+            if difference == "boot_id":
+                changed[difference] = _BOOT if instance["boot_id"] != _BOOT else "10000000-0000-4000-8000-000000000001"
+            elif difference != "none":
+                changed[difference] = changed[difference] + 1
+            reg.write_registration(dirfd, session_id=_SID, launch_id=_LAUNCH, port=40000, **changed)
+    argv = ["--list-registrations", "--session", _SID]
+    status, permissive = _cli(argv, capsys)
+    assert status == 0 and bool(permissive["hints"]) == (difference not in ("missing", "spent")) and permissive["claims"]
+    status, strict = _cli([*argv, "--require-complete"], capsys)
+    if difference == "none":
+        assert status == 0 and strict == permissive
+    else:
+        assert (status, strict["error"]) == (2, "bad-registration")
 
 
 @pytest.mark.parametrize("name", [

@@ -6,19 +6,21 @@ import asyncio
 import contextlib
 import json
 import os
+import shlex
 import signal
 import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from agent_bridge.core_v2.actor import SessionEngine, SessionState
 from agent_bridge.core_v2.driver_transport import (
-    _FILTER_LIVE_PIDS_SCRIPT,
     DriverRemoteVenueTransport,
     ForwardTunnel,
     _build_verified_local_bundle,
@@ -40,6 +42,7 @@ from agent_bridge.core_v2.reconciler import (
     SessionHostTarget,
 )
 from agent_bridge.core_v2.transports import (
+    REMOTE_PID_OBSERVER,
     HostRegistration,
     TransportUnavailableError,
 )
@@ -492,6 +495,482 @@ async def test_list_registrations_filters_previous_boot_hints_remote_and_local(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="requires the local procfs observer")
+@pytest.mark.parametrize("namespace_present", [True, False])
+async def test_strict_listing_never_filters_live_hints_using_a_different_namespace(
+    monkeypatch: pytest.MonkeyPatch, namespace_present: bool,
+) -> None:
+    boot = _read_local_boot_id()
+    ticks = _read_proc_start_ticks(os.getpid())
+    assert boot is not None and ticks is not None
+    own_namespace = os.readlink("/proc/self/ns/pid")
+    other_namespace = "pid:[1]" if own_namespace != "pid:[1]" else "pid:[2]"
+    hint = _sample_hint(launch_id=_LAUNCH_ID, boot_id=boot, host_pid=os.getpid(), host_start_ticks=ticks + 1)
+    reply = json.loads(_list_json(hints=[hint], instance_boot_id=boot))
+    reply["instance"]["pidns"] = other_namespace if namespace_present else None
+    venue = DriverRemoteVenueTransport(_FakeRemoteTransport(boundary="container"), venue_id="fixture", child_argv=["copilot"])
+    inspected = False
+
+    async def bundle(*, read_only: bool = False) -> str:
+        assert read_only
+        return "fixture.pyz"
+
+    async def run(command: str, *, timeout: float) -> tuple[int, str, str]:
+        nonlocal inspected
+        args = shlex.split(command)
+        if "--list-registrations" in args:
+            assert "--require-complete" in args
+            return 0, json.dumps(reply), ""
+        inspected = True
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, *args[1:], stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+        assert proc.returncode is not None
+        return proc.returncode, out.decode(), err.decode()
+
+    monkeypatch.setattr(venue, "_ensure_bundle", bundle)
+    monkeypatch.setattr(venue, "_run_remote", run)
+    if namespace_present:
+        regs = await venue.list_registrations_for_end("sess-1")
+        assert [reg.launch_id for reg in regs] == [_LAUNCH_ID] and not inspected
+        assert not await venue.confirm_end_absence("sess-1", regs[0])
+        assert inspected
+    else:
+        with pytest.raises(TransportUnavailableError, match="instance-unreadable"):
+            await venue.list_registrations_for_end("sess-1")
+        assert not inspected
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="requires the local procfs observer")
+@pytest.mark.parametrize(("boot", "confirmed"), [
+    ("11111111-2222-4333-8444-555555555555", True),
+    (None, False),
+    ("unknown", False),
+    (_BOOT_ID, False),
+])
+async def test_exact_local_end_absence_requires_verified_reboot_or_same_namespace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, boot: str | None, confirmed: bool,
+) -> None:
+    from agent_bridge.core_v2 import local_driver_transport
+
+    reg = HostRegistration(
+        "reboot-test", _LAUNCH_ID, 43001, 4111,
+        host_start_ticks=200, boot_id=_BOOT_ID, pidns="pid:[1]",
+    )
+    transport = LocalDriverVenueTransport(child_argv=["copilot"], bundle_path=tmp_path / "fake.pyz")
+    monkeypatch.setattr(local_driver_transport, "_read_local_boot_id", lambda: boot)
+    monkeypatch.setattr(local_driver_transport, "os", SimpleNamespace(readlink=lambda _path: "pid:[2]"))
+    assert await transport.confirm_end_absence(reg.session_id, reg) is confirmed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_absent", [False, True])
+async def test_windows_remote_exact_end_requires_a_recoverable_whole_job(
+    monkeypatch: pytest.MonkeyPatch, already_absent: bool,
+) -> None:
+    from agent_bridge.core_v2 import driver_transport
+
+    transport = DriverRemoteVenueTransport(
+        _FakeRemoteTransport(boundary="container"), venue_id="fixture", child_argv=["copilot"],
+    )
+    reg = HostRegistration(
+        "windows-job", _LAUNCH_ID, 43001, 4111,
+        host_start_ticks=200, boot_id=_BOOT_ID, pidns="pid:[1]",
+    )
+    transport.register_secret(reg.session_id, reg.launch_id, "fixture-secret")
+    monkeypatch.setattr(driver_transport, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(transport, "confirm_end_absence", AsyncMock(return_value=already_absent))
+    monkeypatch.setattr(transport, "list_registrations_for_end", AsyncMock(return_value=[]))
+    open_forward = AsyncMock(side_effect=AssertionError("must not open an unprovable Job"))
+    monkeypatch.setattr(transport, "_open_forward", open_forward)
+    dispatch = AsyncMock()
+    if already_absent:
+        assert await transport.stop_exact_host(reg, before_dispatch=dispatch)
+    else:
+        with pytest.raises(TransportUnavailableError, match="stop-forward-custody-unsupported"):
+            await transport.stop_exact_host(reg, before_dispatch=dispatch)
+    open_forward.assert_not_awaited()
+    dispatch.assert_not_awaited()
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="requires the local procfs observer")
+@pytest.mark.parametrize(("pinned", "claim", "confirmed"), [
+    (True, False, True), (True, True, False), (False, False, False),
+])
+async def test_verified_remote_reboot_requires_pinned_venue_and_strict_empty_census(
+    monkeypatch: pytest.MonkeyPatch, pinned: bool, claim: bool, confirmed: bool,
+) -> None:
+    from ssh_manager.generated_profile import GeneratedHostProfile
+
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+
+    current_boot = _read_local_boot_id()
+    assert current_boot is not None and current_boot != _BOOT_ID
+    reg = HostRegistration(
+        "remote-reboot", _LAUNCH_ID, 43001, os.getpid(),
+        host_start_ticks=200, boot_id=_BOOT_ID, pidns="pid:[1]",
+    )
+    profile = GeneratedHostProfile(
+        "fixture", "a" * 64,
+        b"Host fixture\n HostName test.invalid\n User fixture\n StrictHostKeyChecking yes\n",
+    )
+    mesh = MeshSshTransport(
+        "fixture", generated=profile if pinned else None,
+        generated_identity=("/fixture", "a" * 32) if pinned else None,
+    )
+    transport = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"])
+    hints = [_sample_hint(session_id=reg.session_id, launch_id=_LAUNCH_ID, boot_id=current_boot)] if claim else []
+    list_reply = _list_json(hints=hints, instance_boot_id=current_boot)
+    censuses = 0
+
+    async def run(command: str, *, timeout: float) -> tuple[int, str, str]:
+        nonlocal censuses
+        args = shlex.split(command)
+        if "--list-registrations" in args:
+            assert "--require-complete" in args
+            censuses += 1
+            return 0, list_reply, ""
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, *args[1:], stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+        assert proc.returncode is not None
+        return proc.returncode, out.decode(), err.decode()
+
+    async def cached_observer(*, read_only: bool = False) -> str:
+        assert read_only
+        return "fixture.pyz"
+
+    monkeypatch.setattr(transport, "_ensure_bundle", cached_observer)
+    monkeypatch.setattr(transport, "_run_remote", run)
+    try:
+        if confirmed:
+            dispatch = AsyncMock(side_effect=AssertionError("confirmed absence must not signal"))
+            assert await transport.stop_exact_host(reg, before_dispatch=dispatch)
+            dispatch.assert_not_awaited()
+            assert censuses == 1
+        else:
+            assert not await transport.confirm_end_absence(reg.session_id, reg)
+    finally:
+        await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_exact_discovery_refuses_an_unpinned_ssh_alias_before_using_remote_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+
+    mesh = MeshSshTransport("fixture")
+    venue = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"])
+    remote = AsyncMock(side_effect=AssertionError("must not query unpinned SSH alias"))
+    monkeypatch.setattr(venue, "_run_remote", remote)
+    try:
+        with pytest.raises(TransportUnavailableError, match="original-venue-unverified"):
+            await venue.list_registrations_for_end("original-venue")
+        remote.assert_not_awaited()
+    finally:
+        await venue.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permanent_close", [False, True])
+async def test_mesh_end_drain_joins_unwinding_command_and_can_roll_back(permanent_close: bool) -> None:
+    from ssh_manager.generated_profile import GeneratedHostProfile
+
+    from agent_bridge.core_v2.mesh_profile import drain_venue_mesh_commands
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+
+    profile = GeneratedHostProfile(
+        "fixture", "a" * 64,
+        b"Host fixture\n HostName test.invalid\n User fixture\n StrictHostKeyChecking yes\n",
+    )
+    mesh = MeshSshTransport("fixture", generated=profile, generated_identity=("/fixture", "a" * 32))
+    venue = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"])
+    unwinding, finish = asyncio.Event(), asyncio.Event()
+    filename = mesh.ssh_config().config_file
+    assert filename is not None
+    path = Path(filename)
+
+    async def command() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            unwinding.set()
+            await finish.wait()
+            raise
+
+    try:
+        with pytest.raises(TimeoutError):
+            await mesh._cleanup.within(command(), .02)
+        await asyncio.wait_for(unwinding.wait(), 1)
+        with pytest.raises(TransportUnavailableError, match="hosted-ssh-cleanup-pending"):
+            async with drain_venue_mesh_commands(venue, timeout=.02):
+                pytest.fail("placement release must not run while SSH cleanup is pending")
+        assert path.is_file()
+        if permanent_close:
+            closing = asyncio.create_task(mesh.aclose(timeout=1))
+            await asyncio.sleep(0)
+            assert not closing.done()
+            finish.set()
+            assert await closing and not path.exists()
+            return
+        finish.set()
+
+        with pytest.raises(RuntimeError, match="fixture deletion failed"):
+            async with drain_venue_mesh_commands(venue, timeout=1):
+                raise RuntimeError("fixture deletion failed")
+        assert not path.exists()
+        restored_name = mesh.ssh_config().config_file
+        assert restored_name is not None
+        restored = Path(restored_name)
+        assert restored.read_bytes() == profile.data
+        assert await mesh._cleanup.within(asyncio.sleep(0, result=True), 1)
+
+        async with drain_venue_mesh_commands(venue, timeout=1) as commit:
+            assert commit is not None
+            assert not restored.exists()
+            commit()
+    finally:
+        finish.set()
+        await venue.aclose()
+
+
+@pytest.mark.asyncio
+async def test_mesh_profile_remains_until_owned_ssh_child_exits(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ssh_manager import manager as ssh_manager_module
+    from ssh_manager.generated_profile import GeneratedHostProfile
+
+    from agent_bridge.core_v2.mesh_profile import drain_venue_mesh_commands
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+
+    profile = GeneratedHostProfile(
+        "fixture", "a" * 64, b"Host fixture\n HostName test.invalid\n User fixture\n StrictHostKeyChecking yes\n",
+    )
+    mesh = MeshSshTransport("fixture", generated=profile, generated_identity=("/fixture", "a" * 32))
+    venue = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"])
+    config = mesh.ssh_config().config_file
+    assert config is not None
+    filename = Path(config)
+    owner = await mesh._manager.ensure_connected(mesh._key, mesh._source, [])
+    child = SimpleNamespace(returncode=None)
+    owner.child_processes.append(cast(Any, child))
+    attempts = 0
+
+    async def terminate(proc: Any, **_kwargs: Any) -> None:
+        nonlocal attempts
+        assert proc is child and filename.is_file()
+        attempts += 1
+        if attempts == 2:
+            proc.returncode = 0
+
+    monkeypatch.setattr(ssh_manager_module, "_terminate_process_tree", terminate)
+    try:
+        with pytest.raises(TransportUnavailableError, match="ssh-profile-cleanup-unconfirmed"):
+            async with drain_venue_mesh_commands(venue, timeout=1):
+                pytest.fail("profile retirement advanced with a live SSH child")
+        assert filename.is_file() and child in owner.child_processes
+        with pytest.raises(RuntimeError):
+            await mesh._manager.ensure_connected(mesh._key, mesh._source, [])
+        async with drain_venue_mesh_commands(venue, timeout=1) as commit:
+            assert not filename.exists() and attempts == 2
+            assert commit is not None
+            commit()
+    finally:
+        child.returncode = 0
+        await venue.aclose()
+
+
+@pytest.mark.asyncio
+async def test_mesh_profile_close_refusal_is_retryable_without_changing_original_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ssh_manager.generated_profile import GeneratedHostProfile
+
+    from agent_bridge.core_v2.mesh_profile import drain_venue_mesh_commands
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+
+    profile = GeneratedHostProfile(
+        "fixture", "a" * 64,
+        b"Host fixture\n HostName test.invalid\n User fixture\n StrictHostKeyChecking yes\n",
+    )
+    mesh = MeshSshTransport("fixture", generated=profile, generated_identity=("/fixture", "a" * 32))
+    venue = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"])
+    original = mesh._generated
+    assert original is not None
+    filename = mesh.ssh_config().config_file
+    assert filename is not None
+    old_path = Path(filename)
+    cached = await mesh._manager.ensure_connected(mesh._key, mesh._source, [])
+    assert cached.config.config_file == str(old_path)
+    close = original.close
+    attempts = 0
+
+    def close_once_refused() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("fixture: private profile still held")
+        close()
+
+    monkeypatch.setattr(original, "close", close_once_refused)
+    try:
+        with pytest.raises(TransportUnavailableError, match="ssh-profile-cleanup-unconfirmed"):
+            async with drain_venue_mesh_commands(venue, timeout=1):
+                pytest.fail("placement release must wait for profile cleanup")
+        assert old_path.is_file()
+        active = mesh.ssh_config().config_file
+        assert active is not None and Path(active).read_bytes() == profile.data
+        assert Path(active) != old_path and mesh._retained_profile_cleanup == [original]
+        retry = await mesh._manager.ensure_connected(mesh._key, mesh._source, [])
+        assert retry.config.config_file == active and retry is not cached
+        async with drain_venue_mesh_commands(venue, timeout=1) as commit:
+            assert commit is not None
+            assert not old_path.exists() and not Path(active).exists() and attempts == 2
+            commit()
+    finally:
+        await venue.aclose()
+
+
+@pytest.mark.asyncio
+async def test_windows_builder_keeps_unpinned_retained_mesh_rows_read_only_for_exact_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import transport_builder
+    from agent_bridge.transport import SpawnTarget
+
+    target = SpawnTarget(type="ssh", host="fixture", cwd="/fixture")
+    for platform in ("win32", "darwin"):
+        assert not transport_builder.supports_core_v2_target(target, platform=platform)
+        assert transport_builder.supports_core_v2_target(target, platform=platform, retained_ssh=True)
+    monkeypatch.setattr(transport_builder, "os", SimpleNamespace(name="nt", getcwd=os.getcwd))
+    monkeypatch.setattr(transport_builder, "sys", SimpleNamespace(platform="win32"))
+    venue = transport_builder.build_venue_transport(
+        "retained-windows", {"target": {"type": target.type, "host": target.host, "cwd": target.cwd}},
+    )
+    assert isinstance(venue, DriverRemoteVenueTransport)
+    remote = AsyncMock(side_effect=AssertionError("must not query unpinned SSH alias"))
+    monkeypatch.setattr(venue._transport, "run", remote)
+    try:
+        with pytest.raises(TransportUnavailableError, match="original-venue-unverified"):
+            await venue.list_registrations_for_end("retained-windows")
+        with pytest.raises(TransportUnavailableError, match="original-venue-unverified"):
+            await venue.launch(
+                session_id="retained-windows", launch_id=_LAUNCH_ID, secret_hex=_SECRET_HEX,
+            )
+        remote.assert_not_awaited()
+    finally:
+        await venue.aclose()
+
+
+@pytest.mark.asyncio
+async def test_strict_end_discovery_does_not_install_a_missing_remote_observer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = tmp_path / "observer.pyz"
+    bundle.write_bytes(b"fixture")
+    venue = DriverRemoteVenueTransport(
+        _FakeRemoteTransport(boundary="container"), venue_id="fixture", child_argv=["copilot"],
+        bundle_builder=lambda: (bundle, "unused"),
+    )
+    monkeypatch.setattr(venue, "_resolve_remote_dir", AsyncMock(return_value="/fixture/cache"))
+    monkeypatch.setattr(venue, "_verify_remote_bundle", AsyncMock(return_value="MISSING"))
+    install = AsyncMock(side_effect=AssertionError("must not stage during a read-only end"))
+    monkeypatch.setattr(venue, "_install_remote_bundle", install)
+    try:
+        with pytest.raises(TransportUnavailableError, match="preprovisioned-remote-observer-unavailable"):
+            await venue.list_registrations_for_end("cache-miss")
+        install.assert_not_awaited()
+    finally:
+        await venue.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_launch_withdraws_a_revoked_permit_before_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2.transports import LaunchInputPermit, LaunchNotStarted
+
+    transport = LocalDriverVenueTransport(child_argv=["copilot"], bundle_path=tmp_path / "unused.pyz")
+    monkeypatch.setattr(transport, "_ensure_bundle", AsyncMock(return_value=tmp_path / "unused.pyz"))
+    pipe = SimpleNamespace(write=Mock(), close=Mock(), is_closing=lambda: False)
+    launcher = SimpleNamespace(stdin=pipe, returncode=None, kill=Mock(), wait=AsyncMock(), communicate=AsyncMock())
+    prepare = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(_prepare_json().encode(), b"")))
+
+    async def spawn(*argv: str, **_kwargs: Any) -> Any:
+        return prepare if "--prepare-launch" in argv else launcher
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    withdraw = AsyncMock()
+    admit = AsyncMock(return_value=LaunchInputPermit(lambda: False, withdraw))
+    with pytest.raises(LaunchNotStarted, match="launch admission was withdrawn"):
+        await transport.launch(session_id="sess-1", launch_id=_LAUNCH_ID, secret_hex=_SECRET_HEX, before_dispatch=admit)
+    admit.assert_awaited_once()
+    withdraw.assert_awaited_once()
+    pipe.write.assert_not_called()
+    launcher.communicate.assert_not_awaited()
+    launcher.kill.assert_called_once()
+    assert transport._lookup_secret("sess-1", _LAUNCH_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_exact_local_stop_never_signals_after_an_unconfirmed_authenticated_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import local_driver_transport
+
+    reg = HostRegistration("sess-1", _LAUNCH_ID, 50007, 4001, 9001, _BOOT_ID, _PIDNS)
+    venue = LocalDriverVenueTransport(child_argv=["copilot"], bundle_path=tmp_path / "unused.pyz")
+    venue.register_secret(reg.session_id, reg.launch_id, _SECRET_HEX)
+    dispatched = 0
+
+    async def before_dispatch(_deadline: float | None = None) -> None:
+        nonlocal dispatched
+        dispatched += 1
+
+    async def lost_reply(*_args: Any, **kwargs: Any) -> bool:
+        await kwargs["before_dispatch"]()
+        raise far_side_v2.FarSideError("unavailable")
+
+    async def unexpected_signal(*_args: Any, **_kwargs: Any) -> bool:
+        pytest.fail("an unconfirmed exact protocol stop must not fall back to a signal")
+
+    monkeypatch.setattr(venue, "confirm_end_absence", lambda *_: asyncio.sleep(0, result=False))
+    monkeypatch.setattr(local_driver_transport, "_terminate_via_protocol", lost_reply)
+    monkeypatch.setattr(local_driver_transport, "_stop_local_pid_verified", unexpected_signal)
+    assert not await venue.stop_exact_host(reg, before_dispatch=before_dispatch)
+    assert dispatched == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote", [False, True])
+async def test_exact_stop_cannot_use_pid_absence_while_registrar_still_lists_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote: bool,
+) -> None:
+    reg = HostRegistration("sess-1", _LAUNCH_ID, 50007, 4001, 9001, _BOOT_ID, _PIDNS)
+
+    async def retained_registration(_sid: str) -> list[HostRegistration]:
+        return [reg]
+
+    async def no_dispatch(_deadline: float | None = None) -> None:
+        pytest.fail("the fixture must not dispatch")
+
+    venue: DriverRemoteVenueTransport | LocalDriverVenueTransport
+    if remote:
+        venue = DriverRemoteVenueTransport(_FakeRemoteTransport(boundary="container"), venue_id="fixture", child_argv=["copilot"])
+        monkeypatch.setattr(venue, "_filter_live_remote_registrations", lambda *_a, **_kw: asyncio.sleep(0, result=[]))
+    else:
+        venue = LocalDriverVenueTransport(child_argv=["copilot"], bundle_path=tmp_path / "unused.pyz")
+        monkeypatch.setattr(venue, "confirm_end_absence", lambda *_: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(venue, "list_registrations_for_end", retained_registration)
+    assert not await venue.stop_exact_host(reg, before_dispatch=no_dispatch)
+
+
+@pytest.mark.asyncio
 async def test_same_boot_dead_and_reused_pids_filtered_remote_and_local(
     tmp_path: Path,
 ) -> None:
@@ -871,9 +1350,9 @@ async def test_zombie_process_classified_dead_in_remote_script_and_local_probe()
         assert _filter_live_local_registrations([zombie_reg]) == []
         assert await _stop_local_pid_verified(zombie_reg, wait_s=0.1) is True
 
-        # 2. Remote _FILTER_LIVE_PIDS_SCRIPT classifies the real zombie PID as DEAD.
+        # 2. The remote observer classifies the real zombie PID as DEAD.
         res = subprocess.run(  # noqa: S603 -- constant inline probe script
-            [sys.executable, "-I", "-S", "-c", _FILTER_LIVE_PIDS_SCRIPT, f"{proc.pid}:{ticks}"],
+            [sys.executable, "-I", "-S", "-c", REMOTE_PID_OBSERVER, f"{proc.pid}:{ticks}"],
             capture_output=True,
             text=True,
             timeout=10,

@@ -585,33 +585,33 @@ class _LiveSessionsMixin(LiveControlsMixin):
         the check and the write (the register-after-check window the #2879 guard
         only narrows).
 
-        A non-``reclaim`` claim succeeds only when **no fresh live CLI** holds
-        the worktree **and** any existing reservation is either ours or owned by
-        a session that is no longer active (running/idle) -- so a stale
-        reservation from a crashed/ended owner is reclaimable but a live owner's
-        is not. ``reclaim=True`` (take-over) force-takes the reservation
-        unconditionally: the caller has just terminated the interactive CLI and
-        intends to own the freed worktree.
-
-        Returns True if the reservation is now held by ``session_id``, False if
-        another party holds it (a fresh live CLI, or another active owner).
+        A normal claim requires no fresh live CLI and either our own reservation
+        or an inactive owner. Even ``reclaim=True`` respects exact-end retention.
+        Returns whether ``session_id`` holds the reservation.
         """
+        from .db_end_retirement import retirement_held_sql
+
+        held = retirement_held_sql()
+        available = (
+            "NOT EXISTS (SELECT 1 FROM worktree_ownership w JOIN sessions s ON s.id=w.session_id "
+            f"WHERE w.worktree_id=? AND w.session_id!=? AND {held})"
+        )
         if reclaim:
-            self.execute_write(
+            cur = self.execute_write(
                 "INSERT INTO worktree_ownership "
                 "(worktree_id, session_id, reserved_at, updated_at) "
-                "VALUES (?, ?, ?, ?) "
+                f"SELECT ?, ?, ?, ? WHERE {available} "
                 "ON CONFLICT(worktree_id) DO UPDATE SET "
                 "session_id=excluded.session_id, updated_at=excluded.updated_at",
-                (worktree_id, session_id, now, now),
+                (worktree_id, session_id, now, now, worktree_id, session_id),
             )
-            return True
+            return cur.rowcount == 1
         cutoff = now - stale_seconds
         cur = self.execute_write(
             "INSERT INTO worktree_ownership "
             "(worktree_id, session_id, reserved_at, updated_at) "
             "SELECT ?, ?, ?, ? "
-            "WHERE NOT EXISTS ("
+            f"WHERE {available} AND NOT EXISTS ("
             "  SELECT 1 FROM live_sessions "
             "  WHERE worktree_id = ? AND status = 'live' AND updated_at >= ?"
             ") "
@@ -628,7 +628,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
             "    SELECT 1 FROM live_sessions "
             "    WHERE worktree_id = ? AND status = 'live' AND updated_at >= ?"
             "  )",
-            (worktree_id, session_id, now, now,
+            (worktree_id, session_id, now, now, worktree_id, session_id,
              worktree_id, cutoff, worktree_id, cutoff),
         )
         if cur.rowcount == 1:
@@ -647,7 +647,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
         Returns how many reservations were removed."""
         if worktree_id is None and session_id is None:
             return 0
-        from .placement_resume import release_or_transfer_worktree_ownership_in_tx
+        from .db_end_retirement import release_or_transfer_worktree_ownership_in_tx
 
         with self._runtime_transaction(write=True) as conn:
             return release_or_transfer_worktree_ownership_in_tx(

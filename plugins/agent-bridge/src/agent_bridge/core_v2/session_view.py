@@ -9,6 +9,7 @@ pending prompts.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -31,6 +32,7 @@ from .actor_types import (
     deserialize_spawn_target as deserialize_spawn_target,
     serialize_spawn_target as serialize_spawn_target,
 )
+from .end_retirement import decode_metadata
 from .operations import OperationConflictError
 
 STATE_TO_STATUS: dict[SessionState, SessionStatus] = {
@@ -58,6 +60,7 @@ class CoreV2SessionRecord:
     updated_at: float
     turn_count: int = 0
     background_recovery_enabled: bool = True
+    exact_end_phase: str | None = None
 
 
 class CoreV2SessionView:
@@ -118,6 +121,13 @@ class CoreV2SessionView:
     @subscriber_count.setter
     def subscriber_count(self, value: int) -> None:
         self._subscriber_state.subscriber_count = max(0, int(value))
+
+    def subscribe(self) -> bool:
+        return self._subscriber_state.subscribe()
+
+    def unsubscribe(self) -> None:
+        if (at := self._subscriber_state.unsubscribe()) is not None:
+            self.updated_at = at
 
     @property
     def active_background_tasks(self) -> list[str]:
@@ -253,12 +263,14 @@ class SessionRegistryStore:
     """Thread-safe SQLite store for ``core_v2`` sessions, dedup keys, and pending prompts."""
 
     def __init__(self, db_path: Path | str) -> None:
+        from .store_identity import ensure_store_identity, verify_open_store
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        if sys.platform != "win32" and not self._db_path.exists():
-            fd = os.open(self._db_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-            os.close(fd)
+        identity = ensure_store_identity(self._db_path)
         self._lock = threading.RLock()
+        self.turn_retirement_gate = asyncio.Lock()
+        self._isolated_writers = 0
+        self._owner_busy_timeout = 5000
         self._conn = sqlite3.connect(
             str(self._db_path),
             isolation_level=None,
@@ -269,6 +281,7 @@ class SessionRegistryStore:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._init_schema()
+        self.owner_store_identity = verify_open_store(identity, self._db_path)
         if sys.platform != "win32" and self._db_path.exists():
             os.chmod(self._db_path, 0o600)
 
@@ -292,11 +305,14 @@ class SessionRegistryStore:
             )
             """
         )
+        from .end_retirement import init_end_retirement_index
+        from .session_lineage import init_launch_lineage
+
+        init_end_retirement_index(self._conn)
+        init_launch_lineage(self._conn)
         cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(v2_sessions)")}
         if "turn_count" not in cols:
-            self._conn.execute(
-                "ALTER TABLE v2_sessions ADD COLUMN turn_count INTEGER NOT NULL DEFAULT 0"
-            )
+            self._conn.execute("ALTER TABLE v2_sessions ADD COLUMN turn_count INTEGER NOT NULL DEFAULT 0")
         if "background_recovery_enabled" not in cols:
             self._conn.execute(
                 "ALTER TABLE v2_sessions ADD COLUMN background_recovery_enabled INTEGER NOT NULL DEFAULT 1"
@@ -392,23 +408,10 @@ class SessionRegistryStore:
 
     def remove_session(self, session_id: str) -> None:
         """Atomically retire an ended session while preserving create-key tombstones."""
-        now = time.time()
+        from .end_retirement import delete_registry_session
+
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO v2_ended_sessions (session_id, ended_at) VALUES (?, ?)",
-                    (session_id, now),
-                )
-                self._conn.execute("DELETE FROM v2_pending_prompts WHERE session_id = ?", (session_id,))
-                self._conn.execute("DELETE FROM v2_turns WHERE session_id = ?", (session_id,))
-                self._conn.execute("DELETE FROM v2_turn_keys WHERE session_id = ?", (session_id,))
-                self._conn.execute("DELETE FROM v2_sessions WHERE session_id = ?", (session_id,))
-                self._conn.execute("COMMIT")
-            except BaseException:
-                if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK")
-                raise
+            delete_registry_session(self._conn, session_id)
 
     def lookup_create_key(self, dedup_key: str) -> str | None:
         """Return the ``session_id`` already bound to ``dedup_key``, or ``None``."""
@@ -530,10 +533,14 @@ class SessionRegistryStore:
     def update_turn_status(self, session_id: str, turn_index: int, status: str) -> None:
         """Advance durable dispatch/settlement status on a ``v2_turns`` record."""
         with self._lock:
-            self._conn.execute(
-                "UPDATE v2_turns SET status = ? WHERE session_id = ? AND turn_index = ?",
-                (status, session_id, int(turn_index)),
-            )
+            self._write_turn_status(self._conn, session_id, turn_index, status)
+
+    @staticmethod
+    def _write_turn_status(conn: sqlite3.Connection, session_id: str, turn_index: int, status: str) -> bool:
+        return conn.execute(
+            "UPDATE v2_turns SET status = ? WHERE session_id = ? AND turn_index = ?",
+            (status, session_id, int(turn_index)),
+        ).rowcount == 1
 
     def has_admitted_turn(self, session_id: str, turn_index: int) -> bool:
         with self._lock:
@@ -545,17 +552,12 @@ class SessionRegistryStore:
 
     def release_uncommitted_turn(self, session_id: str, turn_index: int, dedup_key: str | None) -> None:
         """Delete a non-executable ``pending_receipt`` turn reservation and its key."""
+        from .turn_outcomes import release_uncommitted_turn_on
+
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                cur = self._conn.execute(
-                    "DELETE FROM v2_turns WHERE session_id = ? AND turn_index = ? AND status = 'pending_receipt'",
-                    (session_id, int(turn_index)),
-                )
-                if cur.rowcount > 0:
-                    if dedup_key is not None:
-                        self._conn.execute("DELETE FROM v2_turn_keys WHERE session_id = ? AND dedup_key = ?", (session_id, dedup_key))
-                    self._conn.execute("UPDATE v2_sessions SET turn_count = turn_count - 1 WHERE session_id = ? AND turn_count = ?", (session_id, int(turn_index) + 1))
+                release_uncommitted_turn_on(self._conn, session_id, turn_index, dedup_key)
                 self._conn.execute("COMMIT")
             except BaseException:
                 if self._conn.in_transaction:
@@ -799,11 +801,7 @@ class SessionRegistryStore:
             return int(cur.rowcount)
 
     def _row_to_record(self, row: sqlite3.Row) -> CoreV2SessionRecord:
-        try:
-            raw_meta = json.loads(str(row["metadata_json"] or "{}"))
-            meta = raw_meta if isinstance(raw_meta, dict) else {}
-        except ValueError:
-            meta = {}
+        meta, exact_end_phase = decode_metadata(str(row["metadata_json"] or "{}"))
         try:
             state = SessionState(str(row["state"]))
         except ValueError:
@@ -824,6 +822,7 @@ class SessionRegistryStore:
             updated_at=float(row["updated_at"]),
             turn_count=int(row["turn_count"] or 0),
             background_recovery_enabled=bool(row["background_recovery_enabled"]),
+            exact_end_phase=exact_end_phase,
         )
 
     def upsert(
@@ -919,11 +918,10 @@ class SessionRegistryStore:
                 if row is None:
                     self._conn.execute("COMMIT")
                     return
-                try:
-                    raw = json.loads(str(row["metadata_json"] or "{}"))
-                    meta = raw if isinstance(raw, dict) else {}
-                except ValueError:
-                    meta = {}
+                raw = str(row["metadata_json"] or "{}")
+                if decode_metadata(raw)[1] == "unqualified":
+                    raise ValueError("Cannot change unqualified retirement metadata")
+                meta = json.loads(raw)
                 meta.update(patch)
                 self._conn.execute(
                     "UPDATE v2_sessions SET metadata_json = ?, updated_at = ? WHERE session_id = ?",

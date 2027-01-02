@@ -479,12 +479,13 @@ def _reap_stale_active_route(core: Any) -> bool:
     try:
         remaining()
         try:
+            from pathlib import Path
             from zdd import routing
+            from .config import load_config
+            from .routing_state import repair_retirement_safe_route
 
-            healing = routing.reap_stale_active(
-                core._INSTALL_DIR,
-                service="agent-bridge",
-                lock_deadline=deadline,
+            repair = repair_retirement_safe_route(
+                Path(core._INSTALL_DIR), Path(load_config().db_path).expanduser(), deadline=deadline,
             )
         except ReadDeadlineExpired:
             raise
@@ -492,11 +493,12 @@ def _reap_stale_active_route(core: Any) -> bool:
             remaining()
             return False
         remaining()
-        promoted = healing.get("promoted_port")
-        if not isinstance(promoted, int) or isinstance(promoted, bool) or promoted <= 0:
+        owner = repair.promoted
+        if owner is None:
             return False
+        promoted = owner.port
         active_before = routing.read_active_endpoint(core._INSTALL_DIR, verify_listener=False)
-        if active_before is None or active_before.port != promoted:
+        if active_before != owner:
             return False
         health = core._service_health_on_port(promoted)
         remaining()
@@ -504,7 +506,7 @@ def _reap_stale_active_route(core: Any) -> bool:
             return False
         if health.get("draining") is True:
             active_now = routing.read_active_endpoint(core._INSTALL_DIR, verify_listener=False)
-            if active_now is None or not core._same_endpoint(active_now, active_before):
+            if active_now != owner:
                 return False
             if not core._undrain_service_at(promoted):
                 return False

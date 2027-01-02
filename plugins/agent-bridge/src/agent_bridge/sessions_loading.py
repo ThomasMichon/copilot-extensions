@@ -43,6 +43,10 @@ class LoadingRetry:
         self._window = max(grace, SESSIONS_LOADING_WINDOW_S) if grace > 0 else 0.0
         self._deadline: float | None = None
 
+    @property
+    def deadline(self) -> float | None:
+        return self._deadline
+
     def next_delay(self, headers: Any) -> float | None:
         """The wait before the next attempt, or ``None`` once the window is spent."""
         now = time.monotonic()

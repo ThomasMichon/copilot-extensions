@@ -51,12 +51,12 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
-from . import publication_history, routing_persistence
+from . import publication_history, routing_persistence, storage_binding
 
 log = logging.getLogger("zdd")
 
@@ -343,7 +343,7 @@ def _atomic_write(path: Path, data: dict[str, Any]) -> None:
     if publication_history.KEY in previous and publication_history.read(previous) is None:
         log.error("Publication history unavailable; prior negative proofs invalidated")
     history = publication_history.updated(previous, data)
-    following = {**data, publication_history.KEY: history}
+    following = storage_binding.carry_storage(previous, {**data, publication_history.KEY: history})
     # Persist conservative custody before making the new route visible. A
     # daemon can admit work as soon as another process sees the renamed route.
     protected = {**previous, publication_history.KEY: history}
@@ -352,7 +352,7 @@ def _atomic_write(path: Path, data: dict[str, Any]) -> None:
 
 
 def _validate_endpoint_rows(table: dict[str, Any] | None) -> None:
-    for key in ("active", "previous"):
+    for key in storage_binding.STORAGE_SLOTS:
         raw = table.get(key) if table is not None else None
         if raw is not None and (
             publication_history._endpoint(raw) is None
@@ -393,7 +393,7 @@ def _next_generation(data: dict[str, Any] | None) -> int:
     if not data:
         return 1
     best = 0
-    for key in ("active", "previous"):
+    for key in storage_binding.STORAGE_SLOTS:
         raw = data.get(key)
         if isinstance(raw, dict):
             try:
@@ -414,10 +414,11 @@ def _publish_active_unlocked(
     demote_existing: bool = False,
     process_start_time: str | None = None,
     capture_process_identity: bool = True,
+    attest_storage: Callable[[Endpoint], str | None] | None = None,
 ) -> tuple[Endpoint, Endpoint | None]:
     # diagnostics also imports routing; resolve the shared primitive at call time.
     from .diagnostics import process_start_time as read_process_start_time
-
+    verified_republication = process_start_time is not None
     if process_start_time is not None:
         from .darwin_identity import valid_start_time
 
@@ -443,6 +444,7 @@ def _publish_active_unlocked(
         process_start_time=process_start_time,
     )
     table: dict[str, Any] = {"active": new_active.to_dict()}
+    storage_binding.attest_active_storage(table, storage_binding.selection(current, table, attest_storage(new_active) if attest_storage else None, verified_republication and attest_storage is None))
 
     demoted = None
     if demote_existing:
@@ -596,6 +598,7 @@ def publish_active_with_previous_guarded(
     require_expected_active: bool = True,
     process_start_time: str | None = None,
     lock_deadline: float | None = None,
+    attest_storage: Callable[[Endpoint], str | None] | None = None,
 ) -> tuple[Endpoint, Endpoint | None]:
     """Publish active while validating the current active row under the lock.
 
@@ -626,6 +629,7 @@ def publish_active_with_previous_guarded(
             generation=generation,
             demote_existing=demote_existing,
             process_start_time=process_start_time,
+            attest_storage=attest_storage,
         )
 
 
@@ -707,16 +711,12 @@ def restore_previous_if_owner(
             else None
         )
         table: dict[str, Any] = {"epoch": datetime.now(timezone.utc).isoformat()}
-        if previous is not None:
-            restored = Endpoint(
-                bind=previous.bind,
-                port=previous.port,
-                pid=previous.pid,
-                version=previous.version,
-                generation=_next_generation(data),
-                process_start_time=previous.process_start_time,
-            )
+        if previous is None:
+            table.update(storage_binding.retired_route(data, active.to_dict()))
+        else:
+            restored = replace(previous, generation=_next_generation(data))
             table["active"] = restored.to_dict()
+            storage_binding.attest_active_storage(table, storage_binding.storage_boundary(data, previous.to_dict()))
         _atomic_write(routing_table_path(config_dir), table)
         return True
 
@@ -746,8 +746,8 @@ def clear_if_owner(config_dir: str | os.PathLike[str], pid: int) -> bool:
         if active is None or active.pid != pid:
             return False
         path = routing_table_path(config_dir)
-        table: dict[str, Any] = {"previous": active.to_dict(),
-                       "epoch": datetime.now(timezone.utc).isoformat()}
+        retired = storage_binding.retired_route(data, active.to_dict()) or {"previous": active.to_dict()}
+        table = {"epoch": datetime.now(timezone.utc).isoformat(), **retired}
         try:
             _atomic_write(path, table)
         except OSError:
@@ -923,7 +923,7 @@ def _reap_stale_active_unlocked(
         else:
             _atomic_write(
                 routing_table_path(config_dir),
-                {"epoch": datetime.now(timezone.utc).isoformat()},
+                {"epoch": datetime.now(timezone.utc).isoformat(), **storage_binding.retired_route(data, active.to_dict())},
             )
             result["reason"] = (
                 f"reaped dead active {active.client_host}:{active.port}; "

@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
+from typing import Any
+from urllib import request as urllib_request
 
 import pytest
 
@@ -15,11 +18,8 @@ from zdd.conditional import ConditionalCutover
 
 @pytest.mark.parametrize("service", [False, True])
 def test_conditional_legacy_refusal_never_uses_ambient_context(
-    tmp_path,
-    monkeypatch,
-    capsys,
-    service,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], service: bool,
+) -> None:
     old = routing.publish_active(
         tmp_path,
         bind="127.0.0.1",
@@ -33,7 +33,7 @@ def test_conditional_legacy_refusal_never_uses_ambient_context(
         capture_runtime=lambda _: None,
     )
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: Any, **kwargs: Any) -> None:
         pytest.fail("legacy recovery, ambient configuration or force-retirement was reached")
 
     monkeypatch.setattr(breadcrumb, "recover_stale_cutover", forbidden)
@@ -60,7 +60,7 @@ def test_conditional_legacy_refusal_never_uses_ambient_context(
     assert (tmp_path / "active.json").read_bytes() == before
 
 
-def test_conditional_bridge_forward_refuses_before_capture(tmp_path, capsys):
+def test_conditional_bridge_forward_refuses_before_capture(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     endpoint = routing.Endpoint(
         "127.0.0.1",
         61001,
@@ -89,18 +89,18 @@ def test_conditional_bridge_forward_refuses_before_capture(tmp_path, capsys):
     assert "forward" in json.loads(capsys.readouterr().out)["error"]
 
 
-def test_native_bridge_cutover_health_probe_remains_anonymous(tmp_path, monkeypatch):
+def test_native_bridge_cutover_health_probe_remains_anonymous(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
     from zdd.cutover import CutoverResult
 
-    captured = {}
+    captured: dict[str, Any] = {}
     core = venue_cli._core()
     monkeypatch.setattr(core, "_active_endpoint_is_forward", lambda: False)
     monkeypatch.setattr(core, "_reap_abandoned_passive", lambda *_: {"reaped": False})
     monkeypatch.setattr("agent_bridge.config.config_dir", lambda: tmp_path)
     monkeypatch.setattr(
-        "agent_bridge.config.load_config", lambda: SimpleNamespace(bind="127.0.0.1")
+        "agent_bridge.config.load_config", lambda: SimpleNamespace(bind="127.0.0.1", db_path=str(tmp_path / "bridge.db"))
     )
     monkeypatch.setattr(
         "agent_bridge.config.load_or_create_auth_token", lambda: "fixture-control-token"
@@ -108,10 +108,10 @@ def test_native_bridge_cutover_health_probe_remains_anonymous(tmp_path, monkeypa
     monkeypatch.setattr(breadcrumb, "recover_stale_cutover", lambda *_a, **_k: {})
 
     class Orchestrator:
-        def __init__(self, *_args, health_check, **kwargs):
+        def __init__(self, *_args: Any, health_check: Any, **kwargs: Any) -> None:
             captured["probe"] = health_check
 
-        def run(self, **kwargs):
+        def run(self, **kwargs: Any) -> CutoverResult:
             return CutoverResult(ok=False, error="fixture")
 
     monkeypatch.setattr("zdd.cutover.CutoverOrchestrator", Orchestrator)
@@ -124,44 +124,44 @@ def test_native_bridge_cutover_health_probe_remains_anonymous(tmp_path, monkeypa
     class Response:
         status = 200
 
-        def __enter__(self):
+        def __enter__(self) -> Response:
             return self
 
-        def __exit__(self, *_args):
-            return False
+        def __exit__(self, *_args: Any) -> None:
+            pass
 
-        def read(self):
+        def read(self) -> bytes:
             return b'{"status":"ok","ready":true}'
 
-    def respond(url, **kwargs):
+    def respond(url: str, **kwargs: Any) -> Response:
         assert isinstance(url, str)  # no Request object carrying an Authorization header
         assert url == "http://127.0.0.1:61001/health"
         return Response()
 
-    monkeypatch.setattr(venue_cli.urllib.request, "urlopen", respond)
+    monkeypatch.setattr(urllib_request, "urlopen", respond)
     assert captured["probe"]("127.0.0.1", 61001)
 
 
 @pytest.mark.parametrize("recover", [False, True])
 @pytest.mark.parametrize("phase", ["recovery", "reap"])
 def test_ordinary_deploy_refuses_unresolved_conditional_owner(
-    tmp_path, monkeypatch, capsys, recover, phase
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], recover: bool, phase: str,
+) -> None:
     from types import SimpleNamespace
 
     core = venue_cli._core()
     monkeypatch.setattr(core, "_active_endpoint_is_forward", lambda: False)
     monkeypatch.setattr("agent_bridge.config.config_dir", lambda: tmp_path)
     monkeypatch.setattr(
-        "agent_bridge.config.load_config", lambda: SimpleNamespace(bind="127.0.0.1")
+        "agent_bridge.config.load_config", lambda: SimpleNamespace(bind="127.0.0.1", db_path=str(tmp_path / "bridge.db"))
     )
     monkeypatch.setattr("agent_bridge.config.load_or_create_auth_token", lambda: "fixture-token")
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: Any, **kwargs: Any) -> None:
         pytest.fail("ordinary deploy must not recover/reap/probe conditional generations")
 
     monkeypatch.setattr(core, "_reap_abandoned_passive", forbidden)
-    monkeypatch.setattr(venue_cli.urllib.request, "urlopen", forbidden)
+    monkeypatch.setattr(urllib_request, "urlopen", forbidden)
     breadcrumb.write_breadcrumb(tmp_path, state="conditional-draining", new_pid=123)
     if phase == "reap":
         monkeypatch.setattr(breadcrumb, "recover_stale_cutover", lambda *_a, **_k: {})

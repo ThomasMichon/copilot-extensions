@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -394,6 +394,9 @@ class _StubVenueTransport:
         self.list_calls += 1
         return [r for r in self.live_regs if r.session_id == session_id]
 
+    async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+        return await self.list_registrations(session_id)
+
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
         return DirectTunnel("127.0.0.1", reg.remote_port)
 
@@ -421,6 +424,12 @@ class _StubVenueTransport:
         self.stop_calls += 1
         self.live_regs = [r for r in self.live_regs if r.launch_id != reg.launch_id]
         return True
+
+    async def stop_exact_host(
+        self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]],
+    ) -> bool:
+        await before_dispatch()
+        return await self.stop_host(reg)
 
     async def aclose(self) -> None:
         self.aclose_calls += 1
@@ -484,7 +493,7 @@ class _StubDriver:
 
 
 async def _fake_attach(
-    _host: str, _port: int, _reg: HostRegistration, _target: Any,
+    _host: object, _port: object, _reg: HostRegistration, _target: Any,
 ) -> _FakeAttachment:
     return _FakeAttachment(_FakeRawHostClient())
 
@@ -882,7 +891,13 @@ async def test_facade_preserves_legacy_and_core_v2_sessions_across_flip_and_roll
     await facade2.wait_turn("v2-1")
 
     # end_session reaps the Host and retires the session from active registries!
-    stopped_v2 = await facade2.end_session("v2-1", dedup_key="stop-v2-1")
+    from test_core_v2_routes import _running_incumbent
+
+    actor = engine2.get_actor("v2-1")
+    assert actor is not None and actor.driver is not None
+    async with _running_incumbent() as incumbent:
+        cast(Any, actor.driver).acp_client = incumbent
+        stopped_v2 = await facade2.end_session("v2-1", dedup_key="stop-v2-1")
     assert stopped_v2.status is SessionStatus.ENDED
     assert transports["v2-1"].stop_calls == 1
     assert facade2.get_session("v2-1") is None

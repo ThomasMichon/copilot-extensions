@@ -9,8 +9,9 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from zdd import diagnostics
+from zdd.conditional import PublicationAdmission
 from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal
-from zdd.private_receiver import GuardedChannel, Operation, PrivateReceiver
+from zdd.private_receiver import GuardedChannel, Operation, PrivateReceiver, ReceiverCallback, ReversibleResult
 from zdd.routing import Endpoint
 
 from . import __version__
@@ -64,7 +65,7 @@ class RuntimeControls:
         self._capture = None if pending is not None else ServingRuntimeCapture(
             app, origins, include_resolver=True, include_relay=True, include_roster=include_roster,
         )
-        callbacks = {Operation.ATTEST: self._attest}
+        callbacks: dict[Operation, ReceiverCallback] = {Operation.ATTEST: self._attest}
         if pending is not None:
             callbacks[Operation.ATTEST_PREPARED] = self._attest_prepared
             callbacks[Operation.ACTIVATE_RESOURCES] = self._activate_resources
@@ -170,6 +171,16 @@ class RuntimeControls:
         """Read only bound continuity evidence, not captured authentication or writer state."""
         return observe_owner(self._app, self.continuity_root(), read, self.endpoint(), deadline)
 
+    def capture_retirement_admission(self) -> PublicationAdmission:
+        """Capture a local publication check, not a wire capability."""
+        from functools import partial
+
+        from .retirement_store import conditional_retirement_admission, operation_owner_identity
+
+        root = self.continuity_root()
+        operations = operation_owner_identity(self._app.state.session_manager)
+        return partial(conditional_retirement_admission, self._database, operations=operations, root=root)
+
     def execute(
         self, channel: GuardedChannel, request: dict[str, object],
     ) -> dict[str, object]:
@@ -201,9 +212,26 @@ class RuntimeControls:
             "prepared": True,
         }
 
-    def _drain(self) -> dict[str, object]:
-        self._app.state.session_manager.set_private_draining(True)
-        return {"draining": True}
+    def _drain(self) -> dict[str, object] | ReversibleResult:
+        manager = self._app.state.session_manager
+        blocked = getattr(manager, "exact_end_cutover_blocked", None)
+        if callable(blocked) and blocked():
+            raise PrivateIPCError(Refusal.CAPACITY)
+        already_draining = manager.is_draining
+
+        def rollback() -> None:
+            if not already_draining and manager.is_draining:
+                manager.set_private_draining(False)
+
+        try:
+            manager.set_private_draining(True)
+            if callable(blocked) and blocked():
+                raise PrivateIPCError(Refusal.CAPACITY)
+        except BaseException:
+            rollback()
+            raise
+        reply: dict[str, object] = {"draining": True}
+        return reply if already_draining else ReversibleResult(reply, rollback)
 
     def _activate_resources(self) -> dict[str, object]:
         if self._pending is None:

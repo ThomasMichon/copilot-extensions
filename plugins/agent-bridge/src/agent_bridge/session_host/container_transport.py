@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from agent_procutil import no_window_flags
 from ssh_manager import ConnectionManager, SSHConfig
+from ssh_manager.connection_info import BeforeInput, InputAdmission
 
 from .container_ssh_refresh import (
     host_alias_id_prefix,
@@ -447,14 +448,18 @@ class ContainerTransport:
             )
             self._connected = True
 
+    guards_launch_input = True
+
     async def run(
         self,
         command: str,
         *,
         timeout: float = 60.0,
         input_bytes: bytes | None = None,
+        before_input: BeforeInput | None = None,
     ) -> tuple[int, str, str]:
         await self.ensure_route()
+        admission: InputAdmission = {"before_input": before_input} if before_input is not None else {}
         try:
             await self._ensure()
             result = await self._manager.exec_command(
@@ -462,6 +467,7 @@ class ContainerTransport:
                 command,
                 timeout=timeout,
                 input_bytes=input_bytes,
+                **admission,
             )
         except Exception:
             self._route_verified_at = None

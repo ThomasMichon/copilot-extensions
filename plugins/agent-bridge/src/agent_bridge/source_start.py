@@ -66,15 +66,18 @@ async def complete_source_start(
     from . import __version__, lifecycle_hooks
     from .app import _retire_previous_daemon
     from .app_lifecycle import settled_thread_call
+    from .app_supersession import exact_end_reattach_options
     from .config import config_dir
+    from .db import Database
     from .elevated import is_subdaemon
     from .install_paths import install_dir
     from .relay_recovery import adopt_relay_after_exit, mark_relay_pending
+    from .retirement_store import bind_runtime_retirement_store
     from .routing_state import (
         ForwardedRouteRefused,
         skip_forwarded_daemon_start,
     )
-    from .runtime_version import write_running_version
+    from .runtime_version import record_startup_version
 
     server = app.state.uvicorn_server
     try:
@@ -86,6 +89,8 @@ async def complete_source_start(
         else:
             return
         mark_relay_pending(app)
+        if isinstance(db := getattr(app.state, "db", None), Database):
+            await settled_thread_call(bind_runtime_retirement_store, db, app.state.bound_port, app.state.session_manager)
         current, previous = await settled_thread_call(
             _publish_selected_route,
             install_dir(),
@@ -94,16 +99,20 @@ async def complete_source_start(
             port=app.state.bound_port,
             pid=os.getpid(),
             version=__version__,
+            source_retirement_db=Path(app.state.config.db_path).expanduser(),
         )
         if not is_subdaemon():
-            write_running_version(
-                generation_id=getattr(app.state.session_manager, "_generation_id", None),
+            await settled_thread_call(
+                record_startup_version, app.state.session_manager,
+                published=current, stage=False, write_without_generation=True,
             )
         app.state.lifecycle_started = lifecycle_hooks.record_start(
             config_dir(), __version__, app.state.bound_port,
         )
         app.state.cold_recovery_ready = previous is None
         app.state.cold_predecessor = previous
+        reattach_options = exact_end_reattach_options(app, app.state.session_manager, current)
+        app.state.source_exact_end_reattach_options = reattach_options
         published.set()
         if previous is not None:
             await _retire_previous_daemon(
@@ -117,7 +126,9 @@ async def complete_source_start(
         if previous is not None:
             if app.state.cold_recovery_ready and not app.state.shutting_down:
                 try:
-                    await app.state.session_manager.reattach_session_hosts(recover_cold=False)
+                    await app.state.session_manager.reattach_session_hosts(
+                        recover_cold=False, recover_exact_ends=True, **reattach_options,
+                    )
                 except Exception:
                     log.warning("Post-retirement Session Host reattach deferred", exc_info=True)
     except asyncio.CancelledError:
@@ -287,9 +298,11 @@ def _publish_selected_route(
     port: int,
     pid: int,
     version: str,
+    source_retirement_db: Path,
     require_selector: bool = True,
 ) -> tuple[Endpoint, Endpoint | None]:
     """Verify selection and publish ``active.json`` under the root publication lease."""
+    from .db_end_retirement import source_retirement_admission
     from .routing_state import publish_daemon_route_unless_forwarded
 
     with _publication_lease_for(root):
@@ -297,9 +310,11 @@ def _publish_selected_route(
             _check_selection(root, version)
         else:
             _check_ordinary_selection(root, version)
-        return publish_daemon_route_unless_forwarded(
-            cfg_dir, bind=bind, port=port, pid=pid, version=version,
-        )
+        with source_retirement_admission(source_retirement_db) as held:
+            return publish_daemon_route_unless_forwarded(
+                cfg_dir, bind=bind, port=port, pid=pid, version=version, source_retirement_held=held,
+                source_retirement_db=source_retirement_db,
+            )
 
 
 def _selected_endpoint(core: ModuleType, version: str) -> Endpoint | None:

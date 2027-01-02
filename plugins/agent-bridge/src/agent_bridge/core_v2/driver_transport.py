@@ -18,7 +18,7 @@ import secrets
 import shlex
 import stat
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -26,9 +26,15 @@ from typing import TYPE_CHECKING, Any
 from remote_login_shell import is_posix_login_shell, wrap_login_shell
 
 from agent_bridge.session_host import far_side_client, far_side_v2
+from agent_bridge.session_host.deferred_cleanup import DeferredCleanup
 
+from .end_observer import ObserverBundle, ensure_bundle
+from .launch_input import dispatch_remote_launch, remember_admission, remote_exec_failure
 from .transports import (
+    REMOTE_PID_OBSERVER,
     HostRegistration,
+    LaunchAdmission,
+    LaunchNotStarted,
     TransportUnavailableError,
     TunnelHandle,
     VenueCapabilities,
@@ -38,6 +44,7 @@ from .transports import (
 )
 
 if TYPE_CHECKING:
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
     from ssh_manager import UnixEndpoint
 
 log = logging.getLogger("agent-bridge.core-v2.driver-transport")
@@ -159,9 +166,12 @@ def _registrations_from_listing(
     listing: far_side_v2.Listing,
     *,
     session_id: str,
+    require_complete: bool = False,
 ) -> list[HostRegistration]:
     raw_boot = listing.instance.get("boot_id")
     current_boot = raw_boot if isinstance(raw_boot, str) and raw_boot.strip() else None
+    if require_complete and (current_boot is None or not listing.instance.get("pidns")):
+        raise TransportUnavailableError("registration-list-instance-unreadable")
     registrations: list[HostRegistration] = []
     for hint in listing.hints:
         reg = registration_from_driver_hint(
@@ -170,42 +180,13 @@ def _registrations_from_listing(
             instance=listing.instance,
         )
         if reg is None:
+            if require_complete:
+                raise TransportUnavailableError("registration-list-bad-registration")
             continue
         if current_boot is not None and reg.boot_id != current_boot:
             continue
         registrations.append(reg)
     return registrations
-
-
-_FILTER_LIVE_PIDS_SCRIPT = (
-    "import os,sys\n"
-    "if not os.path.exists('/proc/self'):\n"
-    " for _ in sys.argv[1:]:print('UNKNOWN')\n"
-    " raise SystemExit(0)\n"
-    "for spec in sys.argv[1:]:\n"
-    " pid_s,_,ticks_s=spec.partition(':')\n"
-    " try:\n"
-    "  raw=open(f'/proc/{int(pid_s)}/stat','rb').read()\n"
-    " except (FileNotFoundError,ProcessLookupError):\n"
-    "  print('DEAD');continue\n"
-    " except OSError:\n"
-    "  print('UNKNOWN');continue\n"
-    " if b')' not in raw:\n"
-    "  print('UNKNOWN');continue\n"
-    " fields=raw.rpartition(b')')[2].split()\n"
-    " if len(fields)<20:\n"
-    "  print('UNKNOWN');continue\n"
-    " if fields[0] in (b'Z',b'X',b'x'):\n"
-    "  print('DEAD');continue\n"
-    " try:\n"
-    "  actual=int(fields[19].decode('ascii'))\n"
-    " except (UnicodeDecodeError,ValueError):\n"
-    "  print('UNKNOWN');continue\n"
-    " if ticks_s and actual!=int(ticks_s):\n"
-    "  print('DEAD')\n"
-    " else:\n"
-    "  print('ALIVE')\n"
-)
 
 
 def _default_private_bundle_cache_dir() -> Path:
@@ -314,6 +295,7 @@ async def _terminate_via_protocol(
     secret_hex: str,
     *,
     timeout: float,
+    before_dispatch: far_side_client.StopDispatch | None = None,
 ) -> bool:
     if reg.host_start_ticks is None or reg.boot_id is None:
         return False
@@ -324,13 +306,10 @@ async def _terminate_via_protocol(
         host_start_ticks=reg.host_start_ticks,
         boot_id=reg.boot_id,
     )
-    status, remaining = await far_side_client.terminate(
-        connect_host,
-        connect_port,
-        auth,
-        expected,
-        timeout=timeout,
-    )
+    kwargs: dict[str, Any] = {"timeout": timeout}
+    if before_dispatch is not None:
+        kwargs["exact_dispatch"] = before_dispatch
+    status, remaining = await far_side_client.terminate(connect_host, connect_port, auth, expected, **kwargs)
     return status == "complete" and remaining == 0
 
 
@@ -419,7 +398,15 @@ class DriverRemoteVenueTransport:
         self._terminate_timeout_s = terminate_timeout_s
         self._bundle_lock = asyncio.Lock()
         self._remote_bundle_path: str | None = None
+        self.end_observer: ObserverBundle | None = None
+        self._end_observer_transport: MeshSshTransport | None = None
         self._secrets: dict[tuple[str, str], str] = {}
+        self._stop_forward_witnesses: dict[str, dict[str, object]] = {}
+        self._admitted_generated_forwards: dict[int, tuple[object, TunnelHandle, HostRegistration]] = {}
+        self._readback_cleanup = DeferredCleanup()
+        self._readback_export_lock = asyncio.Lock()
+        self._readback_probe_lock = asyncio.Lock()
+        self._retained_readback_tunnels: dict[int, tuple[str, TunnelHandle]] = {}
         self._unclosed_tunnels: dict[str, list[TunnelHandle]] = {}
         self._closing = False
         self._close_task: asyncio.Task[None] | None = None
@@ -700,31 +687,8 @@ class DriverRemoteVenueTransport:
             raise TransportUnavailableError("remote bundle verification failed after upload")
         return f"{remote_dir}/{local_path.name}"
 
-    async def _ensure_bundle(self) -> str:
-        async with self._bundle_lock:
-            if self._remote_bundle_path is not None:
-                return self._remote_bundle_path
-            try:
-                local_path, _sha = await asyncio.to_thread(self._bundle_builder)
-                size, digest = await asyncio.to_thread(_file_size_and_sha256, local_path)
-            except Exception as exc:
-                raise TransportUnavailableError(
-                    f"driver bundle build failed ({type(exc).__name__})"
-                ) from exc
-            remote_dir = await self._resolve_remote_dir()
-            verdict = await self._verify_remote_bundle(remote_dir, local_path.name, size, digest)
-            if verdict == "DIR_UNSAFE":
-                raise TransportUnavailableError(
-                    "remote bundle cache directory failed ownership/permission check"
-                )
-            if verdict == "MATCH":
-                remote_bundle = f"{remote_dir}/{local_path.name}"
-            else:
-                remote_bundle = await self._install_remote_bundle(
-                    local_path, remote_dir, size, digest
-                )
-            self._remote_bundle_path = remote_bundle
-            return remote_bundle
+    async def _ensure_bundle(self, *, read_only: bool = False) -> str:
+        return await ensure_bundle(self, read_only=read_only)
 
     async def _invalidate_bundle(self, expected: str) -> None:
         async with self._bundle_lock:
@@ -737,17 +701,13 @@ class DriverRemoteVenueTransport:
         *,
         timeout: float,
         input_bytes: bytes | None = None,
+        before_input: LaunchAdmission | None = None,
     ) -> tuple[int, str, str]:
+        admission = {"before_input": before_input} if before_input is not None else {}
         try:
-            rc, out, err = await self._transport.run(
-                command,
-                timeout=timeout,
-                input_bytes=input_bytes,
-            )
+            rc, out, err = await self._transport.run(command, timeout=timeout, input_bytes=input_bytes, **admission)
         except Exception as exc:
-            raise TransportUnavailableError(
-                f"remote exec failed ({type(exc).__name__})"
-            ) from None
+            raise remote_exec_failure(exc) from None
         return int(rc), str(out), str(err)
 
     async def is_target_awake(self) -> bool | None:
@@ -764,15 +724,17 @@ class DriverRemoteVenueTransport:
     async def _filter_live_remote_registrations(
         self,
         registrations: list[HostRegistration],
+        *, pin_instance: bool = False, allow_reboot: bool = False,
     ) -> list[HostRegistration]:
         """Exclude conclusively dead/reused same-boot PIDs while preserving UNKNOWN."""
         if not registrations:
             return []
         specs = [
             f"{reg.host_pid}:{'' if reg.host_start_ticks is None else reg.host_start_ticks}"
+            + (f":{reg.boot_id}:{reg.pidns}" if pin_instance else "")
             for reg in registrations
         ]
-        cmd = _python_inline_cmd(_FILTER_LIVE_PIDS_SCRIPT, *specs)
+        cmd = _python_inline_cmd(REMOTE_PID_OBSERVER, *specs)
         try:
             rc, out, _err = await self._run_remote(cmd, timeout=self._list_timeout_s)
         except TransportUnavailableError:
@@ -781,36 +743,25 @@ class DriverRemoteVenueTransport:
         if rc != 0 or len(lines) < len(registrations):
             return registrations
         verdicts = lines[-len(registrations):]
-        if any(verdict not in {"ALIVE", "DEAD", "UNKNOWN"} for verdict in verdicts):
+        if any(verdict not in {"ALIVE", "DEAD", "UNKNOWN", "REBOOT"} for verdict in verdicts):
             return registrations
-        return [
-            reg
-            for reg, verdict in zip(registrations, verdicts, strict=True)
-            if verdict != "DEAD"
-        ]
+        absent = {"DEAD", "REBOOT"} if allow_reboot else {"DEAD"}
+        return [reg for reg, verdict in zip(registrations, verdicts, strict=True) if verdict not in absent]
 
-    async def list_registrations(self, session_id: str) -> list[HostRegistration]:
-        bundle = await self._ensure_bundle()
-        try:
-            command = far_side_v2.list_command(bundle, session_id)
-        except far_side_v2.FarSideError as exc:
-            raise ValueError(f"invalid list arguments: {exc.code}") from None
-        rc, out, _err = await self._run_remote(command, timeout=self._list_timeout_s)
-        try:
-            listing = far_side_v2.parse_list(rc, out, session_id=session_id)
-        except far_side_v2.FarSideRefusal as refusal:
-            if refusal.code == "bad-session":
-                raise ValueError("invalid session_id") from None
-            raise TransportUnavailableError(f"registration-list-{refusal.code}") from None
-        except far_side_v2.FarSideError as exc:
-            if exc.code == "no-reply":
-                await self._invalidate_bundle(bundle)
-            raise TransportUnavailableError(f"registration-list-{exc.code}") from None
+    async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+        return await self.list_registrations(session_id, require_complete=True)
 
-        regs = _registrations_from_listing(listing, session_id=session_id)
-        return await self._filter_live_remote_registrations(regs)
+    async def list_registrations(self, session_id: str, *, require_complete: bool = False) -> list[HostRegistration]:
+        from .end_observer import list_verified_bundle
 
-    async def _open_forward(self, reg: HostRegistration) -> TunnelHandle:
+        bundle = await self._ensure_bundle(read_only=True) if require_complete else await self._ensure_bundle()
+        regs = await list_verified_bundle(self, bundle, session_id, require_complete=require_complete)
+        return regs if require_complete else await self._filter_live_remote_registrations(regs)
+
+    async def _open_forward(
+        self, reg: HostRegistration, *, caller_owned: bool = False,
+        before_exec: Callable[[int, int, dict[str, object]], Awaitable[None]] | None = None,
+    ) -> TunnelHandle:
         lock = self._borrow_cleanup_lock(reg.session_id)
         try:
             async with lock:
@@ -820,13 +771,15 @@ class DriverRemoteVenueTransport:
                     raise TransportUnavailableError("pending-tunnel-cleanup")
                 from .mesh_profile import establish_owned_forward
 
-                return await establish_owned_forward(self, reg)
+                return await establish_owned_forward(self, reg, caller_owned=caller_owned, before_exec=before_exec)
         finally:
             self._release_cleanup_lock(reg.session_id)
 
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
         await self.ensure_relays()
         return await self._open_forward(reg)
+
+    launch_dispatch_guard = True
 
     async def launch(
         self,
@@ -835,7 +788,13 @@ class DriverRemoteVenueTransport:
         launch_id: str,
         secret_hex: str,
         env: Mapping[str, str] | None = None,
+        before_dispatch: LaunchAdmission | None = None,
     ) -> HostRegistration:
+        from .stop_forward_custody import require_original_ssh_venue
+
+        require_original_ssh_venue(self._transport)
+        if self._boundary in {"ssh", "container"} and self._forward_factory is None and not sys.platform.startswith("linux"):
+            raise TransportUnavailableError("stop-forward-custody-unsupported")
         try:
             stdin = far_side_v2.launch_input(secret_hex)
         except far_side_v2.FarSideError as exc:
@@ -846,7 +805,6 @@ class DriverRemoteVenueTransport:
             else None
         )
         _validate_env_overrides(merged_env)
-
         bundle = await self._ensure_bundle()
         try:
             prep_cmd = far_side_v2.prepare_command(bundle, session_id)
@@ -878,29 +836,24 @@ class DriverRemoteVenueTransport:
         except far_side_v2.FarSideError as exc:
             raise ValueError(f"invalid launch arguments: {exc.code}") from None
 
-        env_cmd = _prefix_posix_env(raw_launch_cmd, merged_env)
-        launch_cmd = (
-            wrap_login_shell(env_cmd, shell=self._login_shell)
-            if self._login_shell is not None
-            else env_cmd
-        )
-        # Cache before dispatch so lost-reply recovery can still authenticate stop_host().
-        self._secrets[(session_id, launch_id)] = secret_hex
-        rc, out, _err = await self._run_remote(
-            launch_cmd,
-            timeout=self._launch_timeout_s,
-            input_bytes=stdin,
+        launch_cmd = _prefix_posix_env(raw_launch_cmd, merged_env)
+        if self._login_shell is not None:
+            launch_cmd = wrap_login_shell(launch_cmd, shell=self._login_shell)
+        admit_launch = remember_admission(before_dispatch, self._secrets, (session_id, launch_id), secret_hex)
+        rc, out, _err = await dispatch_remote_launch(
+            self._run_remote, launch_cmd, self._launch_timeout_s, stdin, admit_launch,
+            guarded=getattr(self._transport, "guards_launch_input", False) is True,
         )
         boot_id = str(prepared.instance["boot_id"])
         outcome = far_side_v2.parse_launch(rc, out, launch_id=launch_id, boot_id=boot_id)
         if isinstance(outcome, far_side_v2.LaunchFailure):
             if outcome.code in _LAUNCH_REFUSAL_CODES:
                 self._secrets.pop((session_id, launch_id), None)
-                raise RuntimeError(f"driver launch refused: {outcome.code}")
+                error_type = LaunchNotStarted if outcome.before_fork else RuntimeError
+                raise error_type(f"driver launch refused: {outcome.code}")
             raise TransportUnavailableError(f"driver launch unsettled: {outcome.code}")
 
         raw_pidns = prepared.instance.get("pidns")
-        pidns = raw_pidns if isinstance(raw_pidns, str) and raw_pidns.strip() else None
         return HostRegistration(
             session_id=session_id,
             launch_id=outcome.launch_id,
@@ -908,23 +861,79 @@ class DriverRemoteVenueTransport:
             host_pid=outcome.host_pid,
             host_start_ticks=outcome.host_start_ticks,
             boot_id=outcome.boot_id,
-            pidns=pidns,
+            pidns=raw_pidns if isinstance(raw_pidns, str) and raw_pidns.strip() else None,
             host="127.0.0.1",
             protocol_version=2,
         )
 
-    async def stop_host(self, reg: HostRegistration) -> bool:
+    async def stop_exact_host(
+        self, reg: HostRegistration, *, before_dispatch: far_side_client.StopDispatch,
+        forward_custody: Callable[[dict[str, object] | None], Awaitable[None]] | None = None,
+    ) -> bool:
+        return await self.stop_host(reg, before_dispatch=before_dispatch, forward_custody=forward_custody)
+
+    async def settle_unsent_exact_stop(self, session_id: str) -> bool:
+        from .mesh_profile import settle_unsent_mesh_commands
+
+        return await self._settle_unclosed_tunnels(session_id) and await settle_unsent_mesh_commands(self)
+
+    def stop_forward_witness(self, session_id: str) -> dict[str, object] | None:
+        return self._stop_forward_witnesses.get(session_id)
+
+    async def confirm_end_absence(self, session_id: str, reg: HostRegistration | None) -> bool:
+        from .stop_forward_custody import original_venue_is_pinned
+
+        if not await self._settle_unclosed_tunnels(session_id):
+            return False
+        if reg is None:
+            return True
+        if reg.boot_id is None or reg.host_start_ticks is None or reg.pidns is None:
+            return False
+        reboot = original_venue_is_pinned(self._transport)
+        if await self._filter_live_remote_registrations([reg], pin_instance=True, allow_reboot=reboot):
+            return False
+        return not reboot or not await self.list_registrations_for_end(session_id)
+
+    async def stop_host(
+        self, reg: HostRegistration, *, before_dispatch: far_side_client.StopDispatch | None = None,
+        forward_custody: Callable[[dict[str, object] | None], Awaitable[None]] | None = None,
+    ) -> bool:
+        from .stop_forward_custody import known_stop_absence
+        require_identity = before_dispatch is not None
         if not await self._settle_unclosed_tunnels(reg.session_id):
             raise TransportUnavailableError("pending-tunnel-cleanup")
+        if require_identity:
+            if reg.boot_id is None or reg.host_start_ticks is None:
+                return False
+            if (absent := await known_stop_absence(self, reg)) is not None:
+                if absent:
+                    self._secrets.pop((reg.session_id, reg.launch_id), None)
+                return absent
         secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
         if secret_hex is not None and reg.host_start_ticks is not None and reg.boot_id is not None:
             from .mesh_profile import GeneratedForwardUnavailable
+            from .stop_forward_custody import capture_stop_forward, capture_stop_forward_births
 
+            caller_owned = require_identity and self._forward_factory is None
+            if caller_owned and sys.platform != "linux":
+                raise TransportUnavailableError("stop-forward-custody-unsupported")
             tunnel = None
             unavailable = False
             complete = False
             try:
-                tunnel = await self._open_forward(reg)
+                if caller_owned and forward_custody is not None:
+                    async def store_gated_births(guardian: int, native: int, directory: dict[str, object]) -> None:
+                        witness = capture_stop_forward_births(guardian, native, directory=directory)
+                        await forward_custody(witness)
+                        self._stop_forward_witnesses[reg.session_id] = witness
+
+                    tunnel = await self._open_forward(reg, caller_owned=True, before_exec=store_gated_births)
+                else:
+                    if forward_custody is not None:
+                        await forward_custody(None)
+                    tunnel = await self._open_forward(reg, caller_owned=True) if caller_owned else await self._open_forward(reg)
+                    if caller_owned:
+                        self._stop_forward_witnesses[reg.session_id] = capture_stop_forward(tunnel)
                 connect_host, connect_port = tunnel_dial(tunnel)
                 complete = await _terminate_via_protocol(
                     connect_host,
@@ -932,6 +941,7 @@ class DriverRemoteVenueTransport:
                     reg,
                     secret_hex,
                     timeout=self._terminate_timeout_s,
+                    before_dispatch=before_dispatch,
                 )
             except GeneratedForwardUnavailable:
                 unavailable = True
@@ -940,6 +950,7 @@ class DriverRemoteVenueTransport:
                     return False
                 unavailable = True
             finally:
+                self._stop_forward_witnesses.pop(reg.session_id, None)
                 closed = (
                     await self._close_or_retain(reg.session_id, tunnel)
                     if tunnel is not None else not self._unclosed_tunnels.get(reg.session_id)
@@ -947,7 +958,7 @@ class DriverRemoteVenueTransport:
             if complete:
                 self._secrets.pop((reg.session_id, reg.launch_id), None)
                 return closed
-            if unavailable:
+            if unavailable and not require_identity:
                 regs = await self.list_registrations(reg.session_id)
                 if select_registration(
                     regs,
@@ -959,6 +970,8 @@ class DriverRemoteVenueTransport:
                 return False
             return False
 
+        if require_identity:
+            return False
         regs = await self.list_registrations(reg.session_id)
         if select_registration(
             regs,

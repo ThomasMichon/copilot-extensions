@@ -698,12 +698,30 @@ def test_primary_and_additional_anchor_can_each_resume_while_other_is_active(
     # Order 1: stop primary A while additional B is active -> resuming A succeeds!
     tmp_db.update_session_status("anchor-primary", "stopped", now + 2)
     tmp_db.release_worktree_ownership(session_id="anchor-primary")
+    tmp_db.update_session_status("anchor-additional", "stopped", now + 2)
+    held_additional = tmp_db.retain_worktree_for_exact_end("anchor-additional")
+    with pytest.raises(PlacementAdmissionError) as pending:
+        restore_placement_ownership_for_resume(mgr, sess_a, now=now + 3)
+    assert pending.value.code == "worktree-retirement-pending"
+    assert pending.value.detail()["existing_session_id"] == "anchor-additional"
+    assert (tmp_db.get_session("anchor-primary") or {})["status"] == "stopped"
+    assert tmp_db.exact_end_worktree_held("anchor-additional")
+    tmp_db.withdraw_exact_end_worktree_hold("anchor-additional", held_additional)
     tmp_db.update_session_status("anchor-additional", "idle", now + 2)
     restore_placement_ownership_for_resume(mgr, sess_a, now=now + 3)
 
     # Order 2: stop additional B while primary A is active -> resuming B succeeds!
-    tmp_db.update_session_status("anchor-primary", "idle", now + 4)
+    tmp_db.update_session_status("anchor-primary", "stopped", now + 4)
     tmp_db.update_session_status("anchor-additional", "stopped", now + 4)
+    held_primary = tmp_db.retain_worktree_for_exact_end("anchor-primary")
+    with pytest.raises(PlacementAdmissionError) as pending:
+        restore_placement_ownership_for_resume(mgr, sess_b, now=now + 5)
+    assert pending.value.code == "worktree-retirement-pending"
+    assert pending.value.detail()["existing_session_id"] == "anchor-primary"
+    assert (tmp_db.get_session("anchor-additional") or {})["status"] == "stopped"
+    assert tmp_db.exact_end_worktree_held("anchor-primary")
+    tmp_db.withdraw_exact_end_worktree_hold("anchor-primary", held_primary)
+    tmp_db.update_session_status("anchor-primary", "idle", now + 4)
     restore_placement_ownership_for_resume(mgr, sess_b, now=now + 5)
 
     # Unrelated active holder at the same directory still blocks resuming A!
@@ -1137,11 +1155,11 @@ def test_v2_end_persists_shadow_deletion_before_removing_registry_and_reconciles
         real_delete = db.delete_session
         fail_once = {"hit": False}
 
-        def _flaky_delete(session_id: str, *, release_ownership: bool = False) -> None:
+        def _flaky_delete(session_id: str, **kwargs: Any) -> None:
             if session_id == sid and not fail_once["hit"]:
                 fail_once["hit"] = True
                 raise RuntimeError("injected shadow delete failure")
-            real_delete(session_id, release_ownership=release_ownership)
+            real_delete(session_id, **kwargs)
 
         monkeypatch.setattr(db, "delete_session", _flaky_delete)
         with pytest.raises(RuntimeError, match="injected shadow delete failure"):

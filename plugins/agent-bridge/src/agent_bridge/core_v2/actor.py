@@ -18,7 +18,9 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from .actor_lifecycle import _SessionActorLifecycleMixin
+from agent_bridge.committed_cleanup import run_held
+
+from .actor_lifecycle import _SessionActorLifecycleMixin, _UnsentPreparation
 from .actor_types import (
     DriverFactory as DriverFactory,
     SessionDriver as SessionDriver,
@@ -26,10 +28,10 @@ from .actor_types import (
     SessionState as SessionState,
     SessionStoppedError as SessionStoppedError,
     _QueuedPrompt,
-    close_driver_or_connected,
     invoke_driver_interrupt,
     invoke_driver_turn,
 )
+from .launch_input import launch_with_origin
 from .operations import (
     AsyncOperationCoordinator,
     OperationStatus,
@@ -37,11 +39,15 @@ from .operations import (
 from .reconciler import (
     ConnectedHost,
     ReconcileOutcome,
+    ReconcileResult,
     RegistrationReconciler,
     SessionHostTarget,
 )
+from .session_lineage import ensure_launch_custody, stop_interrupted_launch
 from .transports import (
     HostRegistration,
+    LaunchOriginUnconfirmed,
+    LaunchNotStarted,
     TransportUnavailableError,
     VenueTransport,
 )
@@ -98,18 +104,41 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._keyed_submits: set[asyncio.Task[Any]] = set()
         self._pending_stop_tasks: set[asyncio.Task[Any]] = set()
         self._in_flight_launch: asyncio.Future[None] | None = None
+        self._launch_snapshot_base: tuple[str | None, int] | None = None
         self._drain_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
+        self._reconnect_probe: asyncio.Task[ReconcileResult] | None = None
+        self._paused_reconnect_probe: asyncio.Task[ReconcileResult] | None = None
+        self._unclosed_reconnects: dict[int, tuple[ConnectedHost, SessionDriver | None]] = {}
+        self._reconnect_cleanup_lock = asyncio.Lock()
         self._ensure_lock = asyncio.Lock()
+        self._retired_launches_pending: dict[str, HostRegistration] = {}
         self._stop_lock = asyncio.Lock()
         self._stop_generation = 0
         self._active_stops = 0
+        self._pending_exact_stops = 0
         self._detach_generation = 0
         self._active_detaches = 0
         self._active_ensures = 0
         self._stop_settled_event = asyncio.Event()
         self._stop_settled_event.set()
         self._confirmed_stopped = False
+        self._preserve_end_ownership = False
+        self._end_retirement_held = False
+        self._verified_launch_birth: HostRegistration | None = None
+        self._remember_launch_birth: Callable[[HostRegistration], Awaitable[HostRegistration | None]] | None = None
+        self._remember_retired_birth: Callable[[HostRegistration], Awaitable[HostRegistration | None]] | None = None
+        self._record_launch_origin: Callable[[str], Awaitable[bool]] | None = None
+        self._discard_launch_origin: Callable[[str], Awaitable[bool]] | None = None
+        self._discard_retired_launch_origin: Callable[[str], Awaitable[bool]] | None = None
+        self._has_unpublished_launch_origin: Callable[[str], Awaitable[bool]] | None = None
+        self._on_passive_retry: Callable[[], None] | None = None
+        self._admission_gated_retry = False
+        self._passive_cleanup_active = False
+        self._end_retirement_released = asyncio.Event()
+        self._end_retirement_released.set()
+        self._end_local_teardown_receipt: tuple[str, str, str | None] | None = None
+        self._unsent_preparations: dict[tuple[str, str], _UnsentPreparation] = {}
         self._reattached_host = False
         self._last_reattach_absent = False
         self._closing = False
@@ -120,11 +149,15 @@ class SessionActor(_SessionActorLifecycleMixin):
 
     @property
     def is_stopping(self) -> bool:
-        return self._active_stops > 0 or self._active_detaches > 0
+        return self._stopping or self._pending_exact_stops > 0 or self._active_detaches > 0
 
     @property
     def is_starting(self) -> bool:
         return self._active_ensures > 0
+
+    @property
+    def awaiting_passive_retry(self) -> bool:
+        return self._admission_gated_retry and (self._state is SessionState.DISCONNECTED or self._passive_cleanup_active)
 
     async def wait_stop_settled(self) -> None:
         while self.is_stopping:
@@ -150,14 +183,34 @@ class SessionActor(_SessionActorLifecycleMixin):
             or bool(self._pending_admissions)
         )
 
+    def set_end_retirement_hold(self, held: bool) -> None:
+        was_held = self._end_retirement_held
+        self._end_retirement_held = held
+        if held:
+            self._end_retirement_released.clear()
+            self._admit_event.set()
+        else:
+            self._end_retirement_released.set()
+            if was_held:
+                self._ensure_drain_running()
+
+    async def pause_reconnect_for_end(self) -> None:
+        """Park the worker and settle any attach attempt before persisting a hold."""
+        self.set_end_retirement_hold(True)
+        if (probe := self._reconnect_probe) is not None and not probe.done():
+            self._paused_reconnect_probe = probe
+            probe.cancel()
+            await asyncio.gather(probe, return_exceptions=True)
+
     def snapshot(self) -> SessionSnapshot:
         """Return an immutable snapshot of current session state."""
         last_acked = self._driver.last_acked if self._driver is not None else self._last_acked
+        launch_id, last_acked = self._launch_snapshot_base or (self._launch_id, last_acked)
         return SessionSnapshot(
             session_id=self.session_id,
             venue_id=self._transport.venue_id,
             state=self._state,
-            launch_id=self._launch_id,
+            launch_id=launch_id,
             last_acked=last_acked,
             queued_prompts=len(self._queue),
             last_error=self._last_error,
@@ -174,18 +227,35 @@ class SessionActor(_SessionActorLifecycleMixin):
             last_acked=last_acked,
         )
 
-    def _bind_connected(self, connected: ConnectedHost, *, reattached: bool = False) -> None:
+    def _bind_connected(
+        self, connected: ConnectedHost, *, birth: HostRegistration | None = None,
+        reattached: bool = False, admission_gated: bool = False,
+    ) -> None:
+        self._preserve_end_ownership = False
         self._connected = connected
         self._registration = connected.registration
         self._launch_id = connected.registration.launch_id
         self._reattached_host = reattached
+        self._admission_gated_retry = admission_gated
         self._last_reattach_absent = False
         self._driver = self._driver_factory(connected)
         self._last_error = None
         self._state = SessionState.IDLE
+        if birth is not None:
+            self._verified_launch_birth = birth
         self._ensure_drain_running()
 
+    async def _retain_reconciled_birth(self, connected: ConnectedHost | None) -> HostRegistration | None:
+        if connected is None or self._remember_launch_birth is None:
+            return None
+        try:
+            return await self._remember_launch_birth(connected.registration)
+        except BaseException:
+            await run_held(lambda: self._close_reconnect_result(connected), "reattach-birth-custody")
+            raise
+
     async def _close_local_connection(self) -> None:
+        await self._close_retained_reconnects()
         driver = self._driver
         connected = self._connected
         self._reattached_host = False
@@ -208,7 +278,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 self._connected = None
 
     def _ensure_drain_running(self) -> None:
-        if self._closing or not self._queue or self._driver is None:
+        if self._queue_dispatch_blocked() or not self._queue or self._driver is None:
             return
         if self._drain_task is not None and not self._drain_task.done():
             return
@@ -244,10 +314,16 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._finish_admission(seq)
         return effective_seq
 
+    def _queue_dispatch_blocked(self) -> bool:
+        return (
+            self._closing or self._stopping or self._end_retirement_held
+            or self._state is SessionState.STOPPED
+        )
+
     async def _drain_loop(self) -> None:
-        while not self._closing and self._queue and self._driver is not None:
+        while not self._queue_dispatch_blocked() and self._queue and self._driver is not None:
             head_seq = self._queue[0].seq
-            while not self._closing and any(p < head_seq for p in self._pending_admissions):
+            while not self._queue_dispatch_blocked() and any(p < head_seq for p in self._pending_admissions):
                 self._admit_event.clear()
                 if not any(p < head_seq for p in self._pending_admissions):
                     break
@@ -255,7 +331,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 if not self._queue or self._driver is None:
                     return
                 head_seq = self._queue[0].seq
-            if self._closing or not self._queue or self._driver is None:
+            if self._queue_dispatch_blocked() or not self._queue or self._driver is None:
                 return
 
             item = self._queue.popleft()
@@ -300,11 +376,13 @@ class SessionActor(_SessionActorLifecycleMixin):
         if self._reconnect_task is task:
             self._reconnect_task = None
 
-    async def ensure(self, *, dedup_key: str | None = None, retry_failed: bool = False) -> SessionSnapshot:
+    async def ensure(
+        self, *, dedup_key: str | None = None, retry_failed: bool = False, background_drain: bool = False,
+    ) -> SessionSnapshot:
         """Ensure a live, connected SessionHost exists, rediscovering survivors first."""
         if self._closing:
             raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
-        if self._stopping or self._active_detaches > 0:
+        if self._stopping or self._active_detaches > 0 or self._end_retirement_held:
             raise SessionStoppedError(f"Session {self.session_id!r} is stopping")
         admitted_gen = self._stop_generation
         admitted_detach_gen = self._detach_generation
@@ -314,6 +392,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 admitted_gen=admitted_gen,
                 admitted_detach_gen=admitted_detach_gen,
                 allow_launch=True,
+                background_drain=background_drain,
             )
             return {
                 "session_id": snap.session_id,
@@ -351,6 +430,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                         admitted_gen=admitted_gen,
                         admitted_detach_gen=admitted_detach_gen,
                         allow_launch=False,
+                        background_drain=background_drain,
                     )
             return self.snapshot()
 
@@ -358,23 +438,27 @@ class SessionActor(_SessionActorLifecycleMixin):
             admitted_gen=admitted_gen,
             admitted_detach_gen=admitted_detach_gen,
             allow_launch=True,
+            background_drain=background_drain,
         )
         return self.snapshot()
 
-    async def try_reattach(self, *, passive: bool = True) -> SessionSnapshot | None:
+    async def try_reattach(self, *, passive: bool = True, background_retry: bool = True) -> SessionSnapshot | None:
         """Passively rediscover and attach an existing live Host without ever launching one."""
         admitted_gen = self._stop_generation
         admitted_detach_gen = self._detach_generation
-        async with self._ensure_lock:
-            self._last_reattach_absent = False
-            if (
-                self._closing
-                or self._stopping
-                or self._active_detaches > 0
+
+        def reattach_refused() -> bool:
+            return (
+                self._closing or self._stopping or self._end_retirement_held or self._active_detaches > 0
+                or self._passive_cleanup_active
                 or self._confirmed_stopped
                 or self._stop_generation != admitted_gen
                 or self._detach_generation != admitted_detach_gen
-            ):
+            )
+
+        async with ensure_launch_custody(self):
+            self._last_reattach_absent = False
+            if reattach_refused():
                 return None
             if self._connected is not None and self._state in (
                 SessionState.IDLE,
@@ -385,43 +469,38 @@ class SessionActor(_SessionActorLifecycleMixin):
                 self._reconnect_task is not None and not self._reconnect_task.done()
             )
             await self._cancel_reconnect_task()
-            if (
-                self._closing
-                or self._stopping
-                or self._active_detaches > 0
-                or self._confirmed_stopped
-                or self._stop_generation != admitted_gen
-                or self._detach_generation != admitted_detach_gen
-            ):
+            await self._close_retained_reconnects()
+            if reattach_refused():
                 return None
             if self._connected is not None and self._state in (
                 SessionState.IDLE,
                 SessionState.RUNNING,
             ):
                 return self.snapshot()
+            if self._admission_gated_retry and (self._connected is not None or self._driver is not None):
+                await self._close_local_connection()
+                if reattach_refused():
+                    return None
             reconcile = await self._reconciler.reconcile_once(
                 self._target(),
                 self._transport,
                 passive=passive,
             )
-            if (
-                self._closing
-                or self._stopping
-                or self._active_detaches > 0
-                or self._stop_generation != admitted_gen
-                or self._detach_generation != admitted_detach_gen
-            ):
+            birth = await self._retain_reconciled_birth(reconcile.connected)
+            if reattach_refused():
                 if reconcile.connected is not None:
-                    await reconcile.connected.close()
+                    await self._close_reconnect_result(reconcile.connected)
                 return None
             if (
                 reconcile.outcome is ReconcileOutcome.RECONNECTED
                 and reconcile.connected is not None
             ):
                 if self._connected is not None:
-                    await reconcile.connected.close()
+                    await self._close_reconnect_result(reconcile.connected)
                     return self.snapshot()
-                self._bind_connected(reconcile.connected, reattached=True)
+                self._bind_connected(
+                    reconcile.connected, birth=birth, reattached=True, admission_gated=not background_retry,
+                )
                 return self.snapshot()
             if reconcile.outcome is ReconcileOutcome.ABSENT:
                 self._last_reattach_absent = True
@@ -432,7 +511,8 @@ class SessionActor(_SessionActorLifecycleMixin):
                 was_reconnecting or reconcile.outcome is ReconcileOutcome.UNREACHABLE
             ) and self._state is not SessionState.STOPPED:
                 self._last_error = reconcile.reason or reconcile.outcome.value
-                self._reconnect_task = asyncio.create_task(self._reconnect_loop())
+                if background_retry:
+                    self._reconnect_task = asyncio.create_task(self._reconnect_loop())
             return None
 
     async def _ensure_impl(
@@ -441,6 +521,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         admitted_gen: int,
         admitted_detach_gen: int | None = None,
         allow_launch: bool,
+        background_drain: bool = False,
     ) -> SessionSnapshot:
         eff_detach_gen = self._detach_generation if admitted_detach_gen is None else admitted_detach_gen
         self._active_ensures += 1
@@ -449,6 +530,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 admitted_gen=admitted_gen,
                 eff_detach_gen=eff_detach_gen,
                 allow_launch=allow_launch,
+                background_drain=background_drain,
             )
         finally:
             self._active_ensures -= 1
@@ -459,12 +541,16 @@ class SessionActor(_SessionActorLifecycleMixin):
         admitted_gen: int,
         eff_detach_gen: int,
         allow_launch: bool,
+        background_drain: bool,
     ) -> SessionSnapshot:
-        async with self._ensure_lock:
+        async with ensure_launch_custody(self):
             if self._closing:
                 raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
+            if background_drain and self.awaiting_passive_retry:
+                raise TransportUnavailableError("session-awaiting-passive-reattach")
             if (
                 self._stopping
+                or self._end_retirement_held
                 or self._active_detaches > 0
                 or self._stop_generation != admitted_gen
                 or self._detach_generation != eff_detach_gen
@@ -476,9 +562,13 @@ class SessionActor(_SessionActorLifecycleMixin):
             self._confirmed_stopped = False
             self._last_reattach_absent = False
             await self._cancel_reconnect_task()
+            await self._close_retained_reconnects()
+            if background_drain and self.awaiting_passive_retry:
+                raise TransportUnavailableError("session-awaiting-passive-reattach")
             if (
                 self._closing
                 or self._stopping
+                or self._end_retirement_held
                 or self._active_detaches > 0
                 or self._stop_generation != admitted_gen
                 or self._detach_generation != eff_detach_gen
@@ -492,23 +582,17 @@ class SessionActor(_SessionActorLifecycleMixin):
                 self._transport,
                 passive=False,
             )
+            birth = await self._retain_reconciled_birth(reconcile.connected)
             destructive_stop = self._stopping or self._stop_generation != admitted_gen
             detached_mid_flight = self._active_detaches > 0 or self._detach_generation != eff_detach_gen
-            if self._closing or destructive_stop or detached_mid_flight:
+            if self._closing or self._end_retirement_held or destructive_stop or detached_mid_flight:
                 if reconcile.connected is not None:
-                    await reconcile.connected.close()
+                    await self._close_reconnect_result(reconcile.connected)
                 if destructive_stop and not self._closing and reconcile.registration is not None:
-                    try:
-                        stopped = await self._transport.stop_host(reconcile.registration)
-                    except TransportUnavailableError:
-                        stopped = False
-                    if not stopped:
-                        self._registration = reconcile.registration
-                        self._launch_id = reconcile.registration.launch_id
-                        self._confirmed_stopped = False
+                    await stop_interrupted_launch(self, reconcile.registration)
                 raise SessionStoppedError(f"Session {self.session_id!r} stopped during ensure")
             if reconcile.outcome is ReconcileOutcome.RECONNECTED and reconcile.connected is not None:
-                self._bind_connected(reconcile.connected, reattached=True)
+                self._bind_connected(reconcile.connected, birth=birth, reattached=True)
                 return self.snapshot()
             if reconcile.outcome is ReconcileOutcome.UNREACHABLE:
                 self._state = SessionState.DISCONNECTED
@@ -526,34 +610,41 @@ class SessionActor(_SessionActorLifecycleMixin):
                 return self.snapshot()
 
             new_launch_id = secrets.token_hex(16)
-            self._launch_id = new_launch_id
-            self._registration = None
-            self._last_acked = 0
+            previous_launch = self._launch_id, self._registration, self._last_acked
+            # A concurrent detach can publish a snapshot while the exec outcome is still being settled.
+            self._launch_snapshot_base = self._launch_id, self._last_acked
             launch_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             self._in_flight_launch = launch_done
             try:
-                reg = await self._transport.launch(
-                    session_id=self.session_id,
-                    launch_id=new_launch_id,
-                    secret_hex=self._secret_hex,
-                )
+                reg = await launch_with_origin(self, new_launch_id, admitted_gen, eff_detach_gen)
+            except LaunchNotStarted as exc:
+                if self._launch_id != new_launch_id:
+                    raise
+                cleared, interrupted = True, False
+                if self._record_launch_origin is not None:
+                    discard = self._discard_launch_origin
+                    if discard is None:
+                        raise LaunchOriginUnconfirmed("launch-origin-unconfirmed") from exc
+                    result, interrupted = await run_held(lambda: discard(new_launch_id), "undispatched-launch")
+                    cleared = result is True
+                if cleared:
+                    self._launch_id, self._registration, self._last_acked = previous_launch
+                if interrupted:
+                    raise asyncio.CancelledError
+                if not cleared:
+                    raise LaunchOriginUnconfirmed("launch-origin-unconfirmed") from exc
+                raise
             finally:
                 if self._in_flight_launch is launch_done:
                     self._in_flight_launch = None
+                    self._launch_snapshot_base = None
                 if not launch_done.done():
                     launch_done.set_result(None)
             destructive_stop = self._stopping or self._stop_generation != admitted_gen
             detached_mid_flight = self._active_detaches > 0 or self._detach_generation != eff_detach_gen
-            if self._closing or destructive_stop or detached_mid_flight:
+            if self._closing or self._end_retirement_held or destructive_stop or detached_mid_flight:
                 if destructive_stop and not self._closing:
-                    try:
-                        stopped = await self._transport.stop_host(reg)
-                    except TransportUnavailableError:
-                        stopped = False
-                    if not stopped:
-                        self._registration = reg
-                        self._launch_id = reg.launch_id
-                        self._confirmed_stopped = False
+                    await stop_interrupted_launch(self, reg)
                 else:
                     self._registration = reg
                     self._launch_id = reg.launch_id
@@ -565,20 +656,14 @@ class SessionActor(_SessionActorLifecycleMixin):
                 self._transport,
                 passive=False,
             )
+            birth = await self._retain_reconciled_birth(attached.connected)
             destructive_stop = self._stopping or self._stop_generation != admitted_gen
             detached_mid_flight = self._active_detaches > 0 or self._detach_generation != eff_detach_gen
-            if self._closing or destructive_stop or detached_mid_flight:
+            if self._closing or self._end_retirement_held or destructive_stop or detached_mid_flight:
                 if attached.connected is not None:
-                    await attached.connected.close()
+                    await self._close_reconnect_result(attached.connected)
                 if destructive_stop and not self._closing:
-                    try:
-                        stopped = await self._transport.stop_host(reg)
-                    except TransportUnavailableError:
-                        stopped = False
-                    if not stopped:
-                        self._registration = reg
-                        self._launch_id = reg.launch_id
-                        self._confirmed_stopped = False
+                    await stop_interrupted_launch(self, reg)
                 raise SessionStoppedError(f"Session {self.session_id!r} stopped during attach")
             if attached.outcome is not ReconcileOutcome.RECONNECTED or attached.connected is None:
                 reason = attached.reason or attached.outcome.value
@@ -587,7 +672,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 if attached.outcome is ReconcileOutcome.UNREACHABLE:
                     await self.on_disconnect(reason)
                 raise TransportUnavailableError(f"Launched SessionHost could not be attached: {reason}")
-            self._bind_connected(attached.connected, reattached=False)
+            self._bind_connected(attached.connected, birth=birth, reattached=False)
             return self.snapshot()
 
     async def submit(
@@ -598,13 +683,14 @@ class SessionActor(_SessionActorLifecycleMixin):
         retry_failed: bool = False,
         cancelled_check: Callable[[], bool] | None = None,
         on_dispatch: Callable[[], None] | None = None,
+        dispatch_gate: asyncio.Lock | None = None,
     ) -> dict[str, Any]:
         """Submit a prompt to the session's FIFO queue, deduplicating matching keys."""
         if self._closing:
             raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
         if not prompt or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
-        if self._stopping or self._state is SessionState.STOPPED:
+        if self._stopping or self._end_retirement_held or self._state is SessionState.STOPPED:
             raise SessionStoppedError(f"Session {self.session_id!r} is stopped")
         admitted_gen = self._stop_generation
         seq = self._next_submit_seq
@@ -618,6 +704,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             if (
                 self._closing
                 or self._stopping
+                or self._end_retirement_held
                 or self._state is SessionState.STOPPED
                 or self._stop_generation != admitted_gen
             ):
@@ -648,7 +735,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             fut: asyncio.Future[dict[str, Any]] = loop.create_future()
             effective_seq = self._claim_key_admission_seq(seq, dedup_key)
             self._insert_queued(
-                _QueuedPrompt(effective_seq, prompt, dedup_key, fut, cancelled_check, on_dispatch)
+                _QueuedPrompt(effective_seq, prompt, dedup_key, fut, cancelled_check, on_dispatch, dispatch_gate)
             )
             self._ensure_drain_running()
             return await fut
@@ -699,22 +786,28 @@ class SessionActor(_SessionActorLifecycleMixin):
         if driver is not None and (self._state is SessionState.RUNNING or force):
             await invoke_driver_interrupt(driver, force=force)
 
-    async def on_child_exit(self, exit_code: int) -> None:
-        """Handle a reported Host child exit by closing the dead driver and transitioning STOPPED."""
-        if self._closing:
-            return
+    async def on_child_exit(self, exit_code: int, *, source: ConnectedHost | None = None) -> bool:
+        """Close the exited attachment; report whether the stopped state may be published."""
         async with self._stop_lock:
+            if self._closing or (source is not None and self._connected is not source):
+                return False
             await self._cancel_reconnect_task()
+            if self._closing or (source is not None and self._connected is not source):
+                return False
+            launch, attachment = self._launch_id, self._connected
             self._last_error = f"child-exited:{exit_code}"
-            self._state = SessionState.STOPPED
-            self._confirmed_stopped = True
-            self._fail_queued(
-                SessionStoppedError(
-                    f"Session {self.session_id!r} child exited (code={exit_code})"
-                )
-            )
+            publish_stopped = not self._end_retirement_held
+            if publish_stopped:
+                self._state = SessionState.STOPPED
+                self._confirmed_stopped = True
+                self._fail_queued(SessionStoppedError(f"Session {self.session_id!r} child exited (code={exit_code})"))
             with contextlib.suppress(Exception):
                 await self._close_local_connection()
+            return (
+                publish_stopped and not self._closing and not self._end_retirement_held
+                and self._state is SessionState.STOPPED and self._launch_id == launch
+                and (self._connected is None or self._connected is attachment)
+            )
 
     async def on_disconnect(self, reason: str | None = None) -> None:
         """Handle transport/SSH loss without stopping the remote SessionHost.
@@ -722,10 +815,19 @@ class SessionActor(_SessionActorLifecycleMixin):
         Closes the broken local tunnel, transitions to ``DISCONNECTED``, and
         starts a single coalesced background ``RegistrationReconciler`` loop.
         """
-        if self._closing or self._stopping or self._state is SessionState.STOPPED:
+        if self._closing or self._stopping or self._state is SessionState.STOPPED or self._passive_cleanup_active:
             return
         self._last_error = reason
         self._state = SessionState.DISCONNECTED
+        if self._admission_gated_retry:
+            self._passive_cleanup_active = True
+            try:
+                await self._close_local_connection()
+            finally:
+                self._passive_cleanup_active = False
+                if self._on_passive_retry is not None and self._state is SessionState.DISCONNECTED:
+                    self._on_passive_retry()
+            return
         await self._close_local_connection()
         if self._reconnect_task is None or self._reconnect_task.done():
             self._reconnect_task = asyncio.create_task(self._reconnect_loop())
@@ -738,54 +840,131 @@ class SessionActor(_SessionActorLifecycleMixin):
             or self._stop_generation != gen
         )
 
+    async def _close_reconnect_result(
+        self, connected: ConnectedHost, driver: SessionDriver | None = None,
+    ) -> None:
+        key = id(connected)
+        self._unclosed_reconnects.setdefault(key, (connected, driver))
+        async with self._reconnect_cleanup_lock:
+            await self._finish_reconnect_close(key)
+
+    async def _close_retained_reconnects(self) -> None:
+        async with self._reconnect_cleanup_lock:
+            while self._unclosed_reconnects:
+                await self._finish_reconnect_close(next(iter(self._unclosed_reconnects)))
+
+    async def _finish_reconnect_close(self, key: int) -> None:
+        retained = self._unclosed_reconnects.get(key)
+        if retained is None:
+            return
+        connected, driver = retained
+        if callable(close := getattr(driver, "close", None)):
+            await close()
+        self._unclosed_reconnects[key] = (connected, None)
+        await connected.close()
+        self._unclosed_reconnects.pop(key, None)
+
     async def _reconnect_loop(self) -> None:
         gen = self._stop_generation
         backoff = self._reconnect_initial_backoff_s
         while not self._reconnect_aborted(gen):
-            result = await self._reconciler.wait_and_reconnect(
-                self._target(),
-                self._transport,
-                initial_backoff_s=backoff,
-                max_backoff_s=self._reconnect_max_backoff_s,
-                passive=True,
-                sleep_fn=self._sleep_fn,
+            if self._end_retirement_held:
+                await self._end_retirement_released.wait()
+                continue
+            if self._unclosed_reconnects:
+                try:
+                    await self._close_retained_reconnects()
+                except Exception:
+                    await self._sleep_fn(backoff)
+                    backoff = min(backoff * 2.0, self._reconnect_max_backoff_s)
+                    continue
+                continue
+            probe = self._reconnect_probe = asyncio.create_task(
+                self._reconciler.wait_and_reconnect(
+                    self._target(),
+                    self._transport,
+                    initial_backoff_s=backoff,
+                    max_backoff_s=self._reconnect_max_backoff_s,
+                    passive=True,
+                    sleep_fn=self._sleep_fn,
+                )
             )
+            try:
+                result, = await asyncio.gather(probe, return_exceptions=True)
+            except asyncio.CancelledError:
+                if probe.done() and not probe.cancelled() and probe.exception() is None:
+                    if (orphan := probe.result().connected) is not None:
+                        await run_held(lambda: self._close_reconnect_result(orphan), "reconnect-custody")
+                raise
+            finally:
+                self._reconnect_probe = None
+                paused = self._paused_reconnect_probe is probe
+                if paused:
+                    self._paused_reconnect_probe = None
+            if isinstance(result, BaseException):
+                if paused and isinstance(result, asyncio.CancelledError):
+                    continue
+                raise result
             if self._reconnect_aborted(gen):
                 if result.connected is not None:
-                    await result.connected.close()
+                    await self._close_reconnect_result(result.connected)
                 return
+            if self._end_retirement_held:
+                if result.connected is not None:
+                    await self._close_reconnect_result(result.connected)
+                continue
             if result.outcome is ReconcileOutcome.RECONNECTED and result.connected is not None:
+                connected = result.connected
                 if self._connected is not None:
-                    await result.connected.close()
+                    await self._close_reconnect_result(connected)
                     return
                 self._reattached_host = True
-                driver = self._driver_factory(result.connected)
-                connect_fn = getattr(driver, "connect", None)
-                if callable(connect_fn):
-                    try:
+                driver: SessionDriver | None = None
+                try:
+                    driver = self._driver_factory(connected)
+                    connect_fn = getattr(driver, "connect", None)
+                    if callable(connect_fn):
                         if "adopt" in inspect.signature(connect_fn).parameters:
                             await connect_fn(adopt=True)
                         else:
                             await connect_fn()
-                    except Exception as exc:
-                        self._reattached_host = False
-                        self._last_error = f"adopt-failed:{exc}"
-                        await close_driver_or_connected(driver, result.connected)
-                        backoff = min(backoff * 2.0, self._reconnect_max_backoff_s)
-                        await self._sleep_fn(backoff)
-                        continue
-                if self._reconnect_aborted(gen) or self._connected is not None:
+                    birth = (
+                        await self._remember_launch_birth(connected.registration)
+                        if self._remember_launch_birth is not None else None
+                    )
+                    if getattr(driver, "transport_lost", False) is True:
+                        raise TransportUnavailableError("acp-transport-lost-during-reconnect")
+                    if type(getattr(driver, "child_exit_code", None)) is int:
+                        raise TransportUnavailableError("child-exited-during-reconnect")
+                except asyncio.CancelledError:
+                    self._reattached_host = False
+                    await run_held(lambda: self._close_reconnect_result(connected, driver), "reconnect-adoption")
+                    raise
+                except Exception as exc:
+                    self._reattached_host = False
+                    self._last_error = f"adopt-failed:{exc}"
+                    with contextlib.suppress(Exception):
+                        await self._close_reconnect_result(connected, driver)
+                    backoff = min(backoff * 2.0, self._reconnect_max_backoff_s)
+                    await self._sleep_fn(backoff)
+                    continue
+                held = self._end_retirement_held
+                if held or self._reconnect_aborted(gen) or self._connected is not None:
                     if self._connected is None:
                         self._reattached_host = False
-                    await close_driver_or_connected(driver, result.connected)
+                    await self._close_reconnect_result(connected, driver)
+                    if held and self._connected is None:
+                        continue
                     return
-                self._connected = result.connected
-                self._registration = result.connected.registration
-                self._launch_id = result.connected.registration.launch_id
+                self._connected = connected
+                self._registration = connected.registration
+                self._launch_id = connected.registration.launch_id
                 self._driver = driver
                 self._last_error = None
                 self._confirmed_stopped = False
                 self._state = SessionState.IDLE
+                if birth is not None:
+                    self._verified_launch_birth = birth
                 self._ensure_drain_running()
                 if self._on_reconnected is not None:
                     with contextlib.suppress(Exception):

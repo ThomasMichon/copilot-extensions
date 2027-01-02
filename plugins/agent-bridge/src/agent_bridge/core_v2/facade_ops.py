@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import sqlite3
 import time
 from typing import TYPE_CHECKING, Any, cast
 
@@ -14,14 +15,26 @@ from .legacy_inflight import in_flight_legacy_session_ids, refresh_legacy_drain_
 from .session_view import deserialize_spawn_target
 
 if TYPE_CHECKING:
+    from agent_bridge.db_end_retirement import EndRecoveryWriteGuard
+
     from .facade import CoreV2SessionFacade
 
 log = logging.getLogger("agent-bridge.core-v2.facade")
 _monotonic = time.monotonic
 
 
+def session_for_status(manager: Any, session_id: str) -> Any:
+    from .facade import CoreV2SessionFacade
+
+    if isinstance(manager, CoreV2SessionFacade):
+        return manager.get_session(session_id, restore_dormant_progress=True)
+    return manager.get_session(session_id)
+
+
 class _FacadeOpsMixin:
     """ACP event reduction, background/adopted busy checks, and interactive/resync/handoff ops."""
+
+    _exact_end_recovery_guard: EndRecoveryWriteGuard | None = None
 
     def _detach_meta_patches(self) -> dict[str, dict[str, Any]]:
         """Atomically detach a deep copy of pending metadata patches on the owner loop."""
@@ -181,21 +194,6 @@ class _FacadeOpsMixin:
                     )
 
         facade._schedule_meta_flush()
-
-    def _restore_progress_from_events(self, session_id: str) -> None:
-        """Rebuild in-memory progress projection from durable metadata and EventLog."""
-        facade = cast("CoreV2SessionFacade", self)
-        prog = facade._progress.setdefault(session_id, {})
-        rec = facade._registry.get(session_id)
-        if rec is not None and isinstance(rec.metadata.get("progress"), dict):
-            prog.update(rec.metadata["progress"])
-        for ev in facade._event_log_for(session_id).get_events(0):
-            if ev.event == "agent_message" and ev.data.get("history_replay") is not True:
-                from agent_bridge.session_manager import _parse_progress_markers
-
-                markers = _parse_progress_markers(str(ev.data.get("text", "")))
-                if markers:
-                    prog.update(markers)
 
     @staticmethod
     def _active_background_tasks(actor: SessionActor | None) -> list[str]:
@@ -457,7 +455,7 @@ class _FacadeOpsMixin:
         facade._handoffs_in_progress.add(sid)
         try:
             async with facade._turn_lock_for(sid):
-                fresh = facade._require_record(sid)
+                fresh = facade._require_handoff_predecessor(sid)
                 meta = dict(fresh.metadata)
                 target = deserialize_spawn_target(meta.get("target"), fresh.cwd)
                 from agent_bridge.session_manager import _workspace_key
@@ -507,12 +505,7 @@ class _FacadeOpsMixin:
             )
             succ_id = str(successor.session_id)
             facade._registry.merge_metadata(sid, {"successor_session_id": succ_id})
-            db = facade._legacy_db()
-            if db is not None and callable(getattr(db, "link_succession", None)):
-                facade._ensure_db_session_row(db, facade._registry.get(sid), sid)
-                facade._ensure_db_session_row(db, facade._registry.get(succ_id), succ_id)
-                with contextlib.suppress(Exception):
-                    db.link_succession(sid, succ_id, time.time())
+            facade._link_retirement_safe_succession(sid, succ_id)
             handoff_data = {
                 "predecessor_session_id": sid,
                 "predecessor_id": sid,
@@ -547,119 +540,26 @@ class _FacadeOpsMixin:
         remote_recovery_timeout: float = 60.0,
         claim_hosts: bool = True,
         recover_cold: bool = True,
+        recover_exact_ends: bool = False,
+        exact_end_write_guard: EndRecoveryWriteGuard | None = None,
     ) -> int:
         """Passively rediscover/reattach persisted ``core_v2`` sessions plus legacy hosts."""
         facade = cast("CoreV2SessionFacade", self)
+        if exact_end_write_guard is not None:
+            facade._exact_end_recovery_guard = exact_end_write_guard
         if recover_cold and claim_hosts:
             from agent_bridge.placement_locality import reconcile_interrupted_v2_reservations
 
             reconcile_interrupted_v2_reservations(facade)
         budget = max(0.0, float(remote_recovery_timeout))
         deadline = _monotonic() + budget
-        eligible = []
-        for record in facade._registry.list_all():
-            sid = record.session_id
-            facade._restore_progress_from_events(sid)
-            for unknown_turn in facade._registry.list_turns_by_status(sid, "dispatched"):
-                facade._registry.update_turn_status(
-                    sid, int(unknown_turn["turn_index"]), "unknown_interrupted"
-                )
-                facade._event_log_for(sid).append(
-                    "turn_recovery_unknown",
-                    {
-                        "turn_index": int(unknown_turn["turn_index"]),
-                        "dedup_key": unknown_turn.get("dedup_key"),
-                    },
-                )
-            if record.state is SessionState.STOPPED and not record.background_recovery_enabled:
-                continue
-            eligible.append(record)
-            facade._reattach_pending.add(sid)
+        from .end_startup import reattach_startup_v2
 
-        async def _reattach_one(record: Any) -> bool:
-            sid = record.session_id
-            try:
-                remaining = deadline - _monotonic()
-                if remaining <= 0.0:
-                    return False
-                from agent_bridge.placement_resume import v2_resume_placement_guard
-
-                actor = await facade._ensure_actor_for_record(record)
-                stop_seq = facade._stop_seqs().get(sid, 0)
-                guard = (
-                    v2_resume_placement_guard(facade, record, actor=actor)
-                    if claim_hosts
-                    else contextlib.nullcontext()
-                )
-                with guard:
-                    snap = await asyncio.wait_for(
-                        actor.try_reattach(passive=True),
-                        timeout=remaining,
-                    )
-                    if snap is None:
-                        if (
-                            actor.last_reattach_absent
-                            and actor.snapshot().state is SessionState.STOPPED
-                            and facade._engine.get_actor(sid) is actor
-                            and facade._stop_seqs().get(sid, 0) == stop_seq
-                            and not facade._is_stopping(sid, actor=actor)
-                        ):
-                            facade._event_log_for(sid).append("host_child_retired", {"reason": "host_absent"})
-                            facade._reattach_pending.discard(sid)
-                            facade._adopted_hosts.discard(sid)
-                        raise RuntimeError("v2 reattach not attached")
-                    from .adopted_reconcile import complete_reattached_host_adoption
-
-                    reattached_driver = actor.driver
-                    acp_sid, _adopted_ok = await complete_reattached_host_adoption(
-                        facade,
-                        sid,
-                        actor,
-                        record.acp_session_id,
-                        timeout=deadline - _monotonic(),
-                        expected_stop_seq=stop_seq,
-                    )
-                    if (
-                        facade._engine.get_actor(sid) is not actor
-                        or actor.driver is not reattached_driver
-                        or facade._stop_seqs().get(sid, 0) != stop_seq
-                        or facade._is_stopping(sid, actor=actor)
-                    ):
-                        return False
-                    facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
-                facade._reconcile_pending_receipt_turns(sid)
-                facade._schedule_pending_drain(sid)
-                facade._schedule_managed_message_drain(sid)
-                return True
-            except Exception as exc:
-                log.debug("v2 reattach failed for %s: %s", sid, exc)
-                return False
-
-        reattached = 0
-        eligible_states = {rec.session_id: rec.state for rec in eligible}
-        if budget > 0.0 and eligible:
-            outcomes = await asyncio.gather(
-                *(_reattach_one(rec) for rec in eligible),
-                return_exceptions=True,
-            )
-            from .adopted_reconcile import record_v2_reattach_outcomes
-
-            record_v2_reattach_outcomes(
-                facade,
-                eligible_states,
-                [(rec.session_id, item is True) for rec, item in zip(eligible, outcomes, strict=True)],
-            )
-            reattached += sum(1 for item in outcomes if item is True)
-            if reattached > 0:
-                remaining_budget = max(0.0, deadline - _monotonic())
-                if remaining_budget > 0.0:
-                    from .adopted_reconcile import inspect_adopted_hosts_due
-
-                    for settled_sid in await inspect_adopted_hosts_due(
-                        facade, budget_seconds=remaining_budget,
-                    ):
-                        facade._schedule_pending_drain(settled_sid)
-                        facade._schedule_managed_message_drain(settled_sid)
+        reattached = await reattach_startup_v2(
+            facade, remaining=lambda: deadline - _monotonic(), claim_hosts=claim_hosts,
+            recover_exact_ends=recover_cold or recover_exact_ends,
+            exact_end_write_guard=exact_end_write_guard,
+        )
 
         legacy_reattach = getattr(facade._legacy, "reattach_session_hosts", None)
         if callable(legacy_reattach):
@@ -746,17 +646,26 @@ class _FacadeOpsMixin:
         exclude_session_id: str | None = None,
     ) -> dict[str, Any]:
         """Open the reversible drain gate across v2 and legacy without closing stores."""
+        from agent_bridge.session_drain_gate import drain_gate_changed
+
         facade = cast("CoreV2SessionFacade", self)
+        if refusal := facade._graceful_retirement_refusal():
+            return refusal
         v2_error: BaseException | None = None
         legacy_result: dict[str, Any] = {"drained": True}
         legacy_error: BaseException | None = None
         cancel_mode = bool(getattr(facade._legacy, "_cancel_turns_on_redeploy", False))
         deadline = time.monotonic() + max(0.0, float(timeout))
 
-        set_draining = getattr(facade._legacy, "set_draining", None)
-        if callable(set_draining):
-            with contextlib.suppress(Exception):
-                set_draining(True, reason=reason, source=source)
+        prior = facade._legacy.drain_gate_revision
+        try:
+            facade._legacy.set_draining(True, reason=reason, source=source)
+        except RuntimeError:
+            return drain_gate_changed()
+        expected_gate = facade._legacy.drain_gate_revision
+        if not facade._legacy.ordinary_drain_gate_matches(expected_gate):
+            return drain_gate_changed()
+        owned_gate = expected_gate if expected_gate != prior else None
 
         v2_preserved: list[str] = []
         if cancel_mode:
@@ -772,6 +681,8 @@ class _FacadeOpsMixin:
                         or bool(getattr(client, "adopted_hosted_turn", False))
                         or actor.reattached_host
                     )
+                    if not facade._legacy.ordinary_drain_gate_matches(expected_gate):
+                        return drain_gate_changed()
                     try:
                         await actor.interrupt(force=force_adopted)
                     except Exception as exc:
@@ -787,6 +698,7 @@ class _FacadeOpsMixin:
             legacy_result, legacy_error = await refresh_legacy_drain_result(
                 legacy_drain, legacy_result, remaining_timeout=timeout,
                 poll=poll, force=force, reason=reason, source=source, exclude_session_id=exclude_session_id,
+                gate_revision=expected_gate,
             )
 
         sleep_step = max(0.01, min(float(poll), 0.25))
@@ -802,6 +714,7 @@ class _FacadeOpsMixin:
             legacy_result, refresh_err = await refresh_legacy_drain_result(
                 legacy_drain, legacy_result, remaining_timeout=deadline - time.monotonic(),
                 poll=poll, force=force, reason=reason, source=source, exclude_session_id=exclude_session_id,
+                gate_revision=expected_gate,
             )
             legacy_error = refresh_err if refresh_err is not None else legacy_error
         v2_still_busy = await facade._v2_running_session_ids_async(exclude_session_id=exclude_session_id) if cancel_mode else []
@@ -823,6 +736,12 @@ class _FacadeOpsMixin:
             raise legacy_error
         if v2_error is not None:
             raise v2_error
+        if refusal := facade._graceful_retirement_refusal():
+            if owned_gate is not None and facade._legacy.ordinary_drain_gate_matches(owned_gate):
+                facade.set_draining(False, source="exact-end-retirement-refusal")
+            return refusal
+        if not facade._legacy.ordinary_drain_gate_matches(expected_gate):
+            return drain_gate_changed()
         return legacy_result
 
     def has_v2_sessions(self) -> bool:
@@ -949,6 +868,8 @@ class _FacadeOpsMixin:
         facade._closed = True
         errors: list[BaseException] = []
         from agent_bridge.queued_resume import cancel_all_queued_resumes
+        from .end_retirement import registry_nowait
+        from .end_startup import drain_startup_end_workers
 
         await cancel_all_queued_resumes(facade._legacy)
         for drain_task in list(facade._drain_tasks):
@@ -963,12 +884,19 @@ class _FacadeOpsMixin:
         if facade._turn_tasks:
             await asyncio.gather(*facade._turn_tasks.values(), return_exceptions=True)
             facade._turn_tasks.clear()
+        await drain_startup_end_workers(facade)
         flush_task = facade._meta_flush_task
         if flush_task is not None and not flush_task.done():
             flush_task.cancel()
             await asyncio.gather(flush_task, return_exceptions=True)
         facade._meta_flush_task = None
-        facade._flush_meta_patches_sync()
+        batch = facade._detach_meta_patches()
+        if batch:
+            def flush_projection() -> None:
+                with contextlib.suppress(sqlite3.Error), registry_nowait(facade._registry):
+                    facade._write_meta_batch_sync(batch)
+
+            await asyncio.to_thread(flush_projection)
         try:
             await facade._engine.shutdown()
         except Exception as exc:

@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Iterator
+import time
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from .actor import SessionActor, SessionState
+from .actor_types import SessionSnapshot
+from .session_lineage import last_launch, require_resolved_launch_origin
 
 if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
+    from .session_view import CoreV2SessionRecord, CoreV2SessionView
 
 log = logging.getLogger("agent-bridge.core-v2.resume")
 
@@ -103,12 +107,295 @@ class _FacadeResumeMixin:
         if store is not None:
             with contextlib.suppress(Exception):
                 existing = store.get(scope=f"session:{session_id}", dedup_key=dedup_key)
-                if existing is not None and getattr(existing, "kind", None) == "stop":
+                if getattr(existing, "kind", None) in ("stop", "end-stop"):
                     return True
         return False
 
     @contextlib.contextmanager
+    def _exact_end_fence_scope(self, session_id: str) -> Iterator[None]:
+        from .end_retirement import wake_released_end_drains
+
+        facade = cast("CoreV2SessionFacade", self)
+        counts: dict[str, int] = facade.__dict__.setdefault("_exact_end_fence_counts", {})
+        counts[session_id] = counts.get(session_id, 0) + 1
+        try:
+            yield
+        finally:
+            rem = counts.get(session_id, 1) - 1
+            if rem <= 0:
+                counts.pop(session_id, None)
+                wake_released_end_drains(facade, session_id)
+            else:
+                counts[session_id] = rem
+
+    @contextlib.asynccontextmanager
+    async def _end_turn_scope(self, sid: str) -> AsyncIterator[None]:
+        facade = cast("CoreV2SessionFacade", self)
+        with facade._exact_end_fence_scope(sid):
+            async with facade._turn_lock_for(sid):
+                yield
+
+    @staticmethod
+    def _auto_retire_key(record: CoreV2SessionRecord, lineage: str | None) -> str:
+        return f"idle-retire:{record.created_at.hex()}:{lineage or '-'}"
+
+    def _can_idle_reap_v2(
+        self, sid: str, *, zero_turn: bool, rec: CoreV2SessionRecord | None,
+        after_stop: bool, now: float, ttl: float,
+    ) -> bool:
+        from agent_bridge.session_monitoring import session_host_reaping_tripped
+
+        facade = cast("CoreV2SessionFacade", self)
+        if zero_turn and session_host_reaping_tripped():
+            return False
+        rec = rec if rec is not None else facade._registry.get(sid)
+        if rec is None or facade._closed or facade._is_draining():
+            return False
+        sub = facade._peek_subscriber_state(sid)
+        updated = max(rec.updated_at, sub.last_activity_at if sub else 0.0)
+        actor = facade._engine.get_actor(sid)
+        return not (
+            (not after_stop and rec.state is not SessionState.IDLE)
+            or rec.exact_end_phase == "unqualified"
+            or not rec.venue_id.startswith("local")
+            or (rec.turn_count <= 0 or not rec.acp_session_id) != zero_turn
+            or (not after_stop and now - updated < ttl)
+            or (after_stop and sub is not None and now - sub.last_activity_at < ttl)
+            or (sub is not None and sub.subscriber_count > 0)
+            or facade._has_active_turn_task(sid)
+            or facade._registry.count_pending_prompts(sid) > 0
+            or facade._oldest_legacy_managed_created_at(sid) is not None
+            or facade._registry.peek_next_admitted_turn(sid) is not None
+            or bool(facade._registry.list_pending_receipt_turns(sid))
+            or sid in facade._adopted_hosts
+            or (not after_stop and sid in facade._reattach_pending)
+            or bool(facade._active_async_busy_items(sid, actor, include_in_flight=True))
+        )
+
+    async def _idle_retirement_key(self, record: CoreV2SessionRecord) -> str | None:
+        facade = cast("CoreV2SessionFacade", self)
+        coordinator = facade._engine._coordinator
+        sid = record.session_id
+        lineage = await coordinator._run_store(last_launch, facade._registry, sid)
+        if record.launch_id is None or lineage != record.launch_id:
+            return None
+        return self._auto_retire_key(record, lineage)
+
+    async def _recoverable_idle_retirements(self, records: list[CoreV2SessionRecord]) -> dict[str, str]:
+        from .session_lineage import last_launches
+
+        if not records:
+            return {}
+        facade = cast("CoreV2SessionFacade", self)
+        coordinator = facade._engine._coordinator
+        lineage = await coordinator._run_store(last_launches, facade._registry, [rec.session_id for rec in records])
+        keys = {rec.session_id: self._auto_retire_key(rec, lineage.get(rec.session_id)) for rec in records}
+        recoverable = await coordinator._run_store(
+            coordinator._store.recoverable_end_keys, {f"session:{sid}": key for sid, key in keys.items()},
+        )
+        return {sid: keys[sid] for scope in recoverable if (sid := scope.removeprefix("session:")) in keys}
+
+    def _idle_end_backoffs(self) -> dict[str, tuple[str, float, int]]:
+        return cast(
+            "dict[str, tuple[str, float, int]]", self.__dict__.setdefault("_idle_end_backoff_map", {}),
+        )
+
+    async def _sweep_zero_turn_retirement(
+        self, record: CoreV2SessionRecord, attempted_key: str | None, *, now: float, ttl: float,
+    ) -> bool:
+        from agent_bridge.session_manager import SessionBusyError
+
+        facade = cast("CoreV2SessionFacade", self)
+        sid = record.session_id
+        if facade._turn_lock_for(sid).locked():
+            return False
+        backoffs = self._idle_end_backoffs()
+        candidate = attempted_key or self._auto_retire_key(record, record.launch_id)
+        prior = backoffs.get(sid)
+        if prior is not None and prior[0] == candidate and now < prior[1]:
+            return False
+
+        def cannot_admit() -> bool:
+            current = facade._registry.get(sid)
+            return (
+                current is None or current.created_at != record.created_at or current.launch_id != record.launch_id
+                or not self._can_idle_reap_v2(
+                    sid, zero_turn=True, rec=current, after_stop=attempted_key is not None, now=now, ttl=ttl,
+                )
+            )
+
+        try:
+            key = attempted_key or await self._idle_retirement_key(record)
+            if key is None:
+                return False
+            await facade.end_session_if_idle(
+                sid, dedup_key=key, extra_busy_check=cannot_admit,
+                _after_stop_busy_check=lambda: not self._can_idle_reap_v2(
+                    sid, zero_turn=True, rec=None, after_stop=True, now=now, ttl=ttl,
+                ),
+            )
+        except (SessionBusyError, ValueError):
+            return False
+        except Exception as exc:
+            failures = min(prior[2] + 1, 7) if prior is not None and prior[0] == candidate else 1
+            backoffs[sid] = (candidate, now + min(5 * 2 ** (failures - 1), 300), failures)
+            if failures == 1:
+                log.warning("Idle end deferred for %s: %s", sid, exc)
+            return False
+        backoffs.pop(sid, None)
+        return True
+
+    async def _internal_end_key(self, sid: str) -> str:
+        facade = cast("CoreV2SessionFacade", self)
+        coordinator = facade._engine._coordinator
+        record = facade._require_record(sid)
+        lineage = await coordinator._run_store(last_launch, facade._registry, sid)
+        return f"{record.created_at.hex()}:{lineage or '-'}"
+
+    async def _has_end_stop_witness(self, sid: str, key: str | None, *, internal: bool = False) -> bool:
+        from .end_retirement import read_end_stop_witness
+
+        facade = cast("CoreV2SessionFacade", self)
+        attempt, local_teardown = await read_end_stop_witness(facade, sid, key, internal=internal)
+        return attempt is not None or local_teardown
+
+    @staticmethod
+    async def _discover_idle_end(sid: str, actor: SessionActor) -> None:
+        from agent_bridge.session_manager import SessionBusyError
+
+        if await actor._list_end_registrations():
+            raise SessionBusyError(sid, ["hosted_activity_unavailable"])
+        actor._last_reattach_absent = True
+
+    async def _require_current_end_replay(
+        self, sid: str, dedup_key: str | None, *,
+        claim: bool = True, require_known_target: bool = False, internal: bool = False,
+    ) -> SessionSnapshot | None:
+        if dedup_key is None:
+            return None
+        from .end_retirement import end_stop_scope, verify_end_replay_absence
+        from .operations import OperationStatus, end_binding_scope, payload_hash
+        from .transports import TransportUnavailableError
+
+        facade = cast("CoreV2SessionFacade", self)
+        coordinator = facade._engine._coordinator
+        store = coordinator._store
+        stop_sequence = self._stop_seqs().get(sid, 0)
+        scope = end_stop_scope(sid, internal=internal)
+        binding_scope = end_binding_scope(scope)
+        initial, initial_lineage = None, None
+        if claim:
+            with facade._registry._lock:
+                initial = facade._require_record(sid)
+                require_resolved_launch_origin(facade._registry, sid)
+                initial_lineage = last_launch(facade._registry, sid)
+        previous = await coordinator._run_store(store.get, scope=scope, dedup_key=dedup_key)
+        binding = await coordinator._run_store(store.get, scope=binding_scope, dedup_key=dedup_key)
+
+        def require_known_launch(launch_id: str | None, actor: SessionActor | None) -> None:
+            if require_known_target and launch_id is None and not (
+                actor is not None and actor.snapshot().launch_id is None
+                and (actor._confirmed_stopped or actor.last_reattach_absent or actor.snapshot().state is SessionState.STOPPED)
+                and not self._is_starting(sid, actor=actor)
+            ):
+                raise TransportUnavailableError("session-end-target-unconfirmed")
+
+        if binding is None and previous is None:
+            if initial is None:
+                return None
+            binding = await coordinator._run_store(
+                store.bind_end_target, scope=binding_scope, dedup_key=dedup_key,
+                target={"launch_id": initial.launch_id, "lineage": initial_lineage, "created_at": initial.created_at},
+            )
+            previous = await coordinator._run_store(store.get, scope=scope, dedup_key=dedup_key)
+
+        lineage = await coordinator._run_store(last_launch, facade._registry, sid)
+        record = facade._require_record(sid)
+        actor = facade._engine.get_actor(sid)
+        current = actor.snapshot() if actor is not None else None
+        if self._is_starting(sid, actor=actor) or self._stop_seqs().get(sid, 0) != stop_sequence:
+            raise TransportUnavailableError("session-end-launch-changed")
+        target_data = binding.result if binding is not None else None
+        bound = (
+            binding is not None and binding.kind == "end-target" and binding.status is OperationStatus.SUCCEEDED
+            and type(target_data) is dict and set(target_data) == {"launch_id", "lineage", "created_at"}
+            and (target_data["launch_id"] is None or type(target_data["launch_id"]) is str)
+            and target_data["created_at"] == record.created_at and target_data["lineage"] == lineage
+        )
+        if binding is not None and not bound:
+            raise TransportUnavailableError("session-end-target-unconfirmed")
+        target = target_data["launch_id"] if bound and target_data is not None else None
+        if previous is not None and (
+            previous.kind != "end-stop" or not bound or previous.payload_hash != payload_hash({"launch_id": target})
+        ):
+            raise TransportUnavailableError("session-end-target-unconfirmed")
+        if previous is None or previous.status is not OperationStatus.SUCCEEDED:
+            witness = (previous.result or {}) if previous is not None else {}
+            recovering_attempt = type(witness.get("attempted")) is dict or "local_teardown" in witness
+            durable_stopped = (
+                recovering_attempt and record.launch_id is None and record.state is SessionState.STOPPED
+                and not record.background_recovery_enabled
+            )
+            already_locally_stopped = (
+                recovering_attempt and current is not None and current.launch_id is None and current.state is SessionState.STOPPED
+            )
+            if (
+                (record.launch_id != target and not durable_stopped)
+                or (current is not None and current.launch_id != target and not already_locally_stopped)
+            ):
+                raise TransportUnavailableError("session-end-launch-changed")
+            never_launched = (
+                target is None and bound and lineage is None and previous is None
+                and record.state is SessionState.DISCONNECTED
+            )
+            if (
+                require_known_target and target is None and actor is None and bound
+                and (never_launched or (record.state is SessionState.STOPPED and not record.background_recovery_enabled))
+            ):
+                actor = await facade._ensure_actor_for_record(record)
+            if not never_launched or actor is None:
+                require_known_launch(target, actor)
+            if require_known_target and target is None and actor is not None:
+                await verify_end_replay_absence(
+                    facade, record, actor, lineage=lineage, stop_sequence=stop_sequence, never_launched=never_launched,
+                )
+            return None
+
+        if record.launch_id not in (target, None) or (record.launch_id is None and record.state is not SessionState.STOPPED):
+            raise TransportUnavailableError("session-end-launch-changed")
+        if record.launch_id is not None:
+            if actor is None:
+                actor = await facade._ensure_actor_for_record(record)
+                current = actor.snapshot()
+            if current is not None and current.launch_id == target:
+                assert target is not None
+                current = await actor._reconcile_ended_launch(target)
+                latest_lineage = await coordinator._run_store(last_launch, facade._registry, sid)
+                if (
+                    latest_lineage != lineage or facade._engine.get_actor(sid) is not actor or self._is_starting(sid, actor=actor)
+                    or self._stop_seqs().get(sid, 0) != stop_sequence or facade._require_record(sid).launch_id != target
+                ):
+                    raise TransportUnavailableError("session-end-launch-changed")
+        else:
+            if actor is None:
+                actor = await facade._ensure_actor_for_record(record)
+            await actor._verify_unbound_end_absence(remember=False)
+            current = actor.snapshot()
+            latest_lineage = await coordinator._run_store(last_launch, facade._registry, sid)
+            if (
+                latest_lineage != lineage or facade._engine.get_actor(sid) is not actor or self._is_starting(sid, actor=actor)
+                or self._stop_seqs().get(sid, 0) != stop_sequence or facade._require_record(sid).launch_id is not None
+            ):
+                raise TransportUnavailableError("session-end-launch-changed")
+        stopped = current or SessionSnapshot(sid, record.venue_id, SessionState.STOPPED, None, record.last_acked, 0, None)
+        self._require_stopped_end_snapshot(stopped, actor)
+        facade._reattach_pending.discard(sid)
+        return stopped
+
+    @contextlib.contextmanager
     def _stopping_scope(self, session_id: str, *, dedup_key: str | None = None) -> Iterator[None]:
+        from .end_retirement import wake_released_end_drains
+
         counts = self._stopping_counts()
         seqs = self._stop_seqs()
         events = self._stop_done_events()
@@ -131,8 +418,337 @@ class _FacadeResumeMixin:
             if rem <= 0:
                 counts.pop(session_id, None)
                 ev.set()
+                wake_released_end_drains(cast("CoreV2SessionFacade", self), session_id)
             else:
                 counts[session_id] = rem
+
+    @staticmethod
+    def _require_stopped_end_snapshot(snap: SessionSnapshot, actor: SessionActor | None) -> None:
+        from .transports import TransportUnavailableError
+
+        if (
+            snap.state is not SessionState.STOPPED or snap.launch_id is not None
+            or (actor is not None and (
+                actor.is_starting or actor.is_stopping or actor.driver is not None or actor._ensure_lock.locked()
+            ))
+        ):
+            raise TransportUnavailableError("session-end-launch-changed")
+
+    async def _retire_ended_session(
+        self, sid: str, snap: SessionSnapshot, *, native: bool = False,
+        check_busy: Callable[[], None] | None = None, remaining: Callable[[], float] | None = None,
+        check_subscribers: bool = False,
+    ) -> CoreV2SessionView:
+        """Only remove the exact stopped session after its owned probe cleanup."""
+        from zdd.private_protocol import Deadline, PrivateIPCError
+        from agent_bridge.session_manager import SessionBusyError
+        from agent_bridge.session_host.deferred_cleanup import CLOSE_TIMEOUT
+        from .driver_transport import DriverRemoteVenueTransport
+        from .end_retirement_worker import remove_ended_session
+        from .mesh_profile import drain_venue_mesh_commands, drain_venue_readbacks, start_readback_retirement, verify_mesh_end_absence
+        from .transports import TransportUnavailableError
+
+        facade = cast("CoreV2SessionFacade", self)
+        actor = facade._engine.get_actor(sid)
+        transport = facade._transports.get(sid)
+
+        def require_stopped_launch() -> None:
+            require_resolved_launch_origin(facade._registry, sid)
+            current = actor.snapshot() if actor is not None else snap
+            if facade._engine.get_actor(sid) is not actor or facade._transports.get(sid) is not transport:
+                raise TransportUnavailableError("session-end-launch-changed")
+            self._require_stopped_end_snapshot(snap, None)
+            self._require_stopped_end_snapshot(current, actor)
+            if actor is not None:
+                actor._require_unbound_end()
+            if check_busy is not None:
+                check_busy()
+
+        require_stopped_launch()
+        record = facade._require_record(sid)
+        if record.state is not SessionState.STOPPED or record.launch_id is not None or record.background_recovery_enabled:
+            facade._sync_record(snap, background_recovery_enabled=False, preserve_ownership=True)
+        deadline = Deadline(CLOSE_TIMEOUT)
+
+        def cleanup_budget() -> float:
+            available = deadline.remaining()
+            return available if remaining is None else min(available, remaining())
+
+        with self._stopping_scope(sid):
+            try:
+                draining = (
+                    drain_venue_readbacks(transport, sid, timeout=cleanup_budget())
+                    if type(transport) is DriverRemoteVenueTransport else contextlib.nullcontext()
+                )
+                async with draining as commit:
+                    if not await facade._engine._reconciler.settle_retained_tunnels(sid, timeout=cleanup_budget()):
+                        raise TransportUnavailableError("hosted-forward-cleanup-pending")
+                    if actor is None:
+                        raise TransportUnavailableError("session-end-target-unconfirmed")
+                    mesh_drain = (
+                        drain_venue_mesh_commands(transport, timeout=cleanup_budget())
+                        if type(transport) is DriverRemoteVenueTransport else contextlib.nullcontext()
+                    )
+                    async with mesh_drain as commit_mesh:
+                        require_stopped_launch()
+                        if commit_mesh is not None and type(transport) is DriverRemoteVenueTransport:
+                            await verify_mesh_end_absence(transport, sid, cleanup_budget)
+                        else:
+                            await asyncio.wait_for(actor._verify_unbound_end_absence(remember=False), cleanup_budget())
+                        require_stopped_launch()
+                        commit_by = time.monotonic() + cleanup_budget()
+                        try:
+                            result, interrupted = await remove_ended_session(
+                                facade, sid, snap, deadline=commit_by, check_subscribers=check_subscribers,
+                            )
+                        except SessionBusyError:
+                            raise
+                        except Exception as exc:
+                            if native:
+                                raise RuntimeError("native_end_unconfirmed") from exc
+                            raise
+                        if commit is not None:
+                            commit()
+                        if commit_mesh is not None:
+                            commit_mesh()
+                        if interrupted:
+                            raise asyncio.CancelledError
+                        return result
+            except BaseException as exc:
+                if type(transport) is DriverRemoteVenueTransport and facade._transports.get(sid) is not transport:
+                    start_readback_retirement(transport)
+                self._cancel_queued_resume(sid)
+                if native and isinstance(exc, (TransportUnavailableError, PrivateIPCError, TimeoutError)):
+                    raise RuntimeError("native_end_unconfirmed") from exc
+                if isinstance(exc, TimeoutError):
+                    raise TransportUnavailableError("session-end-cleanup-deadline") from exc
+                raise
+
+    def _complete_end_retirement(self, sid: str) -> None:
+        from .end_retirement_worker import forget_ended_session
+
+        facade = cast("CoreV2SessionFacade", self)
+        facade._registry.remove_session(sid)
+        forget_ended_session(facade, sid)
+
+    async def _stop_exact_end(
+        self, sid: str, actor: SessionActor, dedup_key: str | None, *, force: bool,
+        check_idle: Callable[[], None] | None = None, absence_only: bool = False, internal: bool = False,
+        deadline: float | None = None, cleanup_only: bool = False,
+    ) -> SessionSnapshot:
+        from agent_bridge.session_manager import SessionBusyError
+        from .actor_lifecycle import _EndStopUnconfirmed
+        from .end_retirement import end_stop_scope, read_end_stop_witness
+        from .operations import OperationStatus, end_binding_scope
+        from .transports import TransportUnavailableError
+
+        facade = cast("CoreV2SessionFacade", self)
+        record = facade._require_record(sid)
+        receipt = (end_stop_scope(sid, internal=internal), dedup_key) if dedup_key is not None else None
+        sequence = self._stop_seqs().get(sid, 0)
+        launch_id, created_at = record.launch_id, record.created_at
+        lineage = last_launch(facade._registry, sid)
+        if receipt is not None:
+            coordinator = facade._engine._coordinator
+            binding = await coordinator._run_store(
+                coordinator._store.get, scope=end_binding_scope(receipt[0]), dedup_key=receipt[1],
+            )
+            target = binding.result if binding is not None else None
+            if (
+                binding is None or binding.kind != "end-target" or binding.status is not OperationStatus.SUCCEEDED
+                or type(target) is not dict or set(target) != {"launch_id", "lineage", "created_at"}
+                or (target["launch_id"] is not None and type(target["launch_id"]) is not str)
+            ):
+                raise TransportUnavailableError("session-end-target-unconfirmed")
+            launch_id, lineage, created_at = target["launch_id"], target["lineage"], target["created_at"]
+        attempted_launch, local_teardown = await read_end_stop_witness(facade, sid, dedup_key, internal=internal)
+        if attempted_launch is not None and attempted_launch != launch_id:
+            raise TransportUnavailableError("session-end-launch-changed")
+
+        def verify_binding() -> None:
+            with facade._registry._lock:
+                current = facade._require_record(sid)
+                require_resolved_launch_origin(facade._registry, sid)
+                current_lineage = last_launch(facade._registry, sid)
+            already_stopped = (
+                (attempted_launch is not None or local_teardown)
+                and current.launch_id is None and current.state is SessionState.STOPPED
+                and not current.background_recovery_enabled
+            )
+            if (
+                facade._engine.get_actor(sid) is not actor or current.created_at != created_at
+                or current_lineage != lineage or (current.launch_id != launch_id and not already_stopped)
+                or self._stop_seqs().get(sid, 0) != sequence
+            ):
+                raise TransportUnavailableError("session-end-launch-changed")
+
+        def admit() -> None:
+            if deadline is not None and attempted_launch is None and asyncio.get_running_loop().time() >= deadline:
+                raise _EndStopUnconfirmed("native_end_unconfirmed")
+            verify_binding()
+            if sequence in (self._starting_entries().get(sid) or ()):
+                raise SessionBusyError(sid, ["starting"])
+            if facade._is_draining():
+                raise SessionBusyError(sid, ["draining"])
+            if sid in facade._handoffs_in_progress:
+                raise SessionBusyError(sid, ["handoff_in_progress"])
+            if attempted_launch is not None or local_teardown:
+                # The actor reaches admission for an attempted key only after
+                # read-only proof that the original launch is absent.
+                facade._reattach_pending.discard(sid)
+            if check_idle is not None:
+                check_idle()
+            else:
+                if not force:
+                    busy = facade._active_async_busy_items(sid, actor, include_in_flight=True)
+                    if sid in facade._reattach_pending:
+                        busy = [*busy, "reattach_pending"]
+                    if busy:
+                        raise SessionBusyError(sid, busy)
+        on_stop = None if check_idle is not None else lambda: self._admit_stop_turn(sid, cancel_turn=True, ending=True)
+
+        verify_binding()
+        if cleanup_only:
+            assert receipt is not None
+            await actor._retry_owned_unsent_preparation(
+                receipt, launch_id, verify_binding, lambda revision: self._withdraw_end_assignment(sid, revision),
+            )
+            return actor.snapshot()
+        return await actor._stop_for_end(
+            dedup_key=dedup_key, launch_id=launch_id, admit=admit, if_idle=check_idle is not None,
+            absence_only=absence_only or (check_idle is not None and actor.driver is None),
+            internal=internal, on_stop=on_stop,
+            require_incumbent=not force,
+            retain_assignment=lambda: self._hold_end_assignment(sid, receipt),
+            withdraw_assignment=lambda revision: self._withdraw_end_assignment(sid, revision),
+        )
+
+    async def _hold_end_assignment(self, sid: str, receipt: tuple[str, str] | None) -> int:
+        from agent_bridge.placement_admission import PlacementAdmissionError
+        from agent_bridge.session_manager import SessionBusyError
+
+        from .transports import TransportUnavailableError
+
+        facade = cast("CoreV2SessionFacade", self)
+        if facade._is_draining():
+            raise TransportUnavailableError("session-end-draining")
+        if sid in facade._handoffs_in_progress:
+            raise TransportUnavailableError("session-end-handoff-in-progress")
+        try:
+            if (actor := facade._engine.get_actor(sid)) is not None:
+                await actor.pause_reconnect_for_end()
+            return await asyncio.to_thread(facade._retain_end_worktree, sid, receipt=receipt)
+        except PlacementAdmissionError as exc:
+            raise SessionBusyError(sid, [exc.code]) from exc
+        finally:
+            self._sync_actor_end_hold(sid)
+
+    def _require_handoff_predecessor(self, sid: str) -> CoreV2SessionRecord:
+        from agent_bridge.session_manager import SessionBusyError
+
+        facade = cast("CoreV2SessionFacade", self)
+        if facade._end_assignment_held(sid):
+            raise SessionBusyError(sid, ["exact_end_retirement"])
+        return facade._require_record(sid)
+
+    def _link_retirement_safe_succession(self, sid: str, successor: str) -> None:
+        facade = cast("CoreV2SessionFacade", self)
+        db = facade._legacy_db()
+        if db is not None and callable(getattr(db, "link_succession", None)):
+            facade._ensure_db_session_row(db, facade._registry.get(sid), sid)
+            facade._ensure_db_session_row(db, facade._registry.get(successor), successor)
+            try:
+                db.link_succession(sid, successor, time.time())
+            except Exception:
+                if facade._end_assignment_held(sid):
+                    raise
+
+    def _sync_actor_end_hold(self, sid: str) -> None:
+        facade = cast("CoreV2SessionFacade", self)
+        if (actor := facade._engine.get_actor(sid)) is not None:
+            record = facade._registry.get(sid)
+            actor.set_end_retirement_hold(record is not None and record.exact_end_phase is not None)
+
+    def _configure_end_launch_birth(self, actor: SessionActor, record: CoreV2SessionRecord) -> None:
+        from .adopted_reconcile import mark_passive_retry
+        from .session_lineage import configure_end_launch_birth
+
+        facade = cast("CoreV2SessionFacade", self)
+        configure_end_launch_birth(actor, facade._registry, record, facade._engine._coordinator)
+        actor._on_passive_retry = lambda: mark_passive_retry(facade, actor)
+
+    def exact_end_cutover_blocked(self) -> bool:
+        from .end_retirement import registry_retirement_blocked
+
+        facade = cast("CoreV2SessionFacade", self)
+        return (
+            bool(facade.__dict__.get("_exact_end_fence_counts"))
+            or facade._engine._coordinator.has_pending_end_stop()
+            or registry_retirement_blocked(facade._registry)
+            or facade._engine._store.has_retirement_witness()
+        )
+
+    def _graceful_retirement_refusal(self) -> dict[str, Any] | None:
+        if self.exact_end_cutover_blocked():
+            return {"drained": False, "clean": False, "forced": False, "reason": "exact_end_retirement_pending"}
+        return None
+
+    def _end_assignment_held(self, sid: str) -> bool:
+        facade = cast("CoreV2SessionFacade", self)
+        record = facade._registry.get(sid)
+        if record is not None and record.exact_end_phase is not None:
+            return True
+        held = getattr(facade._legacy_db(), "exact_end_worktree_held", None)
+        return bool(callable(held) and held(sid))
+
+    async def _withdraw_end_assignment(self, sid: str, revision: int) -> bool:
+        from .end_retirement import wake_released_end_drains, withdraw_end_worktree
+
+        facade = cast("CoreV2SessionFacade", self)
+        if await asyncio.to_thread(withdraw_end_worktree, facade, sid, revision):
+            self._sync_actor_end_hold(sid)
+            if not self._end_assignment_held(sid):
+                wake_released_end_drains(facade, sid, released=True)
+                return True
+        return False
+
+    def _require_end_not_busy(
+        self, sid: str, *, check_persisted: bool, extra_busy_check: Callable[[], bool] | None = None,
+    ) -> None:
+        from agent_bridge.session_manager import SessionBusyError
+
+        facade = cast("CoreV2SessionFacade", self)
+        busy = facade._active_async_busy_items(sid, facade._engine.get_actor(sid), include_in_flight=check_persisted)
+        if busy or (check_persisted and (
+            facade._has_active_turn_task(sid)
+            or facade._registry.count_pending_prompts(sid) > 0
+            or facade._oldest_legacy_managed_created_at(sid, strict=True) is not None
+            or facade._registry.peek_next_admitted_turn(sid) is not None
+            or bool(facade._registry.list_pending_receipt_turns(sid))
+            or sid in facade._adopted_hosts
+            or sid in facade._reattach_pending
+            or (extra_busy_check is not None and extra_busy_check())
+        )):
+            raise SessionBusyError(sid, busy)
+
+    def _admit_stop_turn(self, sid: str, *, cancel_turn: bool, ending: bool) -> None:
+        from .end_retirement import clear_end_queues
+
+        facade = cast("CoreV2SessionFacade", self)
+
+        def invalidate() -> None:
+            handle = facade._turn_handles.get(sid)
+            if handle is not None and (cancel_turn or not handle.dispatched):
+                if not handle.dispatched:
+                    facade._registry.update_turn_status(sid, handle.turn_index, "interrupted")
+                handle.interrupted = True
+            facade._turn_generations[sid] = facade._turn_generations.get(sid, 0) + 1
+
+        if ending:
+            if cleared := clear_end_queues(facade, sid, invalidate):
+                facade._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
+        else:
+            invalidate()
 
     @contextlib.contextmanager
     def _starting_scope(
@@ -194,6 +810,8 @@ class _FacadeResumeMixin:
         record = facade._registry.get(session_id)
         if record is None:
             return None
+        if record.exact_end_phase is not None:
+            return "session_teardown_active"
         actor = facade._engine.get_actor(session_id)
         state = actor.snapshot().state if actor is not None else record.state
         if state is SessionState.STOPPED:
@@ -222,7 +840,21 @@ class _FacadeResumeMixin:
         try:
             with self._starting_scope(sid, expected_stop_seq=fence_seq):
                 record = facade._require_record(sid)
+                from agent_bridge.placement_admission import PlacementAdmissionError
+                from .end_startup import dormant_startup_session, require_startup_receipts_before_resume, startup_receipts_owed
+                from .startup_history import schedule_startup_history
+
+                if await asyncio.to_thread(self._end_assignment_held, sid):
+                    raise PlacementAdmissionError(
+                        "worktree-retirement-pending", "Finish the exact end before resuming the session",
+                        existing_session_id=sid,
+                    )
+                project_history = startup_receipts_owed(facade, record) or (
+                    dormant_startup_session(record) and sid not in facade._progress
+                )
                 await facade._check_hosting_policy(record, operation="resume")
+                self._check_resume_stop_fence(sid, fence_seq)
+                await require_startup_receipts_before_resume(facade, record, stop_seq=fence_seq)
                 self._check_resume_stop_fence(sid, fence_seq)
                 if permission_callback is not None:
                     facade._permission_callbacks[sid] = permission_callback
@@ -281,7 +913,10 @@ class _FacadeResumeMixin:
             if drain:
                 facade._schedule_pending_drain(sid)
                 facade._schedule_managed_message_drain(sid)
-            return facade._view_from_record(facade._require_record(sid), snapshot=actor.snapshot())
+            resumed = facade._require_record(sid)
+            if project_history:
+                schedule_startup_history(facade, resumed)
+            return facade._view_from_record(resumed, snapshot=actor.snapshot())
         finally:
             facade._active_v2_starts -= 1
 

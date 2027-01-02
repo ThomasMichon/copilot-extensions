@@ -9,7 +9,7 @@ raise ``TransportUnavailableError`` so reconciliation keeps the session
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -19,6 +19,14 @@ if TYPE_CHECKING:
 
 class TransportUnavailableError(RuntimeError):
     """Raised when a venue transport or SSH path is temporarily unreachable."""
+
+
+class LaunchOriginUnconfirmed(TransportUnavailableError):
+    """Unresolved launch provenance must not release placement ownership."""
+
+
+class LaunchNotStarted(TransportUnavailableError):
+    """A positive execution refusal proves no SessionHost was launched."""
 
 
 @dataclass(frozen=True)
@@ -94,8 +102,11 @@ class UnixForwardTunnel:
             raise TransportUnavailableError("private-tunnel-unavailable")
         return self._endpoint
 
-    async def establish(self) -> None:
-        self._endpoint = await self.forward.establish()
+    async def establish(self, *, before_exec: Callable[[int, int], Awaitable[None]] | None = None) -> None:
+        self._endpoint = (
+            await self.forward.establish(before_exec=before_exec)
+            if before_exec is not None else await self.forward.establish()
+        )
 
     async def close(self) -> None:
         await self.forward.cancel(self._endpoint)
@@ -167,6 +178,27 @@ class VenueTransport(Protocol):
         ...
 
 
+@runtime_checkable
+class DispatchGuardedLaunch(Protocol):
+    """A venue that can defer launch admission until its actual dispatch boundary."""
+
+    launch_dispatch_guard: bool
+
+    async def launch(
+        self, *, session_id: str, launch_id: str, secret_hex: str,
+        before_dispatch: LaunchAdmission,
+    ) -> HostRegistration: ...
+
+
+@dataclass(frozen=True)
+class LaunchInputPermit:
+    is_current: Callable[[], bool]
+    withdraw: Callable[[], Awaitable[None]]
+
+
+LaunchAdmission = Callable[[], Awaitable[LaunchInputPermit | None]]
+
+
 def _as_int(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
@@ -177,6 +209,47 @@ def _as_non_empty_str(value: object) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
     return value
+
+
+REMOTE_PID_OBSERVER = (
+    "import os,sys,uuid\n"
+    "if not os.path.exists('/proc/self'):\n"
+    " for _ in sys.argv[1:]:print('UNKNOWN')\n"
+    " raise SystemExit(0)\n"
+    "for spec in sys.argv[1:]:\n"
+    " pid_s,_,identity=spec.partition(':');ticks_s,_,namespace=identity.partition(':')\n"
+    " boot,_,pidns=namespace.partition(':')\n"
+    " if boot:\n"
+    "  try:\n"
+    "   local_boot=open('/proc/sys/kernel/random/boot_id').read().strip();local_ns=os.readlink('/proc/self/ns/pid')\n"
+    "  except OSError:local_boot=local_ns=None\n"
+    "  if local_boot!=boot:\n"
+    "   try:changed=bool(local_ns and uuid.UUID(local_boot)!=uuid.UUID(boot))\n"
+    "   except (ValueError,TypeError,AttributeError):changed=False\n"
+    "   print('REBOOT' if changed else 'UNKNOWN');continue\n"
+    "  if local_ns!=pidns:print('UNKNOWN');continue\n"
+    " try:\n"
+    "  raw=open(f'/proc/{int(pid_s)}/stat','rb').read()\n"
+    " except (FileNotFoundError,ProcessLookupError):\n"
+    "  print('DEAD');continue\n"
+    " except OSError:\n"
+    "  print('UNKNOWN');continue\n"
+    " if b')' not in raw:\n"
+    "  print('UNKNOWN');continue\n"
+    " fields=raw.rpartition(b')')[2].split()\n"
+    " if len(fields)<20:\n"
+    "  print('UNKNOWN');continue\n"
+    " if fields[0] in (b'Z',b'X',b'x'):\n"
+    "  print('DEAD');continue\n"
+    " try:\n"
+    "  actual=int(fields[19].decode('ascii'))\n"
+    " except (UnicodeDecodeError,ValueError):\n"
+    "  print('UNKNOWN');continue\n"
+    " if ticks_s and actual!=int(ticks_s):\n"
+    "  print('DEAD')\n"
+    " else:\n"
+    "  print('ALIVE')\n"
+)
 
 
 def registration_from_driver_hint(

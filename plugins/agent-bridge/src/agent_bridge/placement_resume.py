@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from .db_core import LIVE_SESSION_STALE_SECONDS, live_session_is_fresh
 
 if TYPE_CHECKING:
+    import sqlite3
+
     from .session_manager import SessionManager
 
 
@@ -117,6 +119,7 @@ def prepare_managed_session_canonical_dirs(
 ) -> dict[str, frozenset[str]]:
     """Resolve canonical checkout/realpath keys OUTSIDE DB locks for uncached legacy managed sessions
     and any persisted session lying beneath ``target_keys`` (detecting topology changes)."""
+    from .db_end_retirement import retirement_held_sql
     from .placement_admission import _dir_keys, lexical_path_key
 
     if db is None:
@@ -149,6 +152,7 @@ def prepare_managed_session_canonical_dirs(
             "AND json_extract(config_json, '$.placement_reactivated') = 1))) "
             "OR runtime_custody_json IS NOT NULL "
             f"OR ({retained_pred}) "
+            f"OR {retirement_held_sql('')} "
             "OR EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id "
             "AND turns.runtime_custody_json IS NOT NULL)"
             ") "
@@ -303,6 +307,42 @@ async def prepare_local_launch_guarded(
     return prepared
 
 
+def _require_resume_retirement_clear(
+    conn: sqlite3.Connection, *, session_id: str, worktree_id: str | None,
+    ownership_keys: tuple[str | None, str | None, str | None], dir_keys: frozenset[str],
+    managed_overrides: dict[str, frozenset[str]],
+) -> None:
+    from .db_end_retirement import retirement_held_sql
+    from .placement_admission import PlacementAdmissionError, lexical_path_key
+
+    retained = retirement_held_sql()
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='exact_end_legacy_guard'",
+    ).fetchone() is not None:
+        retained = f"({retained} OR EXISTS (SELECT 1 FROM exact_end_legacy_guard g WHERE g.session_id=s.id))"
+    for row in conn.execute(
+        "SELECT s.id, s.target_dir, "
+        "CASE WHEN json_valid(s.config_json) THEN json_extract(s.config_json, '$.placement_dir') END AS pdir, "
+        "CASE WHEN json_valid(s.target_json) THEN json_extract(s.target_json, '$.worktree_id') END AS wid, "
+        "EXISTS (SELECT 1 FROM worktree_ownership w WHERE w.session_id=s.id AND w.worktree_id IN (?,?,?)) AS owns "
+        f"FROM sessions s WHERE {retained} AND (s.id=? OR s.target_type='local')",
+        (*ownership_keys, session_id),
+    ):
+        held_dirs = {
+            key for key in (lexical_path_key(row["target_dir"]), lexical_path_key(row["pdir"])) if key is not None
+        } | set(managed_overrides.get(row["id"], ()))
+        if row["id"] == session_id:
+            raise PlacementAdmissionError(
+                "worktree-retirement-pending", "Finish the exact end before resuming the session",
+                existing_session_id=session_id,
+            )
+        if row["owns"] or (worktree_id and row["wid"] == worktree_id) or held_dirs & dir_keys:
+            raise PlacementAdmissionError(
+                "worktree-retirement-pending", "Finish the exact end before resuming into the held placement",
+                worktree_id=worktree_id, existing_session_id=row["id"],
+            )
+
+
 def restore_placement_ownership_for_resume(
     manager: SessionManager,
     session: Any,
@@ -310,6 +350,7 @@ def restore_placement_ownership_for_resume(
     now: float | None = None,
 ) -> None:
     """Atomically verify no competing CLI occupies a local placement and restore its reservation."""
+    from .db_end_retirement import retirement_held_sql
     from .placement_admission import (
         PlacementAdmissionError,
         _dir_keys,
@@ -368,10 +409,10 @@ def restore_placement_ownership_for_resume(
     canonical_dir = canonical_placement_dir(effective_dir) if effective_dir else None
     stored_canonical = canonical_placement_dir(placement_dir) if placement_dir else None
     dir_keys = _dir_keys(effective_dir) | (_dir_keys(placement_dir) if placement_dir else frozenset())
-    canon_dir_owner = dir_ownership_key(canonical_dir) if canonical_dir and not allow_additional else None
+    canon_dir_owner = dir_ownership_key(canonical_dir) if canonical_dir else None
     stored_dir_owner = (
         dir_ownership_key(stored_canonical)
-        if stored_canonical and stored_canonical != canonical_dir and not allow_additional
+        if stored_canonical and stored_canonical != canonical_dir
         else None
     )
     local_host = _manager_local_machine(manager)
@@ -390,6 +431,11 @@ def restore_placement_ownership_for_resume(
         if sid
     }
     with manager.db._runtime_transaction(write=True, membership=True) as conn:
+        _require_resume_retirement_clear(
+            conn, session_id=session.session_id, worktree_id=worktree_id,
+            ownership_keys=(worktree_id, canon_dir_owner, stored_dir_owner),
+            dir_keys=dir_keys, managed_overrides=managed_overrides,
+        )
         if not allow_additional and (worktree_id or dir_keys):
             for lrow in _live_session_rows(conn):
                 lrow_dict = dict(lrow)
@@ -430,7 +476,8 @@ def restore_placement_ownership_for_resume(
                 holder = conn.execute(
                     "SELECT wo.session_id FROM worktree_ownership wo "
                     "JOIN sessions s ON s.id = wo.session_id "
-                    "WHERE wo.worktree_id = ? AND s.status IN ('created', 'starting', 'running', 'idle')",
+                    "WHERE wo.worktree_id = ? "
+                    f"AND (s.status IN ('created', 'starting', 'running', 'idle') OR {retirement_held_sql()})",
                     (key,),
                 ).fetchone()
                 if holder is not None and holder["session_id"] not in exclude:
@@ -449,7 +496,7 @@ def restore_placement_ownership_for_resume(
                     "AND json_extract(config_json, '$.allow_additional_anchor') = 1 "
                     "THEN 1 ELSE 0 END AS is_additional "
                     "FROM sessions WHERE target_type = 'local' "
-                    "AND status IN ('created', 'starting', 'running', 'idle') "
+                    f"AND (status IN ('created', 'starting', 'running', 'idle') OR {retirement_held_sql('')}) "
                     "AND (target_dir IS NOT NULL OR (json_valid(config_json) = 1 "
                     "AND json_extract(config_json, '$.placement_dir') IS NOT NULL))",
                 ).fetchall():
@@ -544,16 +591,20 @@ class _ResumePlacementGuard:
         self._had_prior_row = False
         self._prior_config_json: str | None = None
 
-    def _v2_launch_uncertain_or_active(self, exc_type: Any) -> bool:
+    def _v2_launch_uncertain_or_active(self, exc: BaseException) -> bool:
         """Return True if a Core V2 Host was launched/reattached or outcome is uncertain."""
         import asyncio as _asyncio
+        from .core_v2.transports import LaunchOriginUnconfirmed
 
         actor = self._v2_actor
         if actor is None:
             return False
-        if exc_type is _asyncio.CancelledError:
+        if isinstance(exc, (_asyncio.CancelledError, LaunchOriginUnconfirmed)):
             return True
-        if getattr(actor, "driver", None) is not None or getattr(actor, "reattached_host", False):
+        if (
+            getattr(actor, "driver", None) is not None or getattr(actor, "reattached_host", False)
+            or getattr(actor, "_unclosed_reconnects", None)
+        ):
             return True
         snap_fn = getattr(actor, "snapshot", None)
         if callable(snap_fn):
@@ -578,7 +629,7 @@ class _ResumePlacementGuard:
             from .session_state import publish
             from .session_status import SessionStatus
 
-            if self._v2_launch_uncertain_or_active(exc_type):
+            if self._v2_launch_uncertain_or_active(exc):
                 return False
             if getattr(self._session, "_pending_teardown", None) is not None:
                 return False
@@ -653,65 +704,6 @@ def handoff_anchor_kwargs(db: Any, session: Any) -> dict[str, Any]:
         "placement_anchor_dir": anchor_dir,
         "allow_additional_anchor": allow_additional,
     }
-
-
-def release_or_transfer_worktree_ownership_in_tx(
-    conn: Any,
-    *,
-    worktree_id: str | None = None,
-    session_id: str | None = None,
-    now: float | None = None,
-) -> int:
-    """Release ``worktree_ownership`` or transfer it to an active handoff successor."""
-    if session_id is not None:
-        replacement = conn.execute(
-            "SELECT id FROM sessions "
-            "WHERE target_type = 'local' "
-            "AND status IN ('created', 'starting', 'running', 'idle') "
-            "AND json_valid(config_json) = 1 "
-            "AND json_type(config_json, '$.placement_replaces') = 'array' "
-            "AND COALESCE(json_extract(config_json, '$.allow_additional_anchor'), 0) = 0 "
-            "AND EXISTS ("
-            "  SELECT 1 FROM json_each(json_extract(config_json, '$.placement_replaces')) "
-            "  WHERE value = ?"
-            ") "
-            "ORDER BY created_at DESC LIMIT 1",
-            (session_id,),
-        ).fetchone()
-        if replacement is not None:
-            ts = time.time() if now is None else now
-            succ_id = replacement["id"]
-            if worktree_id is not None:
-                conn.execute(
-                    "UPDATE worktree_ownership SET session_id=?, updated_at=? "
-                    "WHERE worktree_id=? AND session_id=?",
-                    (succ_id, ts, worktree_id, session_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE worktree_ownership SET session_id=?, updated_at=? "
-                    "WHERE session_id=?",
-                    (succ_id, ts, session_id),
-                )
-            return 0
-    if worktree_id is not None and session_id is not None:
-        cur = conn.execute(
-            "DELETE FROM worktree_ownership WHERE worktree_id=? AND session_id=?",
-            (worktree_id, session_id),
-        )
-    elif worktree_id is not None:
-        cur = conn.execute(
-            "DELETE FROM worktree_ownership WHERE worktree_id=?",
-            (worktree_id,),
-        )
-    elif session_id is not None:
-        cur = conn.execute(
-            "DELETE FROM worktree_ownership WHERE session_id=?",
-            (session_id,),
-        )
-    else:
-        return 0
-    return int(cur.rowcount)
 
 
 async def reserve_v2_local_placement(

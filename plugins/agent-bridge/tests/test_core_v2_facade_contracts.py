@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import types
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -65,7 +65,7 @@ class _Attachment:
 
 
 async def _fake_attach(
-    _host: str, _port: int, _reg: HostRegistration, _target: Any,
+    _host: object, _port: object, _reg: HostRegistration, _target: Any,
 ) -> _Attachment:
     return _Attachment()
 
@@ -88,6 +88,9 @@ class _Transport:
         if self.unreachable:
             raise TransportUnavailableError("ssh down")
         return [r for r in self.live_regs if r.session_id == session_id]
+
+    async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+        return await self.list_registrations(session_id)
 
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
         return DirectTunnel("127.0.0.1", reg.remote_port)
@@ -120,6 +123,12 @@ class _Transport:
         self.stop_calls += 1
         self.live_regs = [r for r in self.live_regs if r.launch_id != reg.launch_id]
         return True
+
+    async def stop_exact_host(
+        self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]],
+    ) -> bool:
+        await before_dispatch()
+        return await self.stop_host(reg)
 
     async def aclose(self) -> None:
         return None
@@ -573,14 +582,14 @@ def test_transport_builder_guest_argv_env_and_launch_cursor_reset(tmp_path: Path
 async def test_round3_platform_driver_cleanup_reconnect_adopt_and_child_exit(
     tmp_path: Path,
 ) -> None:
-    # Round 3 #10: local targets delegate to legacy on non-Linux platforms; remote SSH stays supported.
+    # Windows delegates new unpinned SSH launches; retained rows can still be read.
     assert supports_core_v2_target(None, platform="win32") is False
     assert supports_core_v2_target(SpawnTarget(type="local", cwd="/ws"), platform="darwin") is False
     assert supports_core_v2_target(SpawnTarget(type="local", cwd="/ws"), platform="linux") is True
-    assert (
-        supports_core_v2_target(SpawnTarget(type="ssh", host="box", cwd="/ws"), platform="win32")
-        is True
-    )
+    ssh = SpawnTarget(type="ssh", host="box", cwd="/ws")
+    assert supports_core_v2_target(ssh, platform="linux")
+    assert not supports_core_v2_target(ssh, platform="win32")
+    assert supports_core_v2_target(ssh, platform="win32", retained_ssh=True)
 
     # Round 3 #11: AcpSessionDriver retains partially initialized resources when connect AND cleanup fail,
     # preserves cleanup failure, and allows retryable close() to finish cleanup.
@@ -786,7 +795,7 @@ async def test_round3_db_exclusion_interrupt_fence_resume_adopted_usage_native_i
             return dict(inspect_response)
 
     async def _attach_inspectable(
-        _host: str, _port: int, _reg: HostRegistration, _target: Any,
+        _host: object, _port: object, _reg: HostRegistration, _target: Any,
     ) -> _InspectableAttachment:
         return _InspectableAttachment()
 
@@ -990,7 +999,13 @@ async def test_round3_db_exclusion_interrupt_fence_resume_adopted_usage_native_i
                 break
             await asyncio.sleep(0.01)
         assert "never-sent-before-crash" in run_turn_calls
-        ended = await facade2.end_session_if_idle("s-r3")
+        from test_core_v2_routes import _running_incumbent
+
+        actor2 = engine2.get_actor("s-r3")
+        assert actor2 is not None and actor2.driver is not None
+        async with _running_incumbent() as incumbent:
+            setattr(actor2.driver, "acp_client", incumbent)
+            ended = await facade2.end_session_if_idle("s-r3")
         assert ended.status is SessionStatus.ENDED
         assert facade2.get_session("s-r3") is None
         assert all(s.session_id != "s-r3" for s in facade2.list_sessions())
@@ -1129,7 +1144,7 @@ async def test_round4_ssh_shell_close_adopt_unreachable_interrupt_handoff_and_v2
             self.client: Any = real_shc
 
     async def _attach_real_shc(
-        _host: str, _port: int, _reg: HostRegistration, _target: Any
+        _host: object, _port: object, _reg: HostRegistration, _target: Any
     ) -> _RealShcAttachment:
         return _RealShcAttachment()
 

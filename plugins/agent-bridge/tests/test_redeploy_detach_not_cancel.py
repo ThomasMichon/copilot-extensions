@@ -97,6 +97,35 @@ async def test_redeploy_optin_cancels_turns(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_released_legacy_drain_cannot_finish_resume_nudge_or_cancel_another_turn(tmp_path: Path) -> None:
+    mgr = _mgr(tmp_path, cancel_on_redeploy=True)
+    first = _running_session(mgr, "first", boundary="codespace")
+    second = _running_session(mgr, "second", boundary="codespace")
+    sent, settled = asyncio.Event(), asyncio.Event()
+
+    async def cancel_first(*, force: bool) -> None:
+        assert force
+        sent.set()
+        await settled.wait()
+
+    first_client = _client(first)
+    first_client.cancel_prompt = AsyncMock(side_effect=cancel_first)
+    task = asyncio.create_task(mgr.drain(timeout=0))
+    try:
+        await asyncio.wait_for(sent.wait(), 2)
+        mgr.set_draining(False, source="fixture-owner-release")
+        settled.set()
+        assert (await asyncio.wait_for(task, 2))["reason"] == "drain_gate_changed"
+        assert _resume_flag(mgr, "first") is False
+        assert _resume_flag(mgr, "second") is False
+        _client(second).cancel_prompt.assert_not_awaited()
+    finally:
+        settled.set()
+        await asyncio.gather(task, return_exceptions=True)
+        mgr.db.close()
+
+
+@pytest.mark.asyncio
 async def test_redeploy_optin_excludes_self(tmp_path: Path) -> None:
     # The session updating its own bridge is never cancelled.
     mgr = _mgr(tmp_path, cancel_on_redeploy=True)

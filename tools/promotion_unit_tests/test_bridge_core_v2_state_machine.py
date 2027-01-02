@@ -179,6 +179,9 @@ class _FakeTransport:
         self.list_calls += 1
         return [r for r in self.live_regs if r.session_id == session_id]
 
+    async def list_registrations_for_end(self, session_id: str) -> list[Any]:
+        return await self.list_registrations(session_id)
+
     async def open_tunnel(self, reg: Any) -> Any:
         return _mod("agent_bridge.core_v2.transports").DirectTunnel("127.0.0.1", reg.remote_port)
 
@@ -286,6 +289,93 @@ def test_operation_coordinator_deduplicates_converges_and_rejects_payload_mismat
             await coordinator.run(
                 scope="s1", dedup_key="k-same", kind="submit", payload={"prompt": "different"}, fn=work,
             )
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_keyed_idle_absence_does_not_stop_a_later_host(tmp_path: Path, pending: bool) -> None:
+    async def scenario() -> None:
+        engine = _mod("agent_bridge.core_v2.engine").SessionEngine(tmp_path / "engine.db", driver_factory=_FakeDriver)
+        sid, key = "conditional-absent-end", "old-end-key"
+        transport = _FakeTransport()
+        try:
+            actor = engine.register_session(session_id=sid, transport=transport, secret_hex="a" * 64)
+            assert await actor.try_reattach(passive=True) is None and actor.last_reattach_absent
+            if pending:
+                engine._store.acquire(scope=f"session:{sid}", dedup_key=key, kind="end-stop", payload={"launch_id": None})
+            later = await transport.launch(session_id=sid, launch_id="b" * 32, secret_hex="a" * 64)
+            with pytest.raises(RuntimeError, match="session-end-target-unconfirmed"):
+                await actor._stop_for_end(dedup_key=key, launch_id=None, admit=lambda: None, if_idle=True)
+            assert transport.live_regs == [later] and transport.stop_count == 0
+        finally:
+            await engine.shutdown()
+
+    _run(scenario())
+
+
+def test_reconcile_completed_end_after_actor_restart_never_stops_replacement(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        state = _mod("agent_bridge.core_v2.actor_types").SessionState
+        engine = _mod("agent_bridge.core_v2.engine").SessionEngine(tmp_path / "engine.db", driver_factory=_FakeDriver)
+        sid, original = "restored-ended-session", "a" * 32
+        transport = _FakeTransport()
+        try:
+            actor = engine.register_session(
+                session_id=sid, transport=transport, secret_hex="a" * 64,
+                launch_id=original, initial_state=state.DISCONNECTED,
+            )
+            later = await transport.launch(session_id=sid, launch_id="b" * 32, secret_hex="a" * 64)
+            with pytest.raises(RuntimeError, match="session-end-launch-changed"):
+                await actor._reconcile_ended_launch(original)
+            assert actor.snapshot().launch_id == original and transport.live_regs == [later]
+            transport.live_regs.clear()
+            stopped = await actor._reconcile_ended_launch(original)
+            assert stopped.state is state.STOPPED and stopped.launch_id is None and transport.stop_count == 0
+        finally:
+            await engine.shutdown()
+
+    _run(scenario())
+
+
+def test_stopped_receipt_refuses_while_real_passive_attach_owns_startup(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        state = _mod("agent_bridge.core_v2.actor_types").SessionState
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_attach(_host: Any, _port: Any, _reg: Any, _target: Any) -> object:
+            entered.set()
+            await release.wait()
+            return object()
+
+        reconciler = _mod("agent_bridge.core_v2.reconciler").RegistrationReconciler(attach_fn=hold_attach)
+        engine = _mod("agent_bridge.core_v2.engine").SessionEngine(
+            tmp_path / "engine.db", driver_factory=_FakeDriver, reconciler=reconciler,
+        )
+        sid, original = "held-passive-attach", "c" * 32
+        transport = _FakeTransport()
+        try:
+            actor = engine.register_session(
+                session_id=sid, transport=transport, secret_hex="a" * 64,
+                launch_id=original, initial_state=state.DISCONNECTED,
+            )
+            # Reconciliation has already selected this registration; the next
+            # authority listing is empty until the held attachment returns.
+            await transport.launch(session_id=sid, launch_id=original, secret_hex="a" * 64)
+            attach = asyncio.create_task(actor.try_reattach(passive=True))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                transport.live_regs.clear()
+                assert actor._ensure_lock.locked() and not actor.is_starting
+                with pytest.raises(RuntimeError, match="session-end-launch-changed"):
+                    await actor._reconcile_ended_launch(original)
+                assert actor.snapshot().launch_id == original and actor.snapshot().state is state.DISCONNECTED
+                assert actor.driver is None and actor._registration is None and transport.stop_count == 0
+            finally:
+                release.set()
+                await attach
+        finally:
+            await engine.shutdown()
 
     _run(scenario())
 

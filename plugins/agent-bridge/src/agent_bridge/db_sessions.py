@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import ExitStack
 import sqlite3
 import time
 from typing import TYPE_CHECKING, Any, cast
@@ -13,6 +14,7 @@ from .creation_writer_schema import METADATA_RECOVERY_HELD, RETAINED_RECOVERY_HE
 
 if TYPE_CHECKING:
     from .db import Database
+    from .db_end_retirement import EndRecoveryWriteGuard
     from .session_host.host_index import HostRecord
 
 
@@ -194,6 +196,14 @@ class _SessionsMixin:
                     full_sync=runtime_admission is not None or _on_create is not None,
                     membership=True,
                 ) as conn:
+                    if replaces:
+                        from .db_end_retirement import retirement_held
+                        from .placement_admission import PlacementAdmissionError
+
+                        if any(retirement_held(conn, session_id=sid) for sid in replaces):
+                            raise PlacementAdmissionError(
+                                "exact_end_retirement", "Finish the exact end before replacing its assignment",
+                            )
                     assert_placement_free_in_tx(
                         conn,
                         worktree_id=placement_worktree_id,
@@ -320,6 +330,36 @@ class _SessionsMixin:
                 (status, now, session_id),
                 membership=True,
             )
+
+    def retain_worktree_for_exact_end(
+        self, session_id: str, *, revision: int | None = None, prepare: Callable[[], int] | None = None,
+        write_guard: EndRecoveryWriteGuard | None = None,
+    ) -> int:
+        from .db_end_retirement import retain_assignment
+
+        self = cast("Database", self)
+        with ExitStack() as guard, self._runtime_transaction(write=True, full_sync=True, membership=True) as conn:
+            if write_guard is not None:
+                guard.enter_context(write_guard())
+            return retain_assignment(conn, session_id, revision=prepare() if prepare is not None else revision)
+
+    def withdraw_exact_end_worktree_hold(
+        self, session_id: str, revision: int, *, write_guard: EndRecoveryWriteGuard | None = None,
+    ) -> None:
+        from .db_end_retirement import withdraw_assignment
+
+        self = cast("Database", self)
+        with ExitStack() as guard:
+            with self._runtime_transaction(write=True, full_sync=True, membership=True) as conn:
+                # Take the route lock after the legacy write lock and hold it through commit.
+                if write_guard is not None:
+                    guard.enter_context(write_guard())
+                withdraw_assignment(conn, session_id, revision)
+
+    def exact_end_worktree_held(self, session_id: str) -> bool:
+        from .db_end_retirement import retirement_held
+
+        return retirement_held(cast("Database", self)._get_conn(), session_id=session_id)
 
     def update_session_stopped(
         self, session_id: str, now: float, background_recovery_enabled: bool,
@@ -565,6 +605,10 @@ class _SessionsMixin:
         """
         self = cast("Database", self)
         with self._runtime_transaction(write=True) as conn:
+            from .db_end_retirement import retirement_held
+
+            if retirement_held(conn, session_id=predecessor_id):
+                raise RuntimeError("Exact end still owns the predecessor worktree assignment")
             conn.execute(
                 "UPDATE sessions SET successor_id=?, handoff_at=?, "
                 "config_json=CASE WHEN json_valid(config_json)=1 "
@@ -608,13 +652,28 @@ class _SessionsMixin:
             if not self._is_core_v2_target_json(r["target_json"])
         ]
 
-    def delete_session(self, session_id: str, *, release_ownership: bool = False) -> None:
+    def delete_session(
+        self, session_id: str, *, release_ownership: bool = False,
+        write_guard: EndRecoveryWriteGuard | None = None,
+        prepare_retirement: Callable[[sqlite3.Connection], bool] | None = None,
+        retirement_deadline: float | None = None,
+        retirement_committed: Callable[[], None] | None = None,
+    ) -> None:
+        from .db_end_retirement import release_or_transfer_worktree_ownership_in_tx, remove_retirement_hold_for_deletion
+
         self = cast("Database", self)
-        self.flush()
-        with self._write_lock:
-            conn = self._get_conn()
-            conn.execute("BEGIN IMMEDIATE")
+        if retirement_deadline is None:
+            self.flush()
+        else:
+            self.flush_session_until(session_id, retirement_deadline)
+        with self._write_connection(nowait=retirement_deadline is not None) as conn, ExitStack() as guard:
+            previous_sync = int(conn.execute("PRAGMA synchronous").fetchone()[0]) if release_ownership else None
+            if previous_sync is not None:
+                conn.execute("PRAGMA synchronous=FULL")
             try:
+                conn.execute("BEGIN IMMEDIATE")
+                if write_guard is not None:
+                    guard.enter_context(write_guard())
                 recovery_held = self._retained_recovery_held_predicate(conn)
                 if conn.execute(
                     "SELECT 1 FROM sessions WHERE id=? AND "
@@ -626,6 +685,13 @@ class _SessionsMixin:
                     from .runtime_custody import RuntimeCustodyError
 
                     raise RuntimeCustodyError("Retained runtime custody requires outcome reconciliation")
+                if prepare_retirement is not None and not prepare_retirement(conn):
+                    conn.rollback()
+                    return
+                remove_retirement_hold_for_deletion(
+                    conn, session_id, release_ownership=release_ownership,
+                    retirement_prepared=prepare_retirement is not None,
+                )
                 # Child rows must precede the FK-protected parent deletion.
                 conn.execute("DELETE FROM events WHERE session_id=?", (session_id,))
                 conn.execute("DELETE FROM turns WHERE session_id=?", (session_id,))
@@ -641,14 +707,17 @@ class _SessionsMixin:
                 removed(conn, session_id)
                 conn.execute("DELETE FROM pending_prompts WHERE session_id=?", (session_id,))
                 if release_ownership:
-                    from .placement_resume import release_or_transfer_worktree_ownership_in_tx
-
                     release_or_transfer_worktree_ownership_in_tx(conn, session_id=session_id)
                 conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
                 conn.commit()
+                if retirement_committed is not None:
+                    retirement_committed()
             except BaseException:
                 conn.rollback()
                 raise
+            finally:
+                if previous_sync is not None:
+                    conn.execute(f"PRAGMA synchronous={previous_sync:d}")
 
 
 def find_anchor_cli_custody_holder_in_tx(

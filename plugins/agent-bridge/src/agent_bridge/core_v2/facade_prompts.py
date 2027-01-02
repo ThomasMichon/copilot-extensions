@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -12,6 +13,7 @@ from agent_bridge.session_status import SessionStatus
 
 from .actor import SessionActor, SessionState
 from .session_view import STATE_TO_STATUS, canonical_payload_hash
+from .turn_outcomes import TurnOutcome
 
 if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
@@ -35,6 +37,88 @@ class _TurnHandle:
 class _FacadePromptsMixin:
     """Turn admission, background execution, and durable pending-prompt draining."""
 
+    def _require_turn_writer_available(self) -> None:
+        if cast("CoreV2SessionFacade", self)._registry.turn_retirement_gate.locked():
+            raise ValueError("registry_write_pending: retry the prompt")
+
+    async def _settle_turn(
+        self, session_id: str, turn_index: int, terminal: TurnOutcome, finish: Callable[[], None], *,
+        record_legacy: bool = True,
+    ) -> None:
+        from agent_bridge.committed_cleanup import run_held
+        from agent_bridge.session_host.index_writer import held_wait
+        from .end_retirement import commit_turn_status
+        from .store_identity import store_writer_busy
+        from .transports import TransportUnavailableError
+        from .turn_outcomes import bind_turn, retain_turn_outcome
+
+        facade = cast("CoreV2SessionFacade", self)
+        registry = facade._registry
+        binding = bind_turn(registry, session_id, turn_index)
+        finalized = retained = False
+
+        async def retain() -> bool:
+            nonlocal retained
+            db = facade._legacy_db()
+            if not retained and db is not None and binding is not None:
+                work, interrupted = await held_wait(
+                    lambda: retain_turn_outcome(db, session_id, turn_index, binding, terminal),
+                )
+                try:
+                    work.result()
+                    retained = True
+                except Exception as exc:
+                    if not store_writer_busy(exc):
+                        raise
+                if interrupted:
+                    raise asyncio.CancelledError
+            return retained
+
+        async def persist() -> bool:
+            nonlocal finalized
+            delay = .01
+            while not finalized:
+                if facade._closed:
+                    if not await retain():
+                        raise TransportUnavailableError("session-turn-outcome-custody-unconfirmed")
+                    return True
+                async with registry.turn_retirement_gate:
+                    if facade._closed:
+                        continue
+                    outcome, interrupted = await held_wait(
+                        lambda: commit_turn_status(registry, session_id, turn_index, terminal.status),
+                    )
+                    try:
+                        updated = outcome.result()
+                    except Exception as exc:
+                        if not store_writer_busy(exc):
+                            raise
+                        if interrupted:
+                            raise asyncio.CancelledError from exc
+                    else:
+                        if updated:
+                            if record_legacy and not retained:
+                                facade._record_v2_turn_complete(
+                                    session_id, turn_index, response_text=terminal.response_text,
+                                    thought_text=terminal.thought_text, stop_reason=terminal.stop_reason,
+                                    tool_calls=terminal.tool_calls,
+                                )
+                            finish()
+                        finalized = True
+                        if interrupted:
+                            raise asyncio.CancelledError
+                        return True
+                await retain()
+                await asyncio.sleep(delay)
+                delay = min(.25, delay * 2)
+            return True
+
+        persisted, interrupted = await run_held(persist, "turn-settlement")
+        if interrupted:
+            raise asyncio.CancelledError
+        if persisted is not True:
+            raise TransportUnavailableError("session-turn-settlement-unconfirmed")
+
     async def _run_turn_background(
         self,
         session_id: str,
@@ -55,10 +139,12 @@ class _FacadePromptsMixin:
             )
 
         if _is_interrupted():
-            facade._registry.update_turn_status(session_id, turn_index, "interrupted")
-            event_log.append(
-                "turn_complete",
-                {"turn_index": turn_index, "stop_reason": "interrupted"},
+            def finish_interrupted() -> None:
+                event_log.append("turn_complete", {"turn_index": turn_index, "stop_reason": "interrupted"})
+
+            await self._settle_turn(
+                session_id, turn_index, TurnOutcome("interrupted", "", "", "interrupted"),
+                finish_interrupted, record_legacy=False,
             )
             return {"stop_reason": "interrupted", "turn_index": turn_index}
         start_evt = event_log.append("user_message", {"content": prompt, "turn_index": turn_index})
@@ -71,10 +157,13 @@ class _FacadePromptsMixin:
         dispatch_cursor = start_evt.id
 
         def _on_dispatch() -> None:
+            from .end_retirement import registry_nowait
+
             nonlocal dispatch_cursor
+            with registry_nowait(facade._registry):
+                facade._registry.update_turn_status(session_id, turn_index, "dispatched")
             handle.dispatched = True
             dispatch_cursor = event_log.latest_id
-            facade._registry.update_turn_status(session_id, turn_index, "dispatched")
 
         try:
             result = await actor.submit(
@@ -82,48 +171,34 @@ class _FacadePromptsMixin:
                 dedup_key=dedup_key,
                 cancelled_check=_is_interrupted,
                 on_dispatch=_on_dispatch,
+                dispatch_gate=facade._registry.turn_retirement_gate,
             )
         except Exception as exc:
-            facade._registry.update_turn_status(session_id, turn_index, "failed")
-            facade._sync_record(actor.snapshot())
-            event_log.append("turn_error", {"turn_index": turn_index, "error": str(exc)})
+            error = str(exc)
             emitted = event_log.get_events(dispatch_cursor) if handle.dispatched else []
-            if not any(evt.event in ("error", "turn_complete") for evt in emitted):
+            terminal = TurnOutcome(
+                "failed",
+                "".join(str(evt.data.get("text", "")) for evt in emitted if evt.event == "agent_message"),
+                "".join(str(evt.data.get("text", "")) for evt in emitted if evt.event == "agent_thought"),
+                f"error: {error}",
+            )
+
+            def finish_error() -> None:
+                facade._sync_record(actor.snapshot())
+                event_log.append("turn_error", {"turn_index": turn_index, "error": error})
+                if not any(evt.event in ("error", "turn_complete") for evt in emitted):
+                    event_log.append("error", {"message": error, "turn_index": turn_index})
                 event_log.append(
-                    "error",
-                    {"message": str(exc), "turn_index": turn_index},
+                    "session_state_changed",
+                    {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
                 )
-            facade._record_v2_turn_complete(
-                session_id,
-                turn_index,
-                response_text="".join(
-                    str(evt.data.get("text", "")) for evt in emitted if evt.event == "agent_message"
-                ),
-                thought_text="".join(
-                    str(evt.data.get("text", "")) for evt in emitted if evt.event == "agent_thought"
-                ),
-                stop_reason=f"error: {exc}",
-            )
-            event_log.append(
-                "session_state_changed",
-                {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
-            )
+
+            await self._settle_turn(session_id, turn_index, terminal, finish_error)
             raise
         interrupted_turn = isinstance(result, dict) and (
             result.get("stop_reason") == "interrupted"
             or (result.get("stop_reason") == "cancelled" and _is_interrupted())
         )
-        if interrupted_turn:
-            facade._registry.update_turn_status(session_id, turn_index, "interrupted")
-        else:
-            facade._registry.update_turn_status(session_id, turn_index, "completed")
-        acp_sid = result.get("acp_session_id") if isinstance(result, dict) else None
-        facade._sync_record(
-            actor.snapshot(),
-            acp_session_id=acp_sid if isinstance(acp_sid, str) and acp_sid else None,
-        )
-        # Real AcpClient.send_prompt() already emits canonical turn_complete via
-        # _on_acp_event; emit one here only when the driver did not emit one.
         emitted_during_turn = (
             [] if (interrupted_turn and not handle.dispatched)
             else event_log.get_events(dispatch_cursor)
@@ -133,25 +208,13 @@ class _FacadePromptsMixin:
             if isinstance(result, dict) and result.get("stop_reason")
             else "end_turn"
         )
-        if not any(
-            evt.event == "turn_complete" and not evt.data.get("untracked")
-            for evt in emitted_during_turn
-        ):
-            event_log.append(
-                "turn_complete",
-                {"turn_index": turn_index, "stop_reason": stop_reason},
-            )
         resp_text = "".join(
-            str(evt.data.get("text", ""))
-            for evt in emitted_during_turn
-            if evt.event == "agent_message"
+            str(evt.data.get("text", "")) for evt in emitted_during_turn if evt.event == "agent_message"
         )
         if not resp_text and isinstance(result, dict) and isinstance(result.get("text"), str):
             resp_text = str(result["text"])
         thought_text = "".join(
-            str(evt.data.get("text", ""))
-            for evt in emitted_during_turn
-            if evt.event == "agent_thought"
+            str(evt.data.get("text", "")) for evt in emitted_during_turn if evt.event == "agent_thought"
         )
         raw_tool_calls = result.get("tool_calls") if isinstance(result, dict) else None
         tool_calls = (
@@ -159,18 +222,28 @@ class _FacadePromptsMixin:
             if isinstance(raw_tool_calls, list)
             else None
         )
-        facade._record_v2_turn_complete(
-            session_id,
-            turn_index,
-            response_text=resp_text,
-            thought_text=thought_text,
-            stop_reason=stop_reason,
-            tool_calls=tool_calls,
+        terminal = TurnOutcome(
+            "interrupted" if interrupted_turn else "completed", resp_text, thought_text, stop_reason, tool_calls,
         )
-        event_log.append(
-            "session_state_changed",
-            {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
-        )
+
+        def finish_result() -> None:
+            acp_sid = result.get("acp_session_id") if isinstance(result, dict) else None
+            facade._sync_record(
+                actor.snapshot(),
+                acp_session_id=acp_sid if isinstance(acp_sid, str) and acp_sid else None,
+            )
+            # The real ACP client emits turn_complete; synthesize it only for drivers that did not.
+            if not any(
+                evt.event == "turn_complete" and not evt.data.get("untracked")
+                for evt in emitted_during_turn
+            ):
+                event_log.append("turn_complete", {"turn_index": turn_index, "stop_reason": stop_reason})
+            event_log.append(
+                "session_state_changed",
+                {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
+            )
+
+        await self._settle_turn(session_id, turn_index, terminal, finish_result)
         return result
 
     def _wake_queued_sessions(self) -> None:
@@ -186,7 +259,10 @@ class _FacadePromptsMixin:
         facade = cast("CoreV2SessionFacade", self)
         if facade._closed or facade._is_draining():
             return
-        if facade._is_stopping(session_id) or facade._is_starting(session_id):
+        if (
+            facade._is_stopping(session_id) or facade._is_starting(session_id)
+            or facade._end_assignment_held(session_id)
+        ):
             return
         has_work = (
             facade._registry.peek_next_admitted_turn(session_id) is not None
@@ -194,7 +270,7 @@ class _FacadePromptsMixin:
         )
         if not has_work:
             return
-        if facade._has_active_turn_task(session_id):
+        if facade._has_active_turn_task(session_id) or session_id in facade._reattach_pending:
             return
 
         async def _drain_next() -> None:
@@ -204,13 +280,19 @@ class _FacadePromptsMixin:
             try:
                 async with facade._turn_lock_for(session_id):
                     while True:
-                        if facade._closed or facade._is_draining():
+                        if (
+                            facade._closed or facade._is_draining() or facade._end_assignment_held(session_id)
+                            or session_id in facade._reattach_pending
+                        ):
                             return
                         if facade._is_stopping(session_id) or facade._is_starting(session_id):
                             return
                         if session_id in facade._handoffs_in_progress:
                             return
                         if facade._has_active_turn_task(session_id):
+                            return
+                        if facade._registry.turn_retirement_gate.locked():
+                            facade._schedule_pending_drain(session_id, delay=.25)
                             return
                         record = facade._registry.get(session_id)
                         if record is None or record.state is SessionState.STOPPED:
@@ -232,6 +314,8 @@ class _FacadePromptsMixin:
                                 facade._schedule_managed_message_drain(session_id)
                                 return
                         actor = await facade._ensure_actor_for_record(record)
+                        if actor.awaiting_passive_retry:
+                            return
                         snap = actor.snapshot()
                         if snap.state is SessionState.RUNNING:
                             return
@@ -239,7 +323,7 @@ class _FacadePromptsMixin:
                         # so a recovery failure never discards the prompt.
                         if snap.state is SessionState.DISCONNECTED or actor.driver is None:
                             try:
-                                snap = await actor.ensure()
+                                snap = await actor.ensure(background_drain=True)
                                 facade._sync_record(snap)
                                 await facade._adopt_if_reattached(
                                     session_id,
@@ -257,7 +341,13 @@ class _FacadePromptsMixin:
                             next_delay = min(max(delay * 2.0, 0.25), 5.0)
                             facade._schedule_pending_drain(session_id, delay=next_delay)
                             return
-                        if facade._closed or facade._is_draining():
+                        if (
+                            facade._closed or facade._is_draining() or facade._end_assignment_held(session_id)
+                            or session_id in facade._reattach_pending or actor.awaiting_passive_retry
+                        ):
+                            return
+                        if facade._registry.turn_retirement_gate.locked():
+                            facade._schedule_pending_drain(session_id, delay=.25)
                             return
                         if admitted is not None:
                             facade._start_turn_task(
@@ -365,8 +455,13 @@ class _FacadePromptsMixin:
             raise DaemonDrainingError("turn")
         from agent_bridge.acp_turn_continuity import flush_superseded_out_of_turn
 
-        flush_superseded_out_of_turn(actor)
         p_hash = canonical_payload_hash({"prompt": prompt})
+        if dedup_key is not None:
+            replay = facade._peek_existing_turn_key(session_id, dedup_key, p_hash)
+            if replay is not None:
+                return replay
+        self._require_turn_writer_available()
+        flush_superseded_out_of_turn(actor)
         turn_index, is_new = facade._registry.allocate_turn_index(
             session_id,
             prompt=prompt,
@@ -459,12 +554,39 @@ class _FacadePromptsMixin:
             SessionStoppingError,
         )
 
+        def require_not_retiring() -> None:
+            if facade._end_assignment_held(sid):
+                raise SessionStoppingError(
+                    f"{SessionStoppingError.code}: Session {sid} has an unresolved retirement"
+                )
+
+        if facade._end_assignment_held(sid):
+            if dedup_key is not None and (
+                expected_native_session_id is None
+                or (expected_native_session_id and expected_native_session_id == record.acp_session_id)
+            ):
+                existing = facade._peek_existing_turn_key(
+                    sid, dedup_key, canonical_payload_hash({"prompt": prompt}),
+                )
+                if existing is not None:
+                    return existing
+            require_not_retiring()
         if facade._is_stopping(sid):
             raise SessionStoppingError(
                 f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
             )
         if facade._is_starting(sid):
             raise ValueError(f"Session {sid} is starting, not idle")
+        if facade._registry.turn_retirement_gate.locked():
+            if expected_native_session_id is not None and (
+                not expected_native_session_id or record.acp_session_id != expected_native_session_id
+            ):
+                raise ValueError("expected_native_mismatch: retained native conversation changed")
+            if dedup_key is not None:
+                replay = facade._peek_existing_turn_key(sid, dedup_key, canonical_payload_hash({"prompt": prompt}))
+                if replay is not None:
+                    return replay
+            self._require_turn_writer_available()
 
         facade._active_v2_admissions += 1
         try:
@@ -486,7 +608,9 @@ class _FacadePromptsMixin:
                     busy_after = await facade._is_adopted_turn_live(
                         sid, pre_actor, recover_disconnected=True
                     )
+                    require_not_retiring()
                     if facade._turn_generations.get(sid, 0) != admitted_gen:
+                        self._require_turn_writer_available()
                         turn_idx, _ = facade._registry.allocate_turn_index(
                             sid,
                             prompt=prompt,
@@ -510,6 +634,8 @@ class _FacadePromptsMixin:
 
                     raise DaemonDrainingError("turn")
                 if facade._turn_generations.get(sid, 0) != admitted_gen:
+                    require_not_retiring()
+                    self._require_turn_writer_available()
                     turn_idx, _ = facade._registry.allocate_turn_index(
                         sid,
                         prompt=prompt,
@@ -542,6 +668,7 @@ class _FacadePromptsMixin:
                     if existing_turn is not None:
                         return existing_turn
 
+                require_not_retiring()
                 actor = await facade._ensure_actor_for_record(fresh)
                 snap = actor.snapshot()
                 if facade._is_stopping(sid, actor=actor):
@@ -562,6 +689,7 @@ class _FacadePromptsMixin:
                     from agent_bridge.adopted_turn import AdoptedTurnBusyError
 
                     raise AdoptedTurnBusyError(f"Session {sid} is running, not idle")
+                require_not_retiring()
                 snap = actor.snapshot()
                 if facade._is_stopping(sid, actor=actor):
                     raise SessionStoppingError(
@@ -628,8 +756,6 @@ class _FacadePromptsMixin:
         try:
             async with facade._turn_lock_for(sid):
                 fresh = facade._require_record(sid)
-                actor = await facade._ensure_actor_for_record(fresh)
-                snap = actor.snapshot()
                 if dedup_key is not None:
                     existing_turn = facade._peek_existing_turn_key(
                         sid,
@@ -637,13 +763,22 @@ class _FacadePromptsMixin:
                         canonical_payload_hash({"prompt": prompt}),
                     )
                     if existing_turn is not None:
+                        existing_actor = facade._engine.get_actor(sid)
+                        state = existing_actor.snapshot().state if existing_actor is not None else fresh.state
                         return {
                             "queued": False,
                             "turn_index": existing_turn,
-                            "status": STATE_TO_STATUS[snap.state].value,
+                            "status": STATE_TO_STATUS[state].value,
                             "session_id": sid,
                         }
-                if facade._is_stopping(sid, actor=actor):
+                if facade._end_assignment_held(sid):
+                    raise SessionStoppingError(
+                        f"{SessionStoppingError.code}: Session {sid} has an unresolved retirement"
+                    )
+                self._require_turn_writer_available()
+                actor = await facade._ensure_actor_for_record(fresh)
+                snap = actor.snapshot()
+                if facade._is_stopping(sid, actor=actor) or facade._end_assignment_held(sid):
                     raise SessionStoppingError(
                         f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
                     )
@@ -654,10 +789,11 @@ class _FacadePromptsMixin:
                     )
                 adopted_busy = False if is_starting else await facade._is_adopted_turn_live(sid, actor)
                 snap = actor.snapshot()
-                if facade._is_stopping(sid, actor=actor):
+                if facade._is_stopping(sid, actor=actor) or facade._end_assignment_held(sid):
                     raise SessionStoppingError(
                         f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
                     )
+                self._require_turn_writer_available()
                 is_starting = facade._is_starting(sid, actor=actor)
                 if not is_starting and snap.state is SessionState.STOPPED:
                     raise SessionStoppedError(

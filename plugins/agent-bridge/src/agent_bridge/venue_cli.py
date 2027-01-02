@@ -186,7 +186,7 @@ def _cmd_deploy(
     held_lock: Any | None = None,
     auto_adopt_request: dict[str, Any] | None = None,
 ) -> None:
-    from zdd import breadcrumb, routing
+    from zdd import breadcrumb, diagnostics, routing
     from zdd.cutover import CutoverOrchestrator, CutoverResult
     from zdd.cutover_lock import CutoverLock, CutoverLockedError
 
@@ -307,6 +307,8 @@ def _cmd_deploy(
     ):
         raise ValueError("serving reconcile cannot force retirement or replace conditional recovery")
     if conditional is not None:
+        from dataclasses import replace
+
         from zdd.conditional import run_conditional_cutover
 
         if routing_dir is None:
@@ -314,7 +316,9 @@ def _cmd_deploy(
         if getattr(args, "force", False) or getattr(args, "recover", False):
             raise ValueError("conditional deployment cannot force retirement or run legacy recovery")
         result = run_conditional_cutover(
-            routing_dir, version=__version__, request=conditional,
+            routing_dir, version=__version__, request=replace(
+                conditional, require_publication_admission=True, require_storage_attestation=True,
+            ),
             health_timeout=args.health_timeout, drain_timeout=args.drain_timeout,
             lock_timeout=getattr(args, "lock_timeout", None),
             refuse_old=lambda active: forwarded_skip if active_route_is_forward(active) else None,
@@ -504,7 +508,17 @@ def _cmd_deploy(
             make_client=lambda owner: BridgeClient(
                 owner.base_url, token, timeout=2, connect_grace=0,
             ),
+            source_retirement_db=Path(cfg.db_path).expanduser(),
         )
+
+    def preflight_serving() -> str | None:
+        if candidate is None:
+            return None
+        try:
+            candidate.verify_health(core._service_health_on_port(candidate.port, host=host))
+        except Exception as exc:
+            return f"successor identity changed before publication ({type(exc).__name__})"
+        return None
 
     def refuse_serving(active: dict[str, Any] | None) -> str | None:
         assert serving is not None
@@ -516,10 +530,9 @@ def _cmd_deploy(
         refusal = serving.refuse(active)
         if refusal or candidate is None or successor_published:
             return refusal
-        try:
-            candidate.verify_health(core._service_health_on_port(candidate.port, host=host))
-        except Exception as exc:
-            return f"successor identity changed before publication ({type(exc).__name__})"
+        process = candidate.process
+        if process is None or process.wait(0.0) or diagnostics.process_start_time(process.pid) != process.start_time:
+            return "successor identity changed before publication"
         if auto_adopt_request is not None:
             from .auto_adopt_gates import check_auto_adopt_selection_fast
             from .install_paths import install_dir
@@ -554,16 +567,24 @@ def _cmd_deploy(
     def run_cutover(held_lock: CutoverLock | None = None) -> CutoverResult:
         nonlocal ordinary_predecessor, unconfirmed_previous
         if serving is None:
-            healing = routing.reap_stale_active(config_dir(), service="agent-bridge")
-            if str(healing.get("reason", "")).startswith("error:"):
-                return CutoverResult(ok=False, error=f"routing reconciliation failed: {healing['reason']}")
-            table = routing.read_table(config_dir(), strict=True) or {}
-            routing._validate_endpoint_rows(table)
+            import sqlite3
+            from .routing_state import repair_retirement_safe_route
+
+            try:
+                table = repair_retirement_safe_route(Path(config_dir()), Path(cfg.db_path).expanduser()).table
+                routing._validate_endpoint_rows(table)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                return CutoverResult(ok=False, error=f"routing reconciliation refused ({type(exc).__name__})")
             raw = table.get("active")
             ordinary_predecessor = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
             if ordinary_predecessor is None and isinstance(table.get("previous"), dict):
                 unconfirmed_previous = table["previous"]
-        routing_adapter: Any = None
+        from .routing_state import RetirementPublicationRouting
+
+        routing_adapter: Any = RetirementPublicationRouting(
+            routing, Path(config_dir()), Path(cfg.db_path).expanduser(),
+            preflight=preflight_serving if serving is not None else None,
+        )
         if auto_adopt_request is not None:
             from .auto_adopt_gates import revalidate_auto_adopt_request
             from .install_paths import install_dir
@@ -576,10 +597,12 @@ def _cmd_deploy(
             class _LeasedRoutingProxy:
                 """Hold installer publication lease outside routing lock on forward publish only."""
 
+                # ZDD uses the canonical routing identity to capture its native publication witness.
                 _wrapped = routing
+                _publication = routing_adapter or routing
 
                 def __getattr__(self, name: str) -> Any:
-                    return getattr(routing, name)
+                    return getattr(self._wrapped, name)
 
                 def publish_active_with_previous_guarded(
                     self, *p_args: Any, **p_kwargs: Any,
@@ -597,10 +620,10 @@ def _cmd_deploy(
                                 raise routing.ActivePublicationRefused(
                                     f"auto-adopt forward admission refused ({defer_reason})"
                                 )
-                            return routing.publish_active_with_previous_guarded(
+                            return self._publication.publish_active_with_previous_guarded(
                                 *p_args, **p_kwargs,
                             )
-                    return routing.publish_active_with_previous_guarded(
+                    return self._publication.publish_active_with_previous_guarded(
                         *p_args, **p_kwargs,
                     )
 

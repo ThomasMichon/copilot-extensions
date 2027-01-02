@@ -145,6 +145,47 @@ def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Case:
     return tmp_path, old, events, handle, snapshot, request, orch
 
 
+@pytest.mark.parametrize("captured", [False, True])
+def test_conditional_publication_refuses_before_routing_or_draining(case: Case, captured: bool) -> None:
+    from contextlib import AbstractContextManager, nullcontext
+
+    root, old, events, _handle, snapshot, request, orch = case
+
+    def refuse(owner: Endpoint) -> AbstractContextManager[Callable[[], str | None]]:
+        assert owner == old
+        assert present(routing.read_table(root))["active"] == old.to_dict()
+        return nullcontext(lambda: "fixture: incumbent store held")
+
+    if captured:
+        snapshot = replace(snapshot, publication_admission=refuse)
+    result = orch.run(conditional=replace(
+        request, capture_runtime=lambda _: snapshot, require_publication_admission=True,
+    ))
+    assert not result.ok and not result.committed
+    assert ("store held" if captured else "store admission unavailable") in (result.error or "")
+    assert present(routing.read_table(root))["active"] == old.to_dict()
+    assert "drain" not in events and "shutdown" not in events
+
+
+def test_conditional_storage_admission_is_bound_to_the_routing_root(case: Case) -> None:
+    from contextlib import nullcontext
+
+    from zdd.conditional import BoundPublicationAdmission
+
+    root, old, events, _handle, snapshot, request, orch = case
+    borrowed = BoundPublicationAdmission(
+        root / "other", lambda: None, lambda _: pytest.fail("borrowed admission was used"),
+    )
+    snapshot = replace(snapshot, publication_admission=lambda _: nullcontext(borrowed))
+    result = orch.run(conditional=replace(
+        request, capture_runtime=lambda _: snapshot, require_storage_attestation=True,
+    ))
+    assert not result.ok and not result.committed
+    assert "different routing root" in (result.error or "")
+    assert present(routing.read_table(root))["active"] == old.to_dict()
+    assert "drain" not in events and "shutdown" not in events
+
+
 def test_conditional_cutover_accepts_native_bsd_birth(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
     root, _old, events, _handle, _snapshot, request, orch = case
     monkeypatch.setattr("zdd.diagnostics.process_start_time", lambda pid: f"{pid * 10}:22")

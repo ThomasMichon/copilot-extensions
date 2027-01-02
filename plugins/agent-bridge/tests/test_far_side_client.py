@@ -66,7 +66,13 @@ async def _server(
     handle: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
 ) -> AsyncIterator[int]:
     """A loopback listener standing in for a forward whose far end misbehaves."""
-    server = await asyncio.start_server(handle, _LOOPBACK, 0)
+    async def close_after_reply(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await handle(reader, writer)
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(close_after_reply, _LOOPBACK, 0)
     try:
         yield server.sockets[0].getsockname()[1]
     finally:
@@ -203,6 +209,106 @@ def _pong(**changes: Any) -> bytes:
     return json.dumps(value).encode()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opted_in", [False, True])
+async def test_attachment_inspection_does_not_change_standard_v2_pong(opted_in: bool) -> None:
+    async with _host(v2_attachment_evidence=opted_in) as (_host_instance, port):
+        auth, expected = _auth(), _expected(port)
+        ordinary = await client.inspect(_LOOPBACK, port, auth, expected)
+        assert ordinary["state"] == "responsive"
+        assert set(ordinary["snapshot"]) == set(client._SNAPSHOT_KEYS)
+        extension = await client.inspect(_LOOPBACK, port, auth, expected, include_attachment=True)
+        if opted_in:
+            assert extension["state"] == "responsive"
+            assert extension["snapshot"][inspection.ATTACHMENT_EPOCH] is None
+        else:
+            assert extension["state"] != "responsive"
+
+
+@pytest.mark.asyncio
+async def test_ordinary_attach_keeps_legacy_preference_wire_on_opted_host() -> None:
+    from agent_remote_driver.session_preferences import execution_receipt, validate_receipt
+
+    child = _FakeChild()
+    receipt = execution_receipt([], None, child.pid)
+    async with _host(child, preference_receipt=receipt, v2_attachment_evidence=True) as (_host_instance, port):
+        reader, writer = await asyncio.open_connection(_LOOPBACK, port)
+        try:
+            await host_auth.client_handshake(reader, writer, _auth(), _expected(port), purpose="attach", last_acked=0)
+            hello = await proto.read_message(reader)
+            assert hello is not None and hello[0] is proto.MsgType.HELLO
+            assert validate_receipt(json.loads(hello[1][16:]), child.pid) == receipt
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+def test_optional_hello_epoch_preserves_receipt_and_prefix() -> None:
+    from agent_remote_driver.session_preferences import MAX_RECEIPT_BYTES, execution_receipt
+
+    receipt = execution_receipt([], None, 4242)
+    padding = MAX_RECEIPT_BYTES - len(json.dumps({**receipt, "reason": ""}))
+    large = {**receipt, "reason": "x" * padding}
+    old_wire = inspection.hello_payload(3, 4242, large, attachment_epoch=None)
+    assert len(old_wire) == MAX_RECEIPT_BYTES + 16
+    hello, epoch = client._parse_hello(inspection.hello_payload(3, 4242, large, attachment_epoch=1))
+    assert (hello.max_seq, hello.child_pid, hello.preference_receipt, epoch) == (3, 4242, large, None)
+
+    malformed = old_wire[:16] + json.dumps({
+        inspection.ATTACHMENT_EPOCH: True,
+        "preference_receipt": receipt,
+    }).encode()
+    hello, epoch = client._parse_hello(malformed)
+    assert (hello.max_seq, hello.child_pid, hello.preference_receipt, epoch) == (3, 4242, receipt, None)
+
+
+def test_pong_attachment_field_must_match_requested_mode() -> None:
+    with pytest.raises(fs.FarSideError, match="bad-reply"):
+        client.parse_pong(_pong(attachment_epoch=1), _auth(), _pong_expected(), "d" * 32)
+    with pytest.raises(fs.FarSideError, match="bad-reply"):
+        client.parse_pong(_pong(), _auth(), _pong_expected(), "d" * 32, include_attachment=True)
+    observed = client.parse_pong(
+        _pong(attachment_epoch=None), _auth(), _pong_expected(), "d" * 32, include_attachment=True,
+    )
+    assert observed["attachment_epoch"] is None
+
+
+@pytest.mark.asyncio
+async def test_old_host_refuses_attachment_evidence_without_displacing_front(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(host_auth, "PURPOSES", frozenset({"inspect", "attach", "terminate"}))
+    child = _FakeChild()
+    async with _host(child, lifetime_policy="acp") as (host, port):
+        auth, expected = _auth(), _expected(port)
+        child.stdout.feed_data(b'{"jsonrpc":"2.0","method":"session/update"}\n')
+        async def first_frame() -> None:
+            while host.max_seq < 1:
+                await asyncio.sleep(.005)
+
+        await asyncio.wait_for(first_frame(), 2)
+        first = await client.open_attach(_LOOPBACK, port, auth, expected, last_acked=1)
+        front = host._front
+        assert front is not None and host.ack_cursor == 1
+        try:
+            with pytest.raises(fs.FarSideError):
+                await client.open_attach(_LOOPBACK, port, auth, expected, last_acked=0, include_attachment=True)
+            assert host._front is front and not front.closed and host.ack_cursor == 1
+        finally:
+            await first.client.close()
+
+        async def detached() -> None:
+            while host._front is not None:
+                await asyncio.sleep(.005)
+
+        await asyncio.wait_for(detached(), 2)
+        later = await client.open_attach(_LOOPBACK, port, auth, expected, last_acked=1)
+        try:
+            assert later.attachment_epoch is None and host._front is not front and host.ack_cursor == 1
+        finally:
+            await later.client.close()
+
+
 def _pong_expected() -> host_auth.HostIdentity:
     return fs.expected_identity(
         port=40000, host_pid=4000, host_start_ticks=77,
@@ -309,6 +415,25 @@ async def test_terminate_returns_the_verified_terminal_ack(
         assert await client.terminate(_LOOPBACK, port, _auth(), _expected(port)) == (
             "complete", 0,
         )
+
+
+@pytest.mark.asyncio
+async def test_terminate_can_refuse_dispatch_after_host_authentication() -> None:
+    child = _FakeChild()
+    entered = False
+
+    async def refuse_dispatch() -> None:
+        nonlocal entered
+        entered = True
+        raise RuntimeError("fixture refused dispatch")
+
+    async with _host(child) as (_host_obj, port):
+        with pytest.raises(fs.FarSideError, match="rejected"):
+            await client.terminate(_LOOPBACK, port, _auth("ff" * 32), _expected(port), before_dispatch=refuse_dispatch)
+        assert not entered and not child.killed
+        with pytest.raises(RuntimeError, match="fixture refused dispatch"):
+            await client.terminate(_LOOPBACK, port, _auth(), _expected(port), before_dispatch=refuse_dispatch)
+        assert entered and not child.killed
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,10 @@ if TYPE_CHECKING:
     from .session_manager import SessionManager
 
 
+def drain_gate_changed() -> dict[str, Any]:
+    return {"drained": False, "clean": False, "forced": False, "reason": "drain_gate_changed"}
+
+
 class _SessionDrainGateMixin:
     _draining: bool
     _draining_since: float | None
@@ -40,6 +44,13 @@ class _SessionDrainGateMixin:
     def is_draining(self) -> bool:
         """True once drain() has begun -- new sessions/turns are refused."""
         return self._draining
+
+    @property
+    def drain_gate_revision(self) -> int:
+        return getattr(self, "_drain_gate_revision", 0)
+
+    def ordinary_drain_gate_matches(self, revision: int) -> bool:
+        return self._draining and not self._drain_private and self.drain_gate_revision == revision
 
     def set_draining(
         self, value: bool, *, reason: str | None = None, source: str | None = None,
@@ -76,6 +87,7 @@ class _SessionDrainGateMixin:
         if value == self._draining:
             return
         self._draining = value
+        self._drain_gate_revision = self.drain_gate_revision + 1
         db = getattr(self, "_db", None) or getattr(self, "db", None)
         wakeup = getattr(db, "live_inbox_wakeup", None)
         if wakeup is not None:

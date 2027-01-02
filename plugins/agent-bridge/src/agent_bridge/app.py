@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from . import telemetry
 from .app_agent_roster import start_agent_roster_cache, stop_agent_roster_cache
 from .app_lifecycle import lifespan, start_credential_relay as _start_credential_relay
-from .app_supersession import release_own_host_claims, retire_previous_daemon, source_self_retire_ready
+from .app_supersession import exact_end_reattach_options, release_own_host_claims, retire_previous_daemon, source_self_retire_ready
 from .app_supersession import (
     owns_generation as _owns_generation, recover_owned_cold as _recover_owned_cold,
     same_daemon as _same_daemon, self_retire_settings as _self_retire_settings,
@@ -29,6 +29,7 @@ from .loop_governance import LoopGovernance
 from .owned_passes import cancel_all as cancel_owned_passes
 from .relay_activation import RelayOwnershipLost
 from .relay_recovery import arm_relay_recovery, stop_relay_recovery
+from .retirement_store import bind_runtime_retirement_store
 from .served_live_sessions import LiveSessionSource, served_view
 from .session_manager import session_manager_from_config
 from .transport import shutdown_ssh
@@ -182,6 +183,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     from . import __version__ as _ver, lifecycle_hooks
     from .app_lifecycle import close_database
     from .install_paths import install_dir
+    from .runtime_version import record_startup_version
     from .source_start import _check_ordinary_selection, _publish_selected_route
 
     cfg = app.state.config
@@ -191,13 +193,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     publish_on_ready = getattr(app.state, "publish_on_ready", False) and not independent_source
     if publish_on_ready:
         _check_ordinary_selection(install_dir(), _ver)
-    # Only the primary publishes its running version; the elevated sub-daemon
-    # shares the runtime dir and would otherwise clobber the primary marker.
-    if getattr(cfg, "enable_credential_relay", True) and not independent_source:
-        from .runtime_version import write_running_version
-
-        write_running_version()
-
     db_path = Path(cfg.db_path).expanduser()
     db = Database(db_path)
     db.start_writer()
@@ -212,6 +207,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         mgr = session_manager_from_config(db, cfg, read_only_rehydrate=True)
     else:
         mgr = session_manager_from_config(db, cfg, defer_rehydrate=defer_sessions)
+    if independent_source or publish_on_ready or defer_sessions:
+        from .session_runtime import bind_exact_end_writer_route
+        bind_exact_end_writer_route(mgr, port=getattr(app.state, "bound_port", None))
     app.state.deferred_cold_start = None
     if defer_sessions:
         from .config import config_dir as _root
@@ -221,20 +219,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             mgr, _root(), getattr(app.state, "bound_port", cfg.port),
             shutting_down=lambda: bool(getattr(app.state, "shutting_down", False)))
     app.state.session_manager = mgr
-    # Record/stage this process's real generation_id -- see
-    # runtime_version.py's own module docstring for the full rationale (why
-    # this file not /health, and why a passive successor stages rather than
-    # writes the canonical marker directly). Role signal is_subdaemon(), NOT
-    # enable_credential_relay -- the latter is user-configurable persisted
-    # config, so a relay-disabled NORMAL primary must still record directly.
     from .elevated import is_subdaemon
-    from .runtime_version import record_manager_generation_id, stage_manager_generation_id
-    if is_subdaemon():
-        pass  # shares the primary's runtime dir, never promoted -- skip.
-    elif getattr(app.state, "passive", False) or independent_source:
-        stage_manager_generation_id(mgr)
-    else:
-        record_manager_generation_id(mgr)
     governance = LoopGovernance()
     app.state.loop_governance = governance
     from .agent_registry_resolver import AgentResolver
@@ -256,11 +241,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state._relay_needs_probe = True
     app.state._relay_recovery_task = None
 
-    # The launch path reserved the serving socket before entering lifespan.
-    # Publish that concrete endpoint before topology, relay, or remote recovery
-    # work so clients immediately follow this generation and the prior active
-    # daemon becomes legacy. A passive ZDD cutover instance stays silent: its
-    # orchestrator owns the health-gated routing flip.
     published_endpoint = None
     previous_endpoint = None
     if publish_on_ready:
@@ -271,11 +251,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         from zdd import routing
 
         _bound_port = getattr(app.state, "bound_port", cfg.port)
-        await asyncio.to_thread(lifecycle_hooks.startup_sweep, config_dir())
+        await asyncio.to_thread(lifecycle_hooks.startup_sweep, config_dir(), database=db_path)
         try:
+            await asyncio.to_thread(bind_runtime_retirement_store, db, _bound_port, mgr)
             published_endpoint, previous_endpoint = await asyncio.to_thread(
                 _publish_selected_route, install_dir(), config_dir(), bind=cfg.bind,
                 port=_bound_port, pid=_os.getpid(), version=_ver, require_selector=False,
+                source_retirement_db=db_path,
             )
         except ForwardedRouteRefused as exc:
             await close_database(db)
@@ -289,28 +271,42 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "Cannot start agent-bridge without publishing its active endpoint"
             ) from exc
 
+    stage_version = defer_sessions or independent_source
+    records_version = not is_subdaemon()
+
+    async def _record_startup_marker() -> None:
+        if records_version:
+            await asyncio.to_thread(
+                record_startup_version, mgr, published=published_endpoint, stage=stage_version,
+                write_without_generation=getattr(cfg, "enable_credential_relay", True),
+            )
+
+    if stage_version:
+        await _record_startup_marker()
+
     app.state.cold_recovery_ready = previous_endpoint is None and not independent_source
     app.state.relay_predecessor = previous_endpoint
     app.state.cold_predecessor = None
-    # Reattach to any Session Hosts that survived a prior frontend restart
-    # (goal 3), instead of leaving those sessions STOPPED. Best-effort and, per
-    # its own contract, it MUST NOT block daemon startup -- yet awaiting it here
-    # did: a *slow* far-side authority recovery (an unreachable remote venue can
-    # stall reattach for the whole remote-recovery budget, ~30s) delayed serving
-    # and could push startup past the self-watchdog grace (#166), triggering a
-    # reap/restart flap and a stale active.json (dotfiles #1932 / the upstream
-    # flapping report). Run it as a background task so the daemon serves
-    # immediately; surviving sessions reattach concurrently, moments after
-    # startup. The task is cancelled on shutdown.
     async def _reattach_session_hosts_bg() -> None:
+        from .core_v2.facade import CoreV2SessionFacade
         if getattr(app.state, "passive", False):
             return  # passive: ATTACHing would disconnect the old generation
         try:
+            reattach_options = exact_end_reattach_options(app, mgr, published_endpoint)
             if source_published is not None:
                 await source_published.wait()
-            n = await mgr.reattach_session_hosts(
-                recover_cold=app.state.cold_recovery_ready,
-            )
+                reattach_options = app.state.source_exact_end_reattach_options
+            elif reattach_options:
+                await asyncio.shield(readiness_task)
+                if not app.state.ready:
+                    return
+            if isinstance(mgr, CoreV2SessionFacade):
+                n = await mgr.reattach_session_hosts(
+                    recover_cold=app.state.cold_recovery_ready,
+                    exact_end_write_guard=reattach_options.get("exact_end_write_guard"),
+                )
+            else:
+                n = await mgr.reattach_session_hosts(recover_cold=app.state.cold_recovery_ready)
             if n:
                 logging.getLogger("agent-bridge").info(
                     "Reattached %d session(s) to surviving Session Hosts", n)
@@ -330,9 +326,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             logging.getLogger("agent-bridge").warning("Retiring Session Host target reservation failed", exc_info=True)
     if not getattr(app.state, "passive", False):
         (_mark_pending := getattr(mgr, "mark_startup_reattach_pending", None)) and _mark_pending()
-    reattach_task = asyncio.create_task(_reattach_session_hosts_bg())
-    app.state.cold_initial_recovery_task = reattach_task
-
     relay_start_lock = asyncio.Lock()
 
     async def _ensure_relay(*, bind_retry_timeout: float | None = None) -> bool:
@@ -376,6 +369,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 start_worktree_cache(app, resolver, cfg, governance)
 
                 if independent_source or defer_sessions or not cfg.enable_credential_relay:
+                    if defer_sessions:
+                        await asyncio.to_thread(bind_runtime_retirement_store, db, app.state.bound_port, mgr)
                     await _start_credential_relay(app, start_listener=False)
                     log.info(
                         "TCP credential relay deferred or disabled for this daemon; "
@@ -397,6 +392,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     "agent-bridge ready (port=%s, db=%s, sessions=%d)",
                     cfg.port, db_path, session_count,
                 )
+                if not stage_version:
+                    await _record_startup_marker()
                 app.state.ready = True
                 return
             except asyncio.CancelledError:
@@ -413,6 +410,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 retry_delay = min(retry_delay * 2, 5.0)
 
     readiness_task = asyncio.create_task(_initialize_readiness())
+    reattach_task = asyncio.create_task(_reattach_session_hosts_bg())
+    app.state.cold_initial_recovery_task = reattach_task
     if not getattr(app.state, "background_readiness", False):
         await readiness_task
         if app.state.readiness_error:

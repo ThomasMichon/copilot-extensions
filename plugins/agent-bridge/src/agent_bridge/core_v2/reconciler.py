@@ -150,6 +150,7 @@ class RegistrationReconciler:
         self._attach_fn = attach_fn
         self._unclosed_tunnels: dict[str, list[TunnelHandle]] = {}
         self._cleanup_locks: dict[str, list[Any]] = {}
+        self._retirement_cleanup: dict[str, asyncio.Task[bool]] = {}
 
     def _borrow_cleanup_lock(self, session_id: str) -> asyncio.Lock:
         entry = self._cleanup_locks.get(session_id)
@@ -216,6 +217,19 @@ class RegistrationReconciler:
         """Attempt to settle all retained unclosed tunnels across all sessions."""
         for session_id in list(self._unclosed_tunnels):
             await self._settle_unclosed_tunnels(session_id)
+
+    async def settle_retained_tunnels(self, session_id: str, *, timeout: float) -> bool:
+        from agent_bridge.session_host.deferred_cleanup import retain_cleanup
+
+        task = self._retirement_cleanup.get(session_id)
+        if task is None:
+            if not self._unclosed_tunnels.get(session_id):
+                return True
+            task = retain_cleanup(asyncio.create_task(self._settle_unclosed_tunnels(session_id)))
+            self._retirement_cleanup[session_id] = task
+            task.add_done_callback(lambda _: self._retirement_cleanup.pop(session_id, None))
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        return bool(done) and task.result()
 
     async def reconcile_once(
         self,

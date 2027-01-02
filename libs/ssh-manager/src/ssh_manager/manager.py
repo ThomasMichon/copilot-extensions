@@ -32,7 +32,8 @@ from .confirmed_forwards import (
     ForwardConfirmationError, confirm_session_forwards, session_forward_pairs,
 )
 from .connection_info import ConnectionInfo as ConnectionInfo
-from .connection_info import carrier_transport_identity as _carrier_transport_identity
+from .connection_info import DirectConnectionRetirement, carrier_transport_identity as _carrier_transport_identity
+from .connection_info import BeforeInput, GuardedInputCleanupStarted, capture_before_deadline, hangup_stdio, write_guarded_input
 from .forward_ownership import MULTIPLEX_OFF_OPTIONS, owned_forward_args
 from .manager_redaction import (
     HostPolicy,
@@ -147,6 +148,7 @@ class ConnectionManager:
         # Host keys ever used under the policy: it stays on for them, whoever calls.
         self._redacted_hosts = frozenset()
         self._connections: dict[str, ConnectionInfo] = {}
+        self._direct_retirement = DirectConnectionRetirement()
         self._carriers: dict[str, PersistentCarrier] = {}
         self._carrier_hosts: dict[str, str] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -177,6 +179,7 @@ class ConnectionManager:
         *,
         preserve_existing_forwards: bool = False,
         confirm_session_remote_forwards: bool = False,
+        retry_retired_direct: bool = False,
         redact_diagnostics: Policy = False,
     ) -> ConnectionInfo:
         """Ensure a master connection exists for the given host.
@@ -187,11 +190,17 @@ class ConnectionManager:
         Multiplexed callers may require acknowledgement of session forwards
         separately from any profile forwarding. Direct connections do not
         provide this confirmation.
+        Set ``retry_retired_direct`` only when the caller owns the pending
+        disconnect and may retry its cleanup before reconnecting.
         ``redact_diagnostics``: see the class docstring.
         """
         redact = redact_diagnostics
         lock = await self._get_lock(host)
         async with lock:
+            if host in self._direct_retirement.pending:
+                if not retry_retired_direct:
+                    raise RuntimeError("SSH disconnect is pending")
+                await self._finish_direct_disconnect_unlocked(host, redact)
             existing = self._connections.get(host)
             forwards = (
                 list(existing.port_forwards)
@@ -490,20 +499,22 @@ class ConnectionManager:
         command: str,
         timeout: float | None = 60.0,
         input_bytes: bytes | None = None,
+        before_input: BeforeInput | None = None,
         *,
         on_output: Callable[[str, bytes], None] | None = None,
         redact_diagnostics: Policy = False,
     ) -> CommandResult:
         """Run a command over the multiplexed (or direct) SSH connection.
 
-        When ``input_bytes`` is given it is written to the remote command's
-        stdin instead of embedding large payloads in the command line.
-
+        ``input_bytes`` is written to remote stdin. With ``before_input``, the
+        remote command must wait for a valid complete payload before acting.
         Returns a CommandResult with stdout, stderr, exit code, and
         timeout status. Does not raise on nonzero exit -- call
         result.check() if you want exceptions. ``redact_diagnostics``: see the
         class docstring; the result itself is returned as-is.
         """
+        if before_input is not None and input_bytes is None:
+            raise ValueError("before_input requires input_bytes")
         redact = redact_diagnostics
         if host not in self._connections:
             raise RuntimeError(
@@ -512,7 +523,6 @@ class ConnectionManager:
 
         info = self._connections[host]
         args = self._mux_ssh_args(info)
-        # The command's selected lifetime includes a fresh direct-mode SSH dial.
         if timeout is not None and "ConnectTimeout=15" in args:
             args[args.index("ConnectTimeout=15")] = (
                 f"ConnectTimeout={max(1, math.ceil(timeout))}"
@@ -521,10 +531,10 @@ class ConnectionManager:
         args.append(command)
 
         log.debug("exec_command on %s: %s", shown(redact, host), shown(redact, command))
-
         started = time.monotonic()
+        deadline = None if timeout is None or before_input is None else started + timeout
         try:
-            proc = await create_ssh_subprocess(
+            proc = await info.spawn_owned(create_ssh_subprocess(
                 *args,
                 config=info.config,
                 stdin=(
@@ -536,11 +546,18 @@ class ConnectionManager:
                 stderr=asyncio.subprocess.PIPE,
                 env=info.env,
                 **redaction_kwargs(redact),
-            )
+            ))
 
             timed_out = False
             try:
-                info.child_processes.append(proc)
+                if before_input is not None:
+                    await write_guarded_input(
+                        info, proc, input_bytes, await self._get_lock(host), lambda: self._connections.get(host) is info,
+                        before_input, deadline, functools.partial(_terminate_process_tree, proc, redact=redact),
+                    )
+                    input_bytes = None
+                elif self._connections.get(host) is not info:
+                    raise RuntimeError("SSH connection retired before command input")
                 if on_output is None:
                     capture = proc.communicate(input=input_bytes)
                 else:
@@ -548,10 +565,12 @@ class ConnectionManager:
                     capture = communicate_progress(
                         proc, input_bytes=input_bytes, on_output=on_output,
                     )
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(capture, timeout=timeout)
+                stdout_bytes, stderr_bytes = await capture_before_deadline(capture, deadline, timeout)
+            except GuardedInputCleanupStarted:
+                raise
             except (TimeoutError, asyncio.TimeoutError):
                 await _terminate_process_tree(proc, redact=redact)
-                stdout_bytes, stderr_bytes = await proc.communicate()
+                stdout_bytes, stderr_bytes = (b"", b"") if deadline is not None else await proc.communicate()
                 timed_out = True
             except asyncio.CancelledError:
                 await _terminate_process_tree(proc, redact=redact)
@@ -560,8 +579,7 @@ class ConnectionManager:
                 await _terminate_process_tree(proc, redact=redact)
                 raise
             finally:
-                if proc in info.child_processes and proc.returncode is not None:
-                    info.child_processes.remove(proc)
+                info.release_settled(proc)
 
             result = CommandResult(
                 stdout=stdout_bytes.decode(errors="replace").rstrip(),
@@ -570,8 +588,6 @@ class ConnectionManager:
                 timed_out=timed_out,
             )
         except BaseException as exc:
-            # Direct mode: a spawn that raises, or a cancelled exec, is still a
-            # logged dial -- unless redacted (the entry names the host and error).
             if not info.multiplexed and not redact:
                 from .dial_log import account_of, record
 
@@ -632,7 +648,7 @@ class ConnectionManager:
         # (its spawn; the long-lived channel's later life is the caller's).
         dial = Dial(host, "stdio_channel", account=account_of(info.env)) if not info.multiplexed else None
         with dial or contextlib.nullcontext():
-            proc = await create_ssh_subprocess(
+            proc = await info.spawn_owned(create_ssh_subprocess(
                 *args,
                 config=info.config,
                 stdin=asyncio.subprocess.PIPE,
@@ -647,13 +663,15 @@ class ConnectionManager:
                 # teardown signals only the ssh process tree -- never the parent's
                 # group. Windows uses taskkill /T against the root pid.
                 limit=_STDIO_CHANNEL_LIMIT_BYTES,
-            )
+            ))
             if dial is not None:
                 # Only the spawn is known here: ssh hasn't connected yet, so not "ok"
                 # (an auth/tunnel failure can still end the child moments later).
                 dial.outcome = "spawned"
 
-        info.child_processes.append(proc)
+        if self._connections.get(host) is not info:
+            await _terminate_process_tree(proc)
+            raise RuntimeError("SSH connection retired before channel opened")
         return proc
 
     async def direct_stdio_command(
@@ -753,20 +771,10 @@ class ConnectionManager:
         grace: float = 2.0,
     ) -> None:
         """Close a stdio channel by EOF, then reap its isolated SSH tree."""
-        if proc.stdin is not None and not proc.stdin.is_closing():
-            proc.stdin.close()
-            try:
-                await proc.stdin.wait_closed()
-            except (AttributeError, ConnectionError, OSError):
-                pass
-        if proc.returncode is None:
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=grace)
-            except (TimeoutError, asyncio.TimeoutError):
-                await terminate_ssh_process_tree(proc)
+        await hangup_stdio(proc, grace, terminate_ssh_process_tree)
         info = self._connections.get(host)
-        if info is not None and proc in info.child_processes:
-            info.child_processes.remove(proc)
+        if info is not None:
+            info.release_settled(proc)
 
     async def acquire_carrier(
         self,
@@ -899,12 +907,19 @@ class ConnectionManager:
         }
 
     @policy_exit("close")
-    async def disconnect(self, host: str, *, redact_diagnostics: Policy = False) -> None:
-        """Tear down the master connection for a host (``redact_diagnostics``:
-        see the class docstring)."""
+    async def disconnect(self, host: str, *, redact_diagnostics: Policy = False, require_exit: bool = False) -> None:
+        """Disconnect a host; require_exit retains a quiesced direct connection until reap."""
         lock = await self._get_lock(host)
         async with lock:
-            await self._disconnect_unlocked(host, redact=redact_diagnostics)
+            if require_exit or host in self._direct_retirement.pending:
+                await self._finish_direct_disconnect_unlocked(host, redact_diagnostics)
+            else:
+                await self._disconnect_unlocked(host, redact=redact_diagnostics)
+
+    async def _finish_direct_disconnect_unlocked(self, host: str, redact: Policy) -> None:
+        await self._direct_retirement.disconnect(
+            host, self._connections, self._carriers, functools.partial(_terminate_process_tree, redact=redact),
+        )
 
     async def _disconnect_unlocked(self, host: str, *, redact: Policy = False) -> None:
         """Disconnect without acquiring the lock (caller holds it)."""
@@ -980,6 +995,6 @@ class ConnectionManager:
 
     async def disconnect_all(self) -> None:
         """Disconnect all hosts. Use during shutdown."""
-        hosts = list(self._connections.keys())
+        hosts = tuple(dict.fromkeys((*self._connections, *self._direct_retirement.pending)))
         for host in hosts:
             await self.disconnect(host)

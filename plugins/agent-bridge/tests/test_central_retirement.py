@@ -11,8 +11,10 @@ from pathlib import Path
 import os
 import sys
 import textwrap
+import time
 from types import ModuleType, SimpleNamespace
 from typing import Any, Protocol
+from unittest.mock import AsyncMock, Mock
 import urllib.request
 
 import pytest
@@ -50,9 +52,16 @@ def generations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generations:
     )
     calls: list[str | tuple[str, float]] = []
 
+    def open_successor(pid: int, start_time: str) -> process_exit.ProcessExitReference:
+        assert pid in (202, 303) and start_time == str(pid)
+        return process_exit.ProcessExitReference(pid, start_time, lambda _: False, lambda: None)
+
+    monkeypatch.setattr(process_exit, "open_process", open_successor)
+
     class Pin:
         def __init__(self, pid: int, birth: str) -> None:
             assert pid in (101, 202) and birth == f"native:{pid}"
+            self.signaled = False
 
         def __enter__(self) -> Pin:
             calls.append("pin")
@@ -63,7 +72,11 @@ def generations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generations:
 
         def exited(self, timeout: float = 0) -> bool:
             calls.append(("wait", timeout))
-            return False
+            return self.signaled
+
+        def request_termination(self) -> None:
+            calls.append("request-central")
+            self.signaled = True
 
         def terminate(self, timeout: float = 5) -> None:
             calls.append(("terminate-central", timeout))
@@ -103,6 +116,263 @@ def test_unresponsive_predecessor_is_forced_through_native_central_pin(generatio
         "pin", ("wait", 0), ("wait", 5.0),
         ("terminate-central", 5.0), "close",
     ]
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retained: bool,
+) -> None:
+    from agent_bridge import retirement_store
+    from agent_bridge.db import Database
+    from agent_bridge.routing_state import RetirementPublicationRouting, repair_retirement_safe_route
+    from test_retirement_store import retain_fixture_deletion
+
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    path = tmp_path / "bridge.db"
+    older = routing.publish_active(tmp_path, bind="127.0.0.1", port=31000, pid=300, process_start_time="300")
+    crashed, _ = routing.publish_active_with_previous(
+        tmp_path, bind="127.0.0.1", port=31001, pid=301, process_start_time="301", demote_existing=True,
+    )
+    monkeypatch.setattr(routing, "_listening", lambda _host, port: port == older.port)
+    monkeypatch.setattr(process_exit, "open_process", lambda pid, birth: process_exit.ProcessExitReference(
+        pid, birth, lambda _timeout: False, lambda: None,
+    ))
+    observe = Mock(side_effect=lambda pid, birth: (pid, birth) == (crashed.pid, crashed.process_start_time))
+    monkeypatch.setattr(process_exit, "observe_original_exit", observe)
+    db = Database(path)
+    try:
+        monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+        db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
+        operations = retain_fixture_deletion(db, "held") if retained else None
+        for endpoint in (older, crashed):
+            with monkeypatch.context() as native_owner:
+                native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: endpoint.pid)
+                retirement_store.bind_retirement_store(db, endpoint.port, operations=operations)
+        observed = repair_retirement_safe_route(tmp_path, path).table
+        if not retained:
+            assert observed["active"]["pid"] == older.pid
+            return
+        assert observed["active"] == crashed.to_dict()
+        assert observed["previous"] == older.to_dict()
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: 302)
+            retirement_store.bind_retirement_store(db, 31002, operations=operations)
+        active, prior = RetirementPublicationRouting(routing, tmp_path, path).publish_active_with_previous_guarded(
+            tmp_path, bind="127.0.0.1", port=31002, pid=302, process_start_time="302",
+            expected_active=crashed, demote_existing=True,
+        )
+        assert observe.call_count == 2
+        observe.assert_called_with(crashed.pid, crashed.process_start_time)
+        assert prior == crashed
+        assert (routing.read_table(tmp_path) or {})["active"] == active.to_dict()
+        assert db.exact_end_worktree_held("held")
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("operation", ["publish", "source", "retire"])
+def test_busy_routing_lock_does_not_hold_retirement_writer(
+    generations: Generations, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_bridge import central_retirement, source_start
+    from agent_bridge.db import Database
+    from agent_bridge.routing_state import RetirementPublicationRouting
+
+    root, old, new, client, calls = generations
+    path = root / "bridge.db"
+    monkeypatch.setattr(source_start, "_publication_lease_for", lambda _: contextlib.nullcontext())
+    monkeypatch.setattr(source_start, "_check_selection", lambda *_: None)
+
+    def try_effect() -> None:
+        if operation == "retire":
+            result = central_retirement.retire_predecessor(root, old, new, make_client=client, source_retirement_db=path)
+            assert result == {"exit_confirmed": False, "reason": "RoutingLockTimeout"}
+        else:
+            with pytest.raises(routing.RoutingLockTimeout):
+                if operation == "source":
+                    source_start._publish_selected_route(
+                        root, root, bind="127.0.0.1", port=41003, pid=303, version="fixture",
+                        source_retirement_db=path,
+                    )
+                else:
+                    RetirementPublicationRouting(routing, root, path).publish_active_with_previous_guarded(
+                        root, bind="127.0.0.1", port=41003, pid=303, expected_active=new,
+                    )
+
+    db = Database(path)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with routing.routing_lock(root, deadline=time.monotonic() + 1):
+                pool.submit(try_effect).result(timeout=1)
+                with contextlib.closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as writer:
+                    writer.execute("BEGIN IMMEDIATE")
+        assert (routing.read_table(root) or {})["active"] == new.to_dict()
+        assert "request-central" not in calls
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("race", ["steady", "route-changed", "lock-contended", "previous-exited", "previous-reused"])
+def test_stale_route_repair_probes_before_writer_lock_and_compares_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str,
+) -> None:
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_bridge import retirement_store
+    from agent_bridge.db import Database
+    from agent_bridge.routing_state import repair_retirement_safe_route
+
+    path = tmp_path / "bridge.db"
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    older = routing.publish_active(tmp_path, bind="127.0.0.1", port=31000, pid=300, process_start_time="300")
+    crashed, _ = routing.publish_active_with_previous(
+        tmp_path, bind="127.0.0.1", port=31001, pid=301, process_start_time="301", demote_existing=True,
+    )
+    monkeypatch.setattr(process_exit, "observe_original_exit", Mock(return_value=True))
+    def open_previous(pid: int, birth: str) -> process_exit.ProcessExitReference:
+        assert (pid, birth) == (older.pid, older.process_start_time)
+        if race == "previous-reused":
+            raise ProcessLookupError("fixture: different native birth")
+        return process_exit.ProcessExitReference(pid, birth, lambda _timeout: race == "previous-exited", lambda: None)
+
+    monkeypatch.setattr(process_exit, "open_process", open_previous)
+    probes: list[int] = []
+
+    def listening(_host: str, port: int) -> bool:
+        probes.append(port)
+        with contextlib.closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+        if race == "route-changed" and port == crashed.port:
+            routing.publish_active(tmp_path, bind="127.0.0.1", port=31002, pid=302, process_start_time="302")
+        return port == older.port
+
+    monkeypatch.setattr(routing, "_listening", listening)
+    db = Database(path)
+    try:
+        monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+        for endpoint in (older, crashed):
+            with monkeypatch.context() as native_owner:
+                native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: endpoint.pid)
+                retirement_store.bind_retirement_store(db, endpoint.port, operations=None)
+        if race == "lock-contended":
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with routing.routing_lock(tmp_path, deadline=time.monotonic() + 1):
+                    contended = pool.submit(repair_retirement_safe_route, tmp_path, path).result(timeout=1)
+                    with contextlib.closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as writer:
+                        writer.execute("BEGIN IMMEDIATE")
+            assert contended.table["active"] == crashed.to_dict()
+        else:
+            result = repair_retirement_safe_route(tmp_path, path)
+            if race in ("previous-exited", "previous-reused"):
+                assert result.promoted is None and result.table["active"] == crashed.to_dict()
+            else:
+                assert result.table["active"]["pid"] == (302 if race == "route-changed" else older.pid)
+        assert probes == [crashed.port, older.port]
+    finally:
+        db.close()
+
+
+def test_source_fallback_refuses_retirement_hold_committed_during_native_wait(
+    generations: Generations, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.central_retirement import retire_predecessor
+    from agent_bridge.db import Database
+    from agent_bridge import retirement_store
+    from agent_procutil import process_retirement
+
+    root, old, new, client, calls = generations
+    path = root / "bridge.db"
+    db = Database(path)
+    try:
+        monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: old.pid)
+            retirement_store.bind_retirement_store(db, old.port, operations=None)
+        db.create_session("held", "held", None, str(root), "local", "idle", time.time())
+
+        def claim_at_wait(_process: Any, timeout: float = 0) -> bool:
+            if timeout:
+                assert db.retain_worktree_for_exact_end("held")
+            return False
+
+        monkeypatch.setattr(process_retirement.PinnedProcess, "exited", claim_at_wait)
+        outcome = retire_predecessor(root, old, new, make_client=client, source_retirement_db=path)
+        assert outcome["exit_confirmed"] is False
+        assert outcome["detail"] == "exact retirement keeps predecessor active"
+        assert ("terminate-central", 5.0) not in calls
+        assert "request-central" not in calls
+        assert db.exact_end_worktree_held("held")
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("matching_store", [False, True])
+def test_source_fallback_keeps_the_writer_slot_only_during_the_central_signal(
+    generations: Generations, monkeypatch: pytest.MonkeyPatch, matching_store: bool,
+) -> None:
+    import sqlite3
+
+    from agent_bridge.central_retirement import retire_predecessor
+    from agent_bridge.db import Database
+    from agent_bridge import retirement_store
+    from agent_procutil import process_retirement
+
+    root, old, new, client, calls = generations
+    path = root / "bridge.db"
+    db = Database(path)
+    try:
+        monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"fixture:{pid}")
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: old.pid)
+            retirement_store.bind_retirement_store(db, old.port, operations=None)
+    finally:
+        db.close()
+    normal_health = client.health
+
+    def try_writer_slot() -> None:
+        conn = sqlite3.connect(path, timeout=.05)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        finally:
+            conn.close()
+
+    def health(instance: FixtureClient) -> dict[str, Any]:
+        try_writer_slot()
+        return normal_health(instance)
+
+    def signal(_pin: Any) -> None:
+        assert calls[-1] == ("wait", 5.0)
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            try_writer_slot()
+        calls.append("source-central-signal")
+
+    def exited(_pin: Any, timeout: float = 0) -> bool:
+        if calls[-1] == "source-central-signal":
+            assert timeout == 5.0
+            try_writer_slot()
+            return True
+        calls.append(("wait", timeout))
+        return False
+
+    monkeypatch.setattr(client, "health", health)
+    monkeypatch.setattr(process_retirement.PinnedProcess, "request_termination", signal, raising=False)
+    monkeypatch.setattr(process_retirement.PinnedProcess, "exited", exited)
+    requested = path
+    if not matching_store:
+        requested = root / "incoming" / "bridge.db"
+        Database(requested).close()
+    outcome = retire_predecessor(root, old, new, make_client=client, source_retirement_db=requested)
+    if matching_store:
+        assert outcome == {"exit_confirmed": True, "forced": True}
+        assert "source-central-signal" in calls
+    else:
+        assert outcome["exit_confirmed"] is False
+        assert outcome["detail"] == retirement_store.STORE_UNCONFIRMED
+        assert "source-central-signal" not in calls
 
 
 @pytest.mark.parametrize("old_exited", [False, True])
@@ -305,11 +575,72 @@ def test_successor_health_lost_during_exit_wait_preserves_predecessor(
     assert ("terminate-central", 5.0) not in calls
 
 
+@pytest.mark.parametrize("shared_database", [False, True])
+def test_exited_successor_with_unchanged_birth_cannot_retire_predecessor(
+    generations: Generations, monkeypatch: pytest.MonkeyPatch, shared_database: bool,
+) -> None:
+    from agent_bridge import retirement_store
+    from agent_bridge.central_retirement import retire_predecessor
+    from agent_bridge.db import Database
+
+    root, old, new, client, calls = generations
+    path = root / "bridge.db" if shared_database else None
+    if path is not None:
+        db = Database(path)
+        try:
+            monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"native:{pid}")
+            with monkeypatch.context() as native_owner:
+                native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: old.pid)
+                retirement_store.bind_retirement_store(db, old.port, operations=None)
+        finally:
+            db.close()
+    live = True
+    released = Mock()
+    observed: list[float] = []
+    real_lock = routing.routing_lock
+
+    def open_successor(pid: int, start_time: str) -> process_exit.ProcessExitReference:
+        assert (pid, start_time) == (new.pid, new.process_start_time)
+        assert live
+
+        def wait(timeout: float) -> bool:
+            observed.append(timeout)
+            return not live
+
+        return process_exit.ProcessExitReference(pid, start_time, wait, released)
+
+    @contextlib.contextmanager
+    def lock(*args: Any, **kwargs: Any) -> Iterator[None]:
+        nonlocal live
+        with real_lock(*args, **kwargs):
+            live = False
+            yield
+
+    original_health = client.health
+
+    def health(self: FixtureClient) -> dict[str, Any]:
+        assert live
+        return original_health(self)
+
+    monkeypatch.setattr(process_exit, "open_process", open_successor)
+    monkeypatch.setattr(routing, "routing_lock", lock)
+    monkeypatch.setattr(client, "health", health)
+    outcome = retire_predecessor(root, old, new, make_client=client, source_retirement_db=path)
+    assert outcome == {"exit_confirmed": False, "reason": "RuntimeError", "detail": "central successor is not ready"}
+    assert "request-central" not in calls and ("terminate-central", 5.0) not in calls
+    assert observed == [0.0]
+    released.assert_called_once_with()
+    assert (routing.read_table(root) or {})["active"] == new.to_dict()
+
+
 @pytest.mark.parametrize("case", [
     "normal",
     "stale-active",
     "slow-reattach",
     "unknown-previous",
+    "retirement-held",
+    "held-unknown-previous",
+    "held-exited-previous",
     pytest.param(
         "interrupted",
         marks=[pytest.mark.portfolio_tier("T2"), pytest.mark.effect("filesystem"), pytest.mark.effect("process")],
@@ -319,27 +650,54 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
     generations: Generations, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     case: str,
 ) -> None:
-    from agent_bridge import __main__ as core, config, venue_cli
+    from agent_bridge import __main__ as core, config, retirement_store, venue_cli
     from agent_bridge import client as client_module
+    from agent_bridge.db import Database
 
-    root, _, _, _, calls = generations
+    root, _, current, _, calls = generations
+    path = root / "bridge.db"
+    known_writers = [current]
     monkeypatch.setattr(routing, "_listening", lambda _host, port: port != 41003)
     monkeypatch.setattr(routing, "_pid_alive", lambda pid: pid in (101, 202, 303))
     if case == "stale-active":
-        routing.publish_active_with_previous(
+        crashed, _ = routing.publish_active_with_previous(
             root, bind="127.0.0.1", port=41003, pid=404, version="dead",
             process_start_time="404", demote_existing=True,
         )
+        known_writers.append(crashed)
         monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, _birth: pid == 404)
-    if case == "unknown-previous":
+        monkeypatch.setattr(process_exit, "open_process", lambda pid, birth: process_exit.ProcessExitReference(
+            pid, birth, lambda _timeout: False, lambda: None,
+        ))
+    if case in ("unknown-previous", "held-unknown-previous", "held-exited-previous"):
         table = routing.read_table(root)
         assert table is not None
         active = routing.Endpoint.from_dict(table["active"])
         assert active is not None
-        previous = replace(active, pid=None, process_start_time=None)
+        previous = active if case == "held-exited-previous" else replace(active, pid=None, process_start_time=None)
         routing._atomic_write(routing.routing_table_path(root), {"previous": previous.to_dict()})
+        if case == "held-exited-previous":
+            monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, birth: (pid, birth) == (202, "202"))
+    database = Database(path)
+    try:
+        from test_retirement_store import retain_fixture_deletion
+
+        monkeypatch.setattr(retirement_store, "birth_identity", lambda pid: f"native:{pid}")
+        operations = None
+        if case in ("retirement-held", "held-unknown-previous", "held-exited-previous"):
+            database.create_session("held", "held", None, str(root), "local", "idle", time.time())
+            if case == "held-exited-previous":
+                operations = retain_fixture_deletion(database, "held")
+            else:
+                assert database.retain_worktree_for_exact_end("held")
+        for writer in known_writers:
+            with monkeypatch.context() as native_owner:
+                native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: writer.pid)
+                retirement_store.bind_retirement_store(database, writer.port, operations=operations)
+    finally:
+        database.close()
     monkeypatch.setattr(config, "config_dir", lambda: root)
-    monkeypatch.setattr(config, "load_config", lambda: SimpleNamespace(bind="127.0.0.1"))
+    monkeypatch.setattr(config, "load_config", lambda: SimpleNamespace(bind="127.0.0.1", db_path=path))
     monkeypatch.setattr(config, "load_or_create_auth_token", lambda: "fixture-token")
     monkeypatch.setattr(core, "_active_endpoint_is_forward", lambda: False)
     monkeypatch.setattr(core, "_reap_abandoned_passive", lambda *_: {})
@@ -348,10 +706,33 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
         core, "_ensure_retired_daemon_exited",
         lambda *_: pytest.fail("ordinary deploy cannot use legacy tree retirement"),
     )
-    monkeypatch.setattr(
-        core, "_launch_bridge_daemon",
-        lambda *_a, **_kw: SimpleNamespace(pid=303, poll=lambda: None),
-    )
+    class Candidate:
+        pid = 303
+        terminated = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+            calls.append("candidate-refused")
+
+        def poll(self) -> int | None:
+            return 0 if self.terminated else None
+
+        def wait(self, timeout: float | None = None) -> int:
+            assert self.terminated
+            return 0
+
+    def launch_fixture(argv: list[str], **_kwargs: Any) -> Candidate:
+        candidate = Candidate()
+        incoming_db = Database(path)
+        try:
+            with monkeypatch.context() as native_owner:
+                native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: candidate.pid)
+                retirement_store.bind_retirement_store(incoming_db, int(argv[argv.index("--port") + 1]), operations=operations)
+        finally:
+            incoming_db.close()
+        return candidate
+
+    monkeypatch.setattr(core, "_launch_bridge_daemon", launch_fixture)
 
     class Response:
         status = 200
@@ -378,6 +759,7 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
             return {
                 "status": "ok", "ready": True, "service": "agent-bridge",
                 "slot": {"pid": 303, "role": "active", "active": active},
+                "credential_relay_ready": True,
             }
 
         def shutdown(self) -> dict[str, Any]:
@@ -390,10 +772,10 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
             pytest.fail("an interrupted no-drain deploy cannot release another drain gate")
 
         def adopt_relay(self) -> dict[str, bool]:
-            if case == "unknown-previous":
+            if case == "held-exited-previous":
                 calls.append("relay-unconfirmed")
                 return {"adopted": False}
-            assert ("terminate-central", 5.0) in calls
+            assert "request-central" in calls
             calls.append("relay")
             return {"adopted": True}
 
@@ -411,6 +793,7 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
             return {"reattached": 1}
 
     monkeypatch.setattr(client_module, "BridgeClient", Client)
+    monkeypatch.setattr(core, "_service_health_on_port", lambda *_a, **_kw: Client().health())
     args = core.build_parser().parse_args(["--json", "deploy"])
     if case == "interrupted":
         from agent_procutil import spawn_sync_in_kill_on_close_job
@@ -428,7 +811,7 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
                 original_start(pid) if pid == os.getpid() else str(pid)
             )
             config.config_dir = lambda: root
-            config.load_config = lambda: SimpleNamespace(bind="127.0.0.1")
+            config.load_config = lambda: SimpleNamespace(bind="127.0.0.1", db_path=root / "bridge.db")
             config.load_or_create_auth_token = lambda: "fixture-token"
             routing._listening = lambda *_: True
             routing._pid_alive = lambda *_: True
@@ -471,14 +854,28 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
         assert not json.loads(capsys.readouterr().out).get("refused")
     with pytest.raises(SystemExit) as result:
         venue_cli._cmd_deploy(args)
-    assert result.value.code == 0
     outcome = json.loads(capsys.readouterr().out)
+    if case in ("retirement-held", "unknown-previous", "held-unknown-previous"):
+        assert result.value.code != 0 and not outcome["ok"]
+        route = routing.read_table(root) or {}
+        if case == "retirement-held":
+            assert "retirement keeps the current predecessor active" in outcome["error"]
+            assert route["active"]["pid"] == 202
+        else:
+            assert retirement_store.STORE_UNCONFIRMED in outcome["error"]
+            assert route.get("active") is None and route["previous"]["pid"] is None
+        assert "request-central" not in calls and "relay" not in calls
+        return
+    assert result.value.code == 0
     assert outcome["ok"]
-    if case == "unknown-previous":
-        assert outcome["retirement_pending"]
-        assert outcome["predecessor_cleanup"]["exit_confirmed"] is False
-        assert calls == ["relay-unconfirmed"]
-        assert outcome["old_port"] is None
+    if case == "held-exited-previous":
+        assert (routing.read_table(root) or {})["active"]["pid"] == 303
+        assert "request-central" not in calls
+        retained = Database(path)
+        try:
+            assert retained.exact_end_worktree_held("held")
+        finally:
+            retained.close()
         return
     assert outcome["old_port"] == 41002
     assert outcome["predecessor_cleanup"] == {"exit_confirmed": True, "forced": True}
@@ -650,10 +1047,41 @@ async def test_selected_start_does_not_wait_forever_for_predecessor(
     app = FastAPI()
     app.state.independent_runtime_start = True
     app.state.auth_token = "fixture-token"
+    app.state.config = SimpleNamespace(db_path=root / "bridge.db")
     await asyncio.wait_for(app_module._retire_previous_daemon(app, old, new), 2)
     assert calls == [
         ("self-retire-wait", 1.0), "bounded-retirement", "recover", "close-reference",
     ]
+
+
+@pytest.mark.asyncio
+async def test_selected_start_does_not_replace_marker_after_route_changes(
+    generations: Generations, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import runtime_version, source_start
+
+    root, old, new, _, _ = generations
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(root))
+    monkeypatch.setattr(source_start, "_check_selection", lambda *_: None)
+    marker = root / runtime_version.RUNNING_VERSION_FILE
+    expected: list[bytes] = []
+
+    def publish_then_replace(*_args: Any, **_kwargs: Any) -> tuple[routing.Endpoint, routing.Endpoint]:
+        routing.publish_active(root, bind=new.bind, port=new.port + 1, pid=404, process_start_time="404")
+        runtime_version.write_running_version(root, pid=404, version="new-owner", generation_id="newer-generation")
+        expected.append(marker.read_bytes())
+        return new, old
+
+    monkeypatch.setattr(source_start, "_publish_selected_route", publish_then_replace)
+    monkeypatch.setattr("agent_bridge.app._retire_previous_daemon", AsyncMock())
+    app = FastAPI()
+    app.state.uvicorn_server = SimpleNamespace(started=True, should_exit=False)
+    app.state.config = SimpleNamespace(bind=new.bind, enable_credential_relay=False, db_path=root / "bridge.db")
+    app.state.bound_port = new.port
+    app.state.ready = True
+    app.state.session_manager = SimpleNamespace(_generation_id="stale-generation")
+    await source_start.complete_source_start(app, asyncio.Event(), None)
+    assert len(expected) == 1 and marker.read_bytes() == expected[0]
 
 
 @pytest.mark.asyncio
@@ -688,8 +1116,12 @@ async def test_selected_start_adopts_relay_before_slow_host_reattach(
         raise TimeoutError("slow remote host must not hold relay adoption")
 
     monkeypatch.setattr(app_module, "_retire_previous_daemon", retired)
+    from agent_bridge.db import Database
+
+    path = root / "bridge.db"
+    Database(path).close()
     state = SimpleNamespace(
-        config=SimpleNamespace(bind="127.0.0.1", enable_credential_relay=True),
+        config=SimpleNamespace(bind="127.0.0.1", enable_credential_relay=True, db_path=path),
         ready=True, shutting_down=False, bound_port=new.port,
         uvicorn_server=SimpleNamespace(started=True, should_exit=False),
         session_manager=SimpleNamespace(reattach_session_hosts=reattach),

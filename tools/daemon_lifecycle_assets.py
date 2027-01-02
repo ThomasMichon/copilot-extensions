@@ -21,8 +21,8 @@ def lifecycle_archive(repo: Path) -> bytes:
         raise ValueError("lifecycle source package missing or redirected")
     members = {"__main__.py": _ENTRYPOINT}
     for source in sorted(package.glob("*.py")):
-        # The asynchronous foreground API is provided by the installed wheel, not the shell bootstrap.
-        if source.name in {"_build_native.py", "async_foreground.py"}:
+        # Installed process-stream APIs are not used by the shell bootstrap.
+        if source.name in {"_build_native.py", "async_foreground.py", "command_pipe.py"}:
             continue
         if source.is_symlink() or not source.is_file():
             raise ValueError("lifecycle source is not an ordinary Python file")

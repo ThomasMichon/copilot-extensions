@@ -22,6 +22,7 @@ from .actor_types import SessionState
 if TYPE_CHECKING:
     from .actor import SessionActor
     from .facade import CoreV2SessionFacade
+    from .session_view import CoreV2SessionRecord
 
 
 def mark_startup_reattach_pending(facade: CoreV2SessionFacade) -> None:
@@ -31,10 +32,19 @@ def mark_startup_reattach_pending(facade: CoreV2SessionFacade) -> None:
     status while ``reattach_session_hosts()`` is still reconnecting surviving
     Session Hosts asynchronously.
     """
-    for record in facade._registry.list_all():
+    from .end_startup import mark_startup_receipt_debt
+
+    records = facade._registry.list_all()
+    mark_startup_receipt_debt(facade, records)
+    for record in records:
         if record.state is SessionState.STOPPED and not record.background_recovery_enabled:
             continue
         facade._reattach_pending.add(record.session_id)
+
+
+def mark_passive_retry(facade: CoreV2SessionFacade, actor: SessionActor) -> None:
+    if not facade._closed and facade._engine.get_actor(actor.session_id) is actor:
+        facade._reattach_pending.add(actor.session_id)
 
 
 def sync_effective_state(facade: CoreV2SessionFacade, snap: Any) -> SessionState:
@@ -321,15 +331,31 @@ async def inspect_adopted_hosts_due(
     )
     if eff_budget <= 0.0:
         return []
+    from .end_startup import reconcile_startup_receipts_locked, retirement_safe_reattach, startup_end_candidates
 
-    async def _retry_reattach_pending(sid: str, rec: Any) -> tuple[bool | None, Any, Any]:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + eff_budget
+
+    def retry_is_current(sid: str, stop_seq: int) -> bool:
+        return (
+            not facade._closed and sid in facade._reattach_pending
+            and facade._stop_seqs().get(sid, 0) == stop_seq
+            and not facade._is_stopping(sid) and not facade._is_starting(sid)
+        )
+
+    async def _reattach_with_admission(
+        sid: str, rec: CoreV2SessionRecord, retry_stop_seq: int,
+    ) -> tuple[bool | None, Any, Any]:
         from agent_bridge.placement_resume import v2_resume_placement_guard
 
         try:
+            if await asyncio.to_thread(facade._end_assignment_held, sid):
+                return None, None, None
             eff_actor = await facade._ensure_actor_for_record(rec)
-            retry_stop_seq = facade._stop_seqs().get(sid, 0)
+            if not retry_is_current(sid, retry_stop_seq):
+                return None, None, None
             with v2_resume_placement_guard(facade, rec, actor=eff_actor):
-                snap = await eff_actor.try_reattach(passive=True)
+                snap = await eff_actor.try_reattach(passive=True, background_retry=False)
                 if snap is not None:
                     reattached_driver = eff_actor.driver
                     acp_sid, adopted_ok = await complete_reattached_host_adoption(
@@ -364,10 +390,39 @@ async def inspect_adopted_hosts_due(
             return None, None, None
         return None, None, None
 
+    async def _retry_reattach_pending(
+        rec: CoreV2SessionRecord, census: asyncio.Task[set[str] | None], stop_seq: int,
+    ) -> tuple[bool | None, Any, Any]:
+        preparations = await asyncio.shield(census)
+        sid = rec.session_id
+        if preparations is None or not retry_is_current(sid, stop_seq):
+            return None, None, None
+        async with retirement_safe_reattach(
+            facade, rec, prepare=sid in preparations, timeout=deadline - loop.time(),
+        ) as allowed:
+            lock = facade._turn_lock_for(sid)
+            if not allowed or lock.locked():
+                return None, None, None
+            async with lock:
+                fresh = facade._registry.get(sid)
+                if (
+                    fresh is not None and fresh.created_at == rec.created_at
+                    and fresh.launch_id == rec.launch_id and fresh.venue_id == rec.venue_id
+                    and retry_is_current(sid, stop_seq)
+                    and await reconcile_startup_receipts_locked(
+                        facade, fresh, restore_progress=True, timeout=deadline - loop.time(),
+                        is_current=lambda: loop.time() < deadline and retry_is_current(sid, stop_seq),
+                    )
+                ):
+                    return await _reattach_with_admission(sid, fresh, stop_seq)
+        return None, None, None
+
     async def _probe_existing(sid: str, eff_actor: SessionActor, eff_driver: Any) -> tuple[bool | None, Any, Any]:
         return (await probe_adopted_turn_state(facade, sid, eff_actor), eff_actor, eff_driver)
 
-    probes: dict[asyncio.Task[tuple[bool | None, Any, Any]], tuple[str, Any, Any, Any, Any, int, bool]] = {}
+    ProbeTag = tuple[str, Any, Any, Any, Any, int, bool]
+    probes: dict[asyncio.Task[tuple[bool | None, Any, Any]], ProbeTag] = {}
+    reattach_due: list[tuple[CoreV2SessionRecord, ProbeTag]] = []
     for sid in sorted(_adopted_candidate_ids(facade)):
         rec = facade._registry.get(sid)
         actor = facade._engine.get_actor(sid)
@@ -388,9 +443,7 @@ async def inspect_adopted_hosts_due(
             if adopted_turn.backed_off(holder):
                 continue
             stop_seq = facade._stop_seqs().get(sid, 0)
-            probes[asyncio.ensure_future(_retry_reattach_pending(sid, rec))] = (
-                sid, actor, driver, client, holder, stop_seq, True,
-            )
+            reattach_due.append((rec, (sid, actor, driver, client, holder, stop_seq, True)))
             continue
         if actor is None:
             if rec.state is SessionState.STOPPED:
@@ -413,19 +466,29 @@ async def inspect_adopted_hosts_due(
             False,
         )
 
-    if not probes:
+    tasks: set[asyncio.Task[Any]] = set(probes)
+    if reattach_due:
+        census = asyncio.create_task(startup_end_candidates(
+            facade, [rec for rec, _tag in reattach_due], timeout=deadline - loop.time(),
+        ))
+        tasks.add(census)
+        for rec, tag in reattach_due:
+            retry = asyncio.create_task(_retry_reattach_pending(rec, census, tag[5]))
+            probes[retry] = tag
+            tasks.add(retry)
+    if not tasks:
         return []
 
     try:
-        done, pending = await asyncio.wait(probes, timeout=eff_budget)
+        done, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
     except BaseException:
-        unfinished = [t for t in probes if not t.done()]
+        unfinished = [t for t in tasks if not t.done()]
         for task in unfinished:
             task.cancel()
         if unfinished:
             with contextlib.suppress(BaseException):
                 await asyncio.wait(unfinished, timeout=adopted_turn._CANCEL_GRACE_S)
-        for task in probes:
+        for task in tasks:
             if task.done() and not task.cancelled():
                 with contextlib.suppress(BaseException):
                     task.exception()
@@ -521,6 +584,10 @@ async def stop_session_if_quiescent(
     """Atomically stop ``sid`` under its turn lock only if fully quiescent."""
     from agent_bridge.session_activity import evaluate_session_quiescence
     from agent_bridge.session_manager import SessionBusyError
+    from .session_lineage import require_resolved_reap_origin, unresolved_launch_origin
+
+    def reap_origin() -> str | None:
+        return unresolved_launch_origin(facade._registry, sid)
 
     async with facade._turn_lock_for(sid):
         facade._reconcile_pending_receipt_turns(sid)
@@ -529,6 +596,9 @@ async def stop_session_if_quiescent(
             reason = "reattach_pending" if sid in facade._reattach_pending else "running_turn"
             raise SessionBusyError(sid, [reason])
         actor = await facade._ensure_actor_for_record(fresh)
+        if reap_host:
+            actor._require_ordinary_reap_allowed()
+            require_resolved_reap_origin(reap_origin(), sid)
         snap_now = actor.snapshot()
         has_pending_queue = (
             facade._registry.count_pending_prompts(sid) > 0
@@ -551,7 +621,19 @@ async def stop_session_if_quiescent(
             # Always confirm Host absence via transport rather than trusting _confirmed_stopped
             # (on_child_exit() sets _confirmed_stopped before Host retirement drains), revalidate
             # actor state/transition flags after awaiting, and persist durable STOPPED state.
+            if dedup_key is not None:
+                from .operations import OperationStatus
+
+                coordinator = actor._coordinator
+                scope = f"session:{sid}"
+                recorded = await coordinator._run_store(
+                    coordinator._store.acquire, scope=scope, dedup_key=dedup_key, kind="stop", payload={},
+                )
+                if recorded.record.status is OperationStatus.FAILED:
+                    raise RuntimeError(recorded.record.error or "stop failed")
             regs = await actor._transport.list_registrations(sid)
+            actor._require_ordinary_reap_allowed()
+            require_resolved_reap_origin(reap_origin(), sid)
             snap_after = actor.snapshot()
             post_reason = _transition_busy_reason()
             if post_reason is not None:
@@ -571,6 +653,11 @@ async def stop_session_if_quiescent(
             facade._adopted_hosts.discard(sid)
             facade._reattach_pending.discard(sid)
             facade._sync_record(snap_after, background_recovery_enabled=False)
+            if dedup_key is not None and recorded.record.status is OperationStatus.PENDING:
+                await coordinator._run_store(
+                    coordinator._store.complete, scope=scope, dedup_key=dedup_key,
+                    result={"session_id": sid, "state": snap_after.state.value},
+                )
             return facade._view_from_record(facade._require_record(sid), snapshot=snap_after)
         if snap_now.state is SessionState.DISCONNECTED or actor.driver is None:
             raise SessionBusyError(sid, ["disconnected"])
@@ -593,7 +680,7 @@ async def stop_session_if_quiescent(
                 facade._reattach_pending.discard(sid)
                 facade._sync_record(snap, background_recovery_enabled=bg_recovery)
             else:
-                snap = await actor.stop(dedup_key=dedup_key)
+                snap = await actor.stop(dedup_key=dedup_key, reap_origin=reap_origin)
                 facade._event_log_for(sid).append("host_child_retired", {"launch_id": fresh.launch_id})
                 facade._adopted_hosts.discard(sid)
                 facade._reattach_pending.discard(sid)

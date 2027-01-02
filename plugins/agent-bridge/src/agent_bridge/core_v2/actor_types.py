@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
+import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
@@ -48,23 +48,39 @@ class SessionSubscriberState:
 
     subscriber_count: int = 0
     last_activity_at: float = 0.0
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    _sealed: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def subscribe(self) -> bool:
+        with self._lock:
+            if self._sealed:
+                return False
+            self.subscriber_count += 1
+            return True
+
+    def unsubscribe(self) -> float | None:
+        with self._lock:
+            self.subscriber_count = max(0, self.subscriber_count - 1)
+            return self.touch() if self.subscriber_count == 0 else None
+
+    def seal_if_unwatched(self) -> bool | None:
+        """None if watched; otherwise report whether this attempt acquired the seal."""
+        with self._lock:
+            if self.subscriber_count:
+                return None
+            acquired = not self._sealed
+            self._sealed = True
+            return acquired
+
+    def unseal(self) -> None:
+        with self._lock:
+            self._sealed = False
 
     def touch(self, now: float | None = None) -> float:
         ts = time.time() if now is None else float(now)
         if ts > self.last_activity_at:
             self.last_activity_at = ts
         return self.last_activity_at
-
-
-async def close_driver_or_connected(driver: Any, connected: ConnectedHost) -> None:
-    """Close ``driver`` if it provides ``close()``, else close ``connected``."""
-    close_fn = getattr(driver, "close", None)
-    if callable(close_fn):
-        with contextlib.suppress(Exception):
-            await close_fn()
-    else:
-        with contextlib.suppress(Exception):
-            await connected.close()
 
 
 async def cancel_and_drain(tasks: set[asyncio.Task[Any]]) -> None:
@@ -129,6 +145,7 @@ class _QueuedPrompt:
     future: asyncio.Future[dict[str, Any]]
     cancelled_check: Callable[[], bool] | None = None
     on_dispatch: Callable[[], None] | None = None
+    dispatch_gate: asyncio.Lock | None = None
 
 
 async def invoke_driver_turn(driver: SessionDriver, item: _QueuedPrompt) -> dict[str, Any]:
@@ -139,10 +156,18 @@ async def invoke_driver_turn(driver: SessionDriver, item: _QueuedPrompt) -> dict
     kwargs: dict[str, Any] = {"dedup_key": item.dedup_key}
     if "cancelled_check" in params:
         kwargs["cancelled_check"] = item.cancelled_check
+    if "dispatch_gate" in params:
+        kwargs["dispatch_gate"] = item.dispatch_gate
     if "on_dispatch" in params:
         kwargs["on_dispatch"] = item.on_dispatch
     elif item.on_dispatch is not None:
-        item.on_dispatch()
+        if item.dispatch_gate is None:
+            item.on_dispatch()
+        else:
+            async with item.dispatch_gate:
+                if item.cancelled_check is not None and item.cancelled_check():
+                    return {"stop_reason": "interrupted"}
+                item.on_dispatch()
     return await driver.run_turn(item.prompt, **kwargs)
 
 

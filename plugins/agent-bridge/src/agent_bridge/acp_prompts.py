@@ -10,7 +10,7 @@ from acp.schema import TextContentBlock
 
 from .acp_continuation import idle_operation
 from .runtime_custody import RuntimeCustodyError
-from .turn_admission import PromptSendDropped, check_send_boundary
+from .turn_admission import PromptSendDropped, admit_send_boundary
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
@@ -74,7 +74,7 @@ class AcpPromptMixin:
             # No await between this check and the SDK enqueueing the prompt
             # frame, so a stop or interrupt that closed the gate first is
             # never followed by this prompt, and a later cancel follows it.
-            check_send_boundary()
+            await admit_send_boundary()
             if native_attempt is not None:
                 return await native_attempt.send(client, text)
             return await client._prompt_rpc(

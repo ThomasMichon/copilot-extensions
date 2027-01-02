@@ -49,9 +49,13 @@ import os
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import __version__
 from .install_paths import effective_config_dir
+
+if TYPE_CHECKING:
+    from zdd.routing import Endpoint
 
 RUNNING_VERSION_FILE = "running-version.json"
 PENDING_GENERATION_IDS_FILE = "pending-generation-ids.json"
@@ -77,15 +81,10 @@ def write_running_version(
     differs from the deploy process's and which -- being a relay-disabled passive
     -- never wrote its own marker (dotfiles #533 caveat #1).
 
-    ``generation_id`` is optional here because the caller that fires this on
-    the normal boot path (``app.py``'s ``lifespan()``) runs BEFORE the
-    ``SessionManager`` that actually computes it exists yet -- see
-    :func:`set_running_generation_id` for the follow-up call that adds it
-    once available, without re-stamping ``pid``/``version``/``started_at``.
-    The cutover-promotion caller (``_reconcile_service_marker``) instead
-    passes through whatever ``generation_id`` it consumed for the CONFIRMED
-    promoted pid (see :func:`consume_pending_generation_id`), so a full
-    rewrite here never silently drops it.
+    Normal startup supplies the manager's generation ID after guarded
+    publication. A promotion can instead consume the staged ID for the
+    confirmed promoted PID (see :func:`consume_pending_generation_id`).
+    Older callers can add an ID separately with :func:`set_running_generation_id`.
 
     Never raises: a write failure only degrades the reconciler's running-version
     signal (it falls back to the on-disk manifest), never the daemon.
@@ -110,25 +109,11 @@ def write_running_version(
 def set_running_generation_id(
     generation_id: str, directory: Path | None = None
 ) -> None:
-    """Merge the daemon's real ``generation_id`` into the marker written by
-    :func:`write_running_version`, once the owning ``SessionManager`` exists
-    and has actually computed it. Only ever called for a process that IS
-    (or is about to become) the canonical running daemon -- see
-    :func:`stage_pending_generation_id` for a not-yet-promoted passive.
+    """Best-effort merge of the canonical daemon's ID into its own marker.
 
-    A read-merge-write onto the EXISTING marker (preserving whatever
-    ``pid``/``version``/``started_at`` the earlier boot-time write recorded)
-    rather than a second full :func:`write_running_version` call, so this
-    never contradicts the earlier record -- BUT only when that record
-    already belongs to THIS process (``pid`` matches ``os.getpid()``). A
-    relay-disabled normal primary skips the earlier boot-time
-    ``write_running_version()`` call (same gate as the elevated sub-daemon,
-    for an unrelated reason), so on restart the marker on disk can still be
-    a PREVIOUS, now-dead daemon's own still-valid JSON object -- merging
-    onto that would attach this process's real id to someone else's stale
-    pid/version, an internally-inconsistent marker. Any mismatch (including
-    a missing/unreadable/non-object marker) resets fresh with this
-    process's own defaults instead. Still best-effort, never raises.
+    Preserve the PID, version and timestamp only if the existing marker
+    already names this process. Otherwise write fresh defaults rather
+    than attaching the ID to another daemon's record.
     """
     d = directory or install_dir()
     path = d / RUNNING_VERSION_FILE
@@ -151,18 +136,40 @@ def set_running_generation_id(
         pass
 
 
-def record_manager_generation_id(session_manager, directory: Path | None = None) -> None:
-    """``app.py``'s ``lifespan()`` call site for a NORMAL (non-passive) boot
-    -- reads the just-constructed ``SessionManager``'s own real
-    ``_generation_id`` and, if present, records it straight into the
-    canonical marker via :func:`set_running_generation_id`. Never raises.
-    """
+def record_startup_version(
+    session_manager: object, *, published: Endpoint | None, stage: bool, write_without_generation: bool,
+) -> None:
+    """Stage passive identity or record a normal primary, never an unaccepted route."""
+    import time
+    from zdd import routing
+
+    if stage:
+        stage_manager_generation_id(session_manager)
+        return
+    gen_id = getattr(session_manager, "_generation_id", None)
+    if not gen_id and not write_without_generation:
+        return
+    if published is None:
+        write_running_version(generation_id=gen_id)
+        return
+    root = install_dir()
+    try:
+        with routing.routing_lock(root, deadline=time.monotonic() + .25):
+            table = routing.read_table(root, strict=True) or {}
+            if table.get("active") == published.to_dict():
+                write_running_version(directory=root, pid=published.pid, version=published.version, generation_id=gen_id)
+    except (OSError, ValueError, routing.RoutingLockTimeout):
+        pass
+
+
+def record_manager_generation_id(session_manager: object, directory: Path | None = None) -> None:
+    """Merge a canonical manager's ID through :func:`set_running_generation_id`."""
     gen_id = getattr(session_manager, "_generation_id", None)
     if gen_id:
         set_running_generation_id(gen_id, directory)
 
 
-def stage_manager_generation_id(session_manager, directory: Path | None = None) -> None:
+def stage_manager_generation_id(session_manager: object, directory: Path | None = None) -> None:
     """``app.py``'s ``lifespan()`` call site for a ``--passive`` ZDD-cutover
     successor's boot -- stages the just-constructed ``SessionManager``'s own
     real ``_generation_id`` under this process's own pid via
@@ -174,7 +181,7 @@ def stage_manager_generation_id(session_manager, directory: Path | None = None) 
         stage_pending_generation_id(os.getpid(), gen_id, directory)
 
 
-def _load_pending(path: Path) -> dict[str, dict[str, str]]:
+def _load_pending(path: Path) -> dict[str, dict[str, str | None]]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -183,8 +190,8 @@ def _load_pending(path: Path) -> dict[str, dict[str, str]]:
 
 
 def _prune_dead_pids(
-    pending: dict[str, dict[str, str]], pid_alive: Callable[[int], bool],
-) -> dict[str, dict[str, str]]:
+    pending: dict[str, dict[str, str | None]], pid_alive: Callable[[int], bool],
+) -> dict[str, dict[str, str | None]]:
     alive = {}
     for pid_str, entry in pending.items():
         try:
@@ -196,7 +203,7 @@ def _prune_dead_pids(
     return alive
 
 
-def _with_pending_lock(directory: Path, fn) -> None:
+def _with_pending_lock(directory: Path, fn: Callable[[], None]) -> None:
     """Run ``fn()`` (a read-modify-write against the pending-ids file) while
     holding a dedicated, cross-process, cross-platform advisory lock scoped
     ONLY to this file -- never :mod:`zdd.cutover_lock`'s own lock, which a
@@ -305,8 +312,9 @@ def stage_pending_generation_id(
 
     try:
         # Keep cold imports outside the lock, inside the best-effort I/O boundary.
-        from .session_host.osutil import pid_alive
+        from .session_host import osutil
 
+        pid_alive: Callable[[int], bool] = getattr(osutil, "pid_alive")
         _with_pending_lock(d, _do)
     except OSError:
         pass

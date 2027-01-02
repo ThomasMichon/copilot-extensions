@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +18,73 @@ from agent_bridge.core_v2 import (
     OperationStore,
     payload_hash,
 )
+from agent_bridge.core_v2.transports import TransportUnavailableError
+
+
+def test_demotion_closes_exact_preparation_for_the_old_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zdd import diagnostics, routing
+
+    who = os.getpid()
+    successor = who + 1
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    routing.publish_active(tmp_path, bind="127.0.0.1", port=41001, pid=who, process_start_time=str(who))
+    scope, alternate = "session:fixture", "unkeyed-end:fixture"
+    with OperationStore(tmp_path / "core_v2.db") as store:
+        store.end_writer_route = tmp_path
+        store.acquire(scope=scope, dedup_key="old", kind="end-stop")
+        store.acquire(scope=scope, dedup_key="late", kind="end-stop")
+        assert store.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key="old", owner="original")
+        assert store.clear_end_preparation(scope=scope, dedup_key="old", owner="original")
+        routing.publish_active_with_previous(
+            tmp_path, bind="127.0.0.1", port=41002, pid=successor,
+            process_start_time=str(successor), demote_existing=True,
+        )
+        with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
+            store.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key="late", owner="original")
+        with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
+            store.acquire(scope=scope, dedup_key="new", kind="end-stop")
+        with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
+            store.fail(scope=scope, dedup_key="late", error="old writer")
+        late = store.get(scope=scope, dedup_key="late")
+        assert late is not None and late.result is None
+
+
+def test_overlapping_writer_recovers_an_attempt_without_let_old_writer_advance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zdd import diagnostics, routing
+
+    who = os.getpid()
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    routing.publish_active(tmp_path, bind="127.0.0.1", port=41001, pid=who)
+    scope, alternate = "session:fixture", "unkeyed-end:fixture"
+    with OperationStore(tmp_path / "core_v2.db") as old, OperationStore(tmp_path / "core_v2.db") as successor:
+        old.end_writer_route = successor.end_writer_route = tmp_path
+        old.end_writer_port, successor.end_writer_port = 41001, 41002
+        old.acquire(scope=scope, dedup_key="old", kind="end-stop")
+        assert old.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key="old", owner="prior")
+        old.set_end_stop_attempted(scope=scope, dedup_key="old", registration={"launch_id": "original"}, owner="prior")
+        attempted = old.get(scope=scope, dedup_key="old")
+        assert attempted is not None and attempted.result is not None
+        routing.publish_active_with_previous(tmp_path, bind="127.0.0.1", port=41002, pid=who, demote_existing=True)
+
+        with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
+            old.complete_end_stop(scope=scope, dedup_key="old", result={}, owner="prior")
+        with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
+            old.set_end_stop_attempted(scope=scope, dedup_key="old", registration=None, owner="prior")
+        successor.acquire(scope=alternate, dedup_key="competing", kind="end-stop")
+        assert not successor.reserve_end_preparation(
+            scope=alternate, alternate=scope, dedup_key="competing", owner="next",
+        )
+        assert successor.get(scope=scope, dedup_key="old") == attempted
+        assert successor.complete_end_stop(
+            scope=scope, dedup_key="old", result={"state": "stopped"}, expected=attempted.result,
+        )
+        assert not successor.complete_end_stop(
+            scope=scope, dedup_key="old", result={"state": "stopped"}, expected=attempted.result,
+        )
 
 
 def test_acquire_complete_and_idempotent_replay(tmp_path: Path) -> None:
@@ -52,6 +122,72 @@ def test_acquire_complete_and_idempotent_replay(tmp_path: Path) -> None:
         assert replay.record.result == {"turn_id": "t-42"}
 
 
+def test_waiting_for_sqlite_never_owns_the_publication_lock(tmp_path: Path) -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    from zdd import routing
+
+    path = tmp_path / "core_v2.db"
+    scope, key = "session:fixture", "stop-key"
+    entered = threading.Event()
+    with OperationStore(path) as old, closing(sqlite3.connect(path, isolation_level=None)) as unrelated:
+        old.end_writer_route, old.end_writer_port = tmp_path, 41001
+        routing.publish_active(tmp_path, bind="127.0.0.1", port=41001, pid=os.getpid())
+        old.acquire(scope=scope, dedup_key=key, kind="end-stop")
+        assert old.reserve_end_preparation(scope=scope, alternate="unkeyed-end:fixture", dedup_key=key, owner="old")
+        old._conn.set_trace_callback(lambda sql: entered.set() if sql == "BEGIN IMMEDIATE" else None)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            unrelated.execute("BEGIN IMMEDIATE")
+            try:
+                pending = pool.submit(
+                    old.set_end_stop_attempted, scope=scope, dedup_key=key,
+                    registration={"launch_id": "original"}, owner="old",
+                )
+                assert entered.wait(1)
+                endpoint, _ = routing.publish_active_with_previous_guarded(
+                    tmp_path, bind="127.0.0.1", port=41002, pid=os.getpid(), require_expected_active=False,
+                    lock_deadline=time.monotonic(),
+                )
+                assert endpoint.port == 41002
+            finally:
+                unrelated.rollback()
+            with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
+                pending.result(timeout=2)
+        receipt = old.get(scope=scope, dedup_key=key)
+        assert receipt is not None and receipt.result is not None and "attempted" not in receipt.result
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux PID namespace replacement")
+def test_reattach_kernel_lease_supersedes_stale_namespace_without_clearing_live_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import stop_forward_custody
+    from agent_bridge.core_v2.reattach_lease import lease_identity, reattach_lease
+
+    scope, alternate = "session:fixture", "unkeyed-end:fixture"
+    path = tmp_path / "core_v2.db"
+    monkeypatch.setattr(stop_forward_custody, "reattach_owner_absent", lambda _: False)
+    with OperationStore(path) as prior, OperationStore(path) as next_writer:
+        lease = reattach_lease(path, prior.owner_store_identity, scope)
+        assert lease is not None
+        next_writer.acquire(scope=scope, dedup_key="next", kind="end-stop")
+        with lease:
+            assert prior.reserve_reattach_admission(
+                scope=scope, alternate=alternate, owner="old-namespace",
+                birth={"pidns": "pid:[1]", "lease": lease_identity(lease)},
+            )
+            assert not next_writer.reserve_end_preparation(
+                scope=scope, alternate=alternate, dedup_key="next", owner="successor",
+            )
+        assert next_writer.reserve_end_preparation(
+            scope=scope, alternate=alternate, dedup_key="next", owner="successor",
+        )
+        assert next_writer.read_reattach_admission(scope) is None
+
+
 def test_payload_or_kind_conflict_raises(tmp_path: Path) -> None:
     db_path = tmp_path / "ops.db"
     with OperationStore(db_path) as store:
@@ -65,6 +201,169 @@ def test_payload_or_kind_conflict_raises(tmp_path: Path) -> None:
             store.acquire(scope="sess-1", dedup_key="k1", kind="stop_session", payload={"text": "a"})
         assert exc_kind.value.existing_kind == "submit_prompt"
         assert exc_kind.value.requested_kind == "stop_session"
+
+
+def test_end_attempt_witness_syncs_before_returning_and_restores_prior_mode(tmp_path: Path) -> None:
+    scope, key = "session:exact", "end"
+    with OperationStore(tmp_path / "ops.db") as store:
+        store.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={})
+        statements: list[str] = []
+        store._conn.set_trace_callback(statements.append)
+        store.set_end_stop_attempted(scope=scope, dedup_key=key, registration={"host_pid": 1234})
+        assert statements[1] == "PRAGMA synchronous=FULL"
+        assert statements[2] == "BEGIN IMMEDIATE"
+        assert "UPDATE v2_operations" in statements[3]
+        assert statements[4:] == ["COMMIT", "PRAGMA synchronous=1"]
+        assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+        receipt = store.get(scope=scope, dedup_key=key)
+        assert receipt is not None and receipt.status is OperationStatus.PENDING
+        assert receipt.result == {"attempted": {"host_pid": 1234}}
+
+
+def test_end_binding_and_ordinary_stop_reservation_exclude_each_other(tmp_path: Path) -> None:
+    scope = "session:exact"
+    binding_scope = f"end-target:{scope}"
+    with OperationStore(tmp_path / "ops.db") as store:
+        store.bind_end_target(scope=binding_scope, dedup_key="end-first", target={"launch_id": "original"})
+        with pytest.raises(OperationConflictError):
+            store.acquire(scope=scope, dedup_key="end-first", kind="stop", payload={})
+        assert store.acquire(scope=scope, dedup_key="end-first", kind="end-stop", payload={"launch_id": "original"}).acquired
+
+        assert store.acquire(scope=scope, dedup_key="stop-first", kind="stop", payload={}).acquired
+        with pytest.raises(OperationConflictError):
+            store.bind_end_target(scope=binding_scope, dedup_key="stop-first", target={"launch_id": "original"})
+        assert store.get(scope=binding_scope, dedup_key="stop-first") is None
+
+
+def test_end_target_binding_commits_durably_before_any_attempt(tmp_path: Path) -> None:
+    scope, key = "end-target:session:fixture", "bound-before-admission"
+    path = tmp_path / "ops.db"
+    with OperationStore(path) as store:
+        statements: list[str] = []
+        store._conn.set_trace_callback(statements.append)
+        store.bind_end_target(scope=scope, dedup_key=key, target={"launch_id": "original"})
+        commit = statements.index("COMMIT")
+        assert statements.index("PRAGMA synchronous=FULL") < statements.index("BEGIN IMMEDIATE") < commit
+        assert statements.index("PRAGMA synchronous=1") > commit
+        assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+    with OperationStore(path) as store:
+        retry = store.bind_end_target(scope=scope, dedup_key=key, target={"launch_id": "replacement"})
+        assert retry.result == {"launch_id": "original"}
+
+
+@pytest.mark.asyncio
+async def test_exact_preparation_and_dispatch_have_one_durable_owner(tmp_path: Path) -> None:
+    path = tmp_path / "ops.db"
+    public, internal = "session:exact", "unkeyed-end:exact"
+    with OperationStore(path) as first, OperationStore(path) as second:
+        for store, scope in ((first, public), (second, internal)):
+            store.acquire(scope=scope, dedup_key="key", kind="end-stop", payload={"launch_id": "same"})
+        assert first.reserve_reattach_admission(scope=public, alternate=internal, owner="probe", birth={})
+        assert not second.reserve_end_preparation(scope=internal, alternate=public, dedup_key="key", owner="second")
+        assert first.finish_reattach_admission(scope=public, owner="probe")
+        first_won, second_won = await asyncio.gather(
+            asyncio.to_thread(
+                first.reserve_end_preparation,
+                scope=public, alternate=internal, dedup_key="key", owner="first",
+            ),
+            asyncio.to_thread(
+                second.reserve_end_preparation,
+                scope=internal, alternate=public, dedup_key="key", owner="second",
+            ),
+        )
+        assert int(first_won) + int(second_won) == 1
+        assert not second.reserve_reattach_admission(scope=public, alternate=internal, owner="probe", birth={})
+        scope, owner = (public, "first") if first_won else (internal, "second")
+        other = "second" if first_won else "first"
+        assert first.retain_end_forward(scope=scope, dedup_key="key", owner=owner, forward=None)
+        assert not second.transfer_unsent_end_preparation(
+            scope=scope, dedup_key="key", owner=owner, replacement=other,
+            expected={"preparing": owner, "preparer": None},
+        )
+        registration = {"launch_id": "same"}
+        with pytest.raises(RuntimeError, match="receipt changed"):
+            second.set_end_stop_attempted(
+                scope=scope, dedup_key="key", registration=registration, owner=other,
+            )
+        first.set_end_stop_attempted(
+            scope=scope, dedup_key="key", registration=registration, owner=owner,
+        )
+        with pytest.raises(RuntimeError, match="receipt changed"):
+            second.set_end_stop_attempted(scope=scope, dedup_key="key", registration=None, owner=other)
+        assert not second.clear_end_preparation(scope=scope, dedup_key="key", owner=owner)
+        receipt = first.get(scope=scope, dedup_key="key")
+        assert receipt is not None and receipt.result is not None
+        assert receipt.result["attempted"] == registration
+
+
+def test_stale_exact_terminal_writer_cannot_erase_a_new_owner(tmp_path: Path) -> None:
+    path = tmp_path / "ops.db"
+    scope, alternate, key = "session:exact", "unkeyed-end:exact", "key"
+    with OperationStore(path) as old, OperationStore(path) as new:
+        old.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": "original"})
+        assert old.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="old")
+        assert old.clear_end_preparation(scope=scope, dedup_key=key, owner="old")
+        assert new.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="new")
+        new.set_end_stop_attempted(scope=scope, dedup_key=key, registration={"host_pid": 1234}, owner="new")
+        with pytest.raises(RuntimeError, match="receipt changed"):
+            old.fail(scope=scope, dedup_key=key, error="late refusal")
+        assert not old.complete_end_stop(scope=scope, dedup_key=key, result={}, owner="old")
+        record = new.get(scope=scope, dedup_key=key)
+        assert record is not None and record.status is OperationStatus.PENDING
+        assert record.result is not None and record.result["attempted"] == {"host_pid": 1234}
+        assert new.complete_end_stop(scope=scope, dedup_key=key, result={"stopped": True}, owner="new")
+
+
+@pytest.mark.parametrize("release", ["first-statement-fails", "write-fails", "dead-owner"])
+def test_reattach_admission_never_strands_a_later_exact_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release: str,
+) -> None:
+    from agent_bridge.core_v2 import stop_forward_custody
+
+    path = tmp_path / "ops.db"
+    scope, alternate, key = "session:exact", "unkeyed-end:exact", "key"
+    birth: dict[str, object] = {"fixture": "predecessor"}
+    with OperationStore(path) as old, OperationStore(path) as new:
+        old.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": "original"})
+        assert old.reserve_reattach_admission(scope=scope, alternate=alternate, owner="probe", birth=birth)
+        assert not new.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="stop")
+        if release == "first-statement-fails":
+            old._conn.set_authorizer(lambda *_: sqlite3.SQLITE_DENY)
+            try:
+                with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+                    old.finish_reattach_admission(scope=scope, owner="probe")
+            finally:
+                old._conn.set_authorizer(None)
+        elif release == "write-fails":
+            def refuse_clear(*_args: Any, **_kwargs: Any) -> bool:
+                raise sqlite3.OperationalError("fixture: release temporarily unavailable")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(old, "_write_end_result", refuse_clear)
+                with pytest.raises(sqlite3.OperationalError, match="release temporarily unavailable"):
+                    old.finish_reattach_admission(scope=scope, owner="probe")
+        if release != "dead-owner":
+            assert not old.finish_reattach_admission(scope=scope, owner="not-the-probe")
+            assert old.read_reattach_admission(scope) == ("probe", birth)
+            assert not new.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="stop")
+            assert old.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="stop")
+        else:
+            monkeypatch.setattr(stop_forward_custody, "stop_preparer_absent", lambda item: item == birth)
+            assert new.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="stop")
+        assert new.read_reattach_admission(scope) is None
+
+
+def test_bulk_end_scan_excludes_other_stops_and_nonmatching_keys(tmp_path: Path) -> None:
+    with OperationStore(tmp_path / "ops.db") as store:
+        for scope, kind in (("ready", "end-stop"), ("wrong-kind", "stop"), ("pending", "end-stop"), ("wrong-key", "end-stop")):
+            store.acquire(scope=scope, dedup_key="old-end", kind=kind, payload={})
+            if scope != "pending":
+                store.complete(scope=scope, dedup_key="old-end", result={})
+        store.acquire(scope="attempted", dedup_key="old-end", kind="end-stop", payload={})
+        store.set_end_stop_attempted(scope="attempted", dedup_key="old-end", registration={"host_pid": 1234})
+        assert store.recoverable_end_keys({
+            "ready": "old-end", "wrong-kind": "old-end", "pending": "old-end", "wrong-key": "new-end", "attempted": "old-end",
+        }) == {"ready", "attempted"}
 
 
 def test_failed_operation_replay_and_explicit_retry(tmp_path: Path) -> None:

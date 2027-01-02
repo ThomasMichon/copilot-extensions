@@ -9,12 +9,15 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from ._daemon_instance_identity import _windows_birth, birth_identity
 
 
 class RetirementRefused(RuntimeError):
     """The original process cannot be pinned, paused or observed exiting."""
+
+    process: PinnedProcess
 
 
 def _linux_threads_stopped(process: Path) -> bool:
@@ -54,15 +57,16 @@ class PinnedProcess:
                 from ctypes import wintypes
                 from .daemon_broker import WindowsDaemonProcess, _kernel32
 
+                win_ctypes: Any = ctypes
                 kernel = _kernel32()
                 kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
                 kernel.OpenProcess.restype = wintypes.HANDLE
                 handle = kernel.OpenProcess(0x0800 | 0x1000 | 0x100000 | 1, False, pid)
                 if not handle:
-                    error = ctypes.get_last_error()
+                    error = win_ctypes.get_last_error()
                     if error in (87, 1168):
                         raise ProcessLookupError(pid)
-                    raise ctypes.WinError(error)
+                    raise win_ctypes.WinError(error)
                 self._process = WindowsDaemonProcess.from_handle(handle, pid, ["runtime-retirement"])
                 if _windows_birth(self._process._handle) != birth:
                     raise RetirementRefused(f"Process identity changed (pid={pid})")
@@ -78,20 +82,24 @@ class PinnedProcess:
             self.close()
             raise
 
-    def __enter__(self):
+    def __enter__(self) -> PinnedProcess:
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, *_: object) -> None:
         self.close()
 
     def _windows_pause(self, resume: bool) -> None:
         from ctypes import wintypes
 
-        native = ctypes.WinDLL("ntdll")
+        process = self._process
+        if process is None:
+            raise RetirementRefused("Process pin was released")
+        win_ctypes: Any = ctypes
+        native = win_ctypes.WinDLL("ntdll")
         operation = native.NtResumeProcess if resume else native.NtSuspendProcess
         operation.argtypes = [wintypes.HANDLE]
         operation.restype = ctypes.c_long
-        if operation(self._process._handle) != 0 and not self.exited():
+        if operation(process._handle) != 0 and not self.exited():
             raise RetirementRefused(f"Native process pause/resume failed (pid={self.pid})")
 
     def _signal(self, value: int) -> None:
@@ -129,7 +137,7 @@ class PinnedProcess:
         before = status.read_text(encoding="ascii", errors="surrogateescape")
         if before[before.rindex(")") + 2:].split()[0] in {"T", "t"}:
             raise RetirementRefused(f"Process was already stopped (pid={self.pid})")
-        self._signal(signal.SIGSTOP)
+        self._signal(getattr(signal, "SIGSTOP"))
         self._paused = True
         deadline = time.monotonic() + timeout
         while not self.exited():
@@ -139,13 +147,17 @@ class PinnedProcess:
                 raise RetirementRefused(f"Process pause was not observed (pid={self.pid})")
             time.sleep(.005)
 
-    def terminate(self, timeout: float = 5) -> None:
+    def request_termination(self) -> None:
+        """Signal only the pinned process; the caller owns subsequent exit observation."""
         if self.exited():
             return
         if self._process is not None:
             self._process.terminate()
         else:
-            self._signal(signal.SIGKILL)
+            self._signal(getattr(signal, "SIGKILL"))
+
+    def terminate(self, timeout: float = 5) -> None:
+        self.request_termination()
         if not self.exited(timeout):
             raise RetirementRefused(f"Process exit was not confirmed (pid={self.pid})")
 
@@ -155,7 +167,7 @@ class PinnedProcess:
                 if os.name == "nt":
                     self._windows_pause(True)
                 else:
-                    self._signal(signal.SIGCONT)
+                    self._signal(getattr(signal, "SIGCONT"))
             except (OSError, RetirementRefused):
                 if not self.exited():
                     # Preserve the actual pin for the caller's cleanup decision.

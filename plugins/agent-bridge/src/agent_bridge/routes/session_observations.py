@@ -55,6 +55,8 @@ def _same_observed_session(a: Any, b: Any) -> bool:
 
 async def observations(request: Request, read: ReadRequest) -> AsyncGenerator[bytes, None]:
     """Own only this log waiter and idle-watch registration, not the actor."""
+    from ..session_subscribers import begin_watch, end_watch
+
     state = request.app.state
     known = None
     subscribed = False
@@ -101,7 +103,8 @@ async def observations(request: Request, read: ReadRequest) -> AsyncGenerator[by
                     raise ObservationError("source-changed", "admitted session source changed")
                 known = current
                 if read.follow and known.registry == "owned" and not subscribed:
-                    known.session.subscriber_count += 1
+                    if not begin_watch(known.session):
+                        raise ObservationError("source-unavailable", "the session is being retired")
                     subscribed = True
                 if read.current_requests and read.follow:
                     client = current_client(known)
@@ -186,9 +189,7 @@ async def observations(request: Request, read: ReadRequest) -> AsyncGenerator[by
             # Retain exact object custody if the registry replaces this handle.
             # Match the existing remove_subscriber idle-clock policy, without
             # decrementing or touching a replacement session.
-            known.session.subscriber_count = max(0, known.session.subscriber_count - 1)
-            if known.session.subscriber_count == 0:
-                known.session.touch()
+            end_watch(known.session)
 
 
 def _read(session_id: str, request: Request, *, history: bool) -> StreamingResponse:

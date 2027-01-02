@@ -189,6 +189,32 @@ class CurrentRequests:
             tuple(pending),
         )
 
+    def hosted_waiter(self, client: Any) -> tuple[asyncio.Future[Any], PendingOccurrence] | None:
+        """Return the sole exact hosted waiter to its in-process stream owner, never to the wire."""
+        if (
+            not client._host_mode or client._remote_transport is not None
+            or self._producer is None or self._connection is None
+            or client._connection is not self._connection or client._process is not self._process
+            or not client.is_running or not self._session_id or client.acp_session_id != self._session_id
+            or client._connection_loss_error is not None or client._transport_lost_event.is_set()
+            or len(self._occurrences) != 1
+        ):
+            return None
+        permission = client._pending_permission_future
+        elicitations = client._pending_elicitations
+        if len(elicitations) + int(permission is not None) != 1:
+            return None
+        waiter, kind = (permission, "permission") if permission is not None else (
+            next(iter(elicitations.values())), "input",
+        )
+        pending: list[PendingOccurrence] = []
+        try:
+            if self._append(waiter, kind, pending, set()) is not None or len(pending) != 1:
+                return None
+        except ObservationError:
+            return None
+        return waiter, pending[0]
+
     def _append(
         self, future: asyncio.Future[Any], kind: str, pending: list[PendingOccurrence],
         seen: set[asyncio.Future[Any]],

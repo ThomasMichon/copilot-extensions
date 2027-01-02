@@ -412,6 +412,21 @@ forwarded route is not started locally. This mode neither repairs stale
 cutovers nor substitutes for the effective-config conditional-repair contract.
 A reconcile failure does not publish a success manifest or fall back to
 stop/rebuild.
+
+Guarded publication records the selected storage boundary with the route.
+After a crash, that record and coherent durable retirement state can qualify
+the original stores without a report from the outgoing process. A missing
+or mismatched boundary is not repaired from the incoming configuration.
+Only a proven local reservation can be replaced without naming a process
+to signal. Central retirement still requires pinned native identities.
+Conditional publication needs a store check from its captured runtime and
+refuses before changing the route when that evidence is absent or retirement
+is held. No ordinary CLI path supplies trusted capture evidence for a legacy
+incumbent; it does not fall back to ambient configuration. A pinned central
+signal can distinguish a fully paired hold owned by the routed successor in
+a verified process domain; ambiguous or older custody still blocks the
+signal. Recovery of a selected writer need not wait for unrelated cleanup.
+
 Rollback validates the captured older predecessor rather than requiring the
 target version and permits undrain only after that same native process is
 verified at its restored route. A local-to-forwarded ownership change is a
@@ -727,6 +742,101 @@ claim. `test_runtime_controls.py` includes
 native Linux/Windows private-channel capture, passive readiness and preparation
 attestation proofs;
 `-k 'runtime_controls and not real'` is its focused protocol smoke selection.
+
+The explicit hosted connection readback checks a newly owned private Unix data forward
+against the original generated SSH profile, authenticated Host incarnation,
+attachment epoch and ACK cursor. A Host that does not opt into attachment
+evidence remains unsupported for readback; existing v2 launches and callers
+are unchanged. It confirms the same in-process ACP callback is still waiting
+on the original streams before returning to that owner. It never replaces
+the incumbent forward, answers or replays a callback, or publishes hosted
+waiters through the ordinary observation API. This is data-route readback,
+not independent far-side frontend placement evidence or production handback.
+This mechanism is qualified in isolated fixtures with explicit evidence
+opt-ins. The shipped Bridge launch and attachment paths do not enable or
+request that evidence or invoke the verifier.
+Readback never acquires or closes a custom TCP forward. If session deletion is
+refused, readback can resume once the prior probes finish draining and the same
+venue still owns the session. A `core_v2` end must prove complete registration
+discovery before treating an empty listing as Host absence; a peer without
+that read-only capability cannot qualify the end. An idle end does not
+reattach a live Host to create an ACP observer. Before stop
+admission a retry can continue only against the original launch and lineage.
+The assignment is held before the terminate handshake. A cutoff before proof
+leaves the unsent attempt retryable and queued work untouched. A confirmed stop
+or verified absence permits local queue cleanup only after its receipt records
+the stop or absence-only teardown. After an unconfirmed dispatch,
+a retry checks absence and settles cleanup without sending another stop. A
+retained current Host claim or hint cannot prove absence from PID
+death alone. A retry cannot inherit a replacement. Regular and native exact
+end recheck strict registration absence after retained-forward cleanup, then
+fence the V2 record durably before releasing the assignment in the legacy
+deletion transaction. If that commit succeeds but V2 removal does not, restart
+completes the V2 retirement without reattaching or stopping a Host.
+One durable preparation owner can record or withdraw a stop witness. The
+Linux exact-stop SSH guardian waits for its process-scope evidence to commit
+before executing SSH. An unsent receipt does not release placement while the
+forward may still exist.
+Startup clears abandoned preparation only after proving the preparer process
+is gone and any recorded forward scope has settled; recovery sends no stop.
+Startup and heartbeat passive attachment take the same per-session admission
+lease against stop preparation. Heartbeat checks due sessions in one batch;
+each attach still requires a current, unheld launch. Retained SSH and
+SSH-backed container rows can use this read path without Linux stop authority.
+Startup reconciles pending turn receipts under the lease and the turn lock.
+Final retirement joins outstanding mesh commands before deletion, and a
+failed deletion leaves the original proof path available to a retry.
+Non-forced exact end requires a live, bound ACP connection before stopping a
+registered Host, including an ordinary DELETE without a caller key. A proven
+absent Host can still be reconciled without a connection. Final database
+deletion runs off the serving loop: the target's event queue and writer
+admission share the remaining deadline, idle retirement rechecks subscribers
+at admission, and an admitted commit retains its fences through cancellation.
+Registry retirement uses a separate WAL connection so read routes can still
+serve committed state while the registry write is in flight. Unrelated turn
+outcomes settle after that writer releases without dropping the result or
+blocking the serving loop. If Core stays busy through shutdown, the legacy
+turn store retains an incarnation-bound outcome for restart reconciliation.
+New prompts can retry while the writer is occupied; existing keys can still
+be replayed or rejected as conflicts without waiting for a write.
+A retired route retains its original storage proof outside the client
+fallback slots. It cannot supply an HTTP or stream endpoint.
+While retirement is unresolved, the live writer remains selected so it can
+settle the hold. Confirmed exit permits recovery against the verified shared
+stores, leaving the receipt and assignment held until settlement.
+A previous reader cannot rebuild the held venue or move its assignment.
+Normal startup, Source startup, and ordinary installer deployment check the
+shared assignment store and preparation ledger before publishing over a live
+predecessor. The incoming writer must prove it opened the verified stores
+even when no retirement is pending. A demoted writer cannot begin or advance
+exact retirement. Legacy deletion can release a retained assignment only after
+exact retirement preparation in that transaction. The durable Core fence
+makes a retry safe if the writer exits before finalizing Core. Central fallback
+repeats the check at the identity-pinned signal without holding the writer
+lease while waiting for exit. Confirmed predecessor exit remains eligible
+for durable recovery.
+Startup can defer a slow retirement check without unlocking its worker or
+allowing a retry to race the assignment hold. Remote recovery can revalidate
+the previously verified observer recorded in the fence after a bundle upgrade;
+it never stages an observer during strict discovery.
+Same-key retries, ordinary DELETE retries, native exact-end retries and
+zero-turn sweeps reconcile an attempted stop through read-only absence checks
+even when restart marked the session for reattachment. Switching caller keys
+or end routes cannot bypass an unresolved stop witness. Automatic retries back
+off when a Host claim cannot be cleared. Native idle end keeps the assignment
+if a subscriber arrives during final cleanup. Linux SSH stop forwards are
+caller-owned; recovery verifies that their recorded local process scope is
+gone before releasing placement after a crash.
+New mesh SSH and SSH-backed container sessions use the legacy manager on
+non-Linux bridges, where exact stop cannot retain the original forward scope.
+Retained V2 rows may still be read; exact retirement preserves the assignment
+if it cannot prove the original venue or Host identity. Do not bind a current
+alias to an old row or infer a known launch's absence from an empty directory
+without original process evidence. New owned launches retain their process
+birth at first successful authentication, including on reattach. The proof
+supports read-only absence checks without a control address. Older records
+are not backfilled.
+
 The shared [two-phase conditional contract](../../libs/zdd/README.md#conditional-owner-operation-partial-lifecycle-support)
 can now separate passive preparation from foreground activation.
 `test_runtime_serving.py` exercises native Linux/Windows private grants with an

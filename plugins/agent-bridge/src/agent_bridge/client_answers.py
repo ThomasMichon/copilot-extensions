@@ -89,11 +89,15 @@ class AnswerClientMixin(_Base):
     ) -> dict[str, Any]:
         """Answer one live structured elicitation, retaining its correlation."""
         from .client import BridgeClientError
+        from .client_protocol_floor import request_after_protocol_check
         from .protocol import REMOTE_ACP_PROTOCOL_VERSION
 
-        if request_id is not None and not self.daemon_supports(REMOTE_ACP_PROTOCOL_VERSION):
-            raise BridgeClientError(426, "daemon does not support live-token-qualified answers")
-        return self._request(
+        request = self._request
+        if request_id is not None:
+            if not self.daemon_supports(REMOTE_ACP_PROTOCOL_VERSION):
+                raise BridgeClientError(426, "daemon does not support live-token-qualified answers")
+            request = request_after_protocol_check(self, REMOTE_ACP_PROTOCOL_VERSION)
+        return request(
             "POST", f"/api/v1/sessions/{session_id}/ask-user",
             body={
                 "tool_call_id": tool_call_id,

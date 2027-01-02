@@ -11,20 +11,21 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 
 log = logging.getLogger("agent-bridge.lifecycle")
 
 _SERVICE = "agent-bridge"  # marketplace-isolation: allow legacy-compatibility
 
 
-def startup_sweep(config_dir: str | os.PathLike[str]) -> None:
+def startup_sweep(config_dir: str | os.PathLike[str], *, database: Path) -> None:
     """Dead-port watchdog: retire any advertised-but-dead endpoint before we
     announce ourselves (self-heals a stale port on a plain restart, not only a
     redeploy). Best-effort."""
     try:
-        from zdd import routing
+        from .routing_state import repair_retirement_safe_route
 
-        routing.reap_stale_active(config_dir, service=_SERVICE)
+        repair_retirement_safe_route(Path(config_dir), database)
     except Exception:
         log.debug("startup dead-port sweep skipped", exc_info=True)
 

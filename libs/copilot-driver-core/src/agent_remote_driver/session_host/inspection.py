@@ -10,9 +10,45 @@ import time
 from typing import Any, cast
 
 from . import protocol as proto
+from ..session_preferences import MAX_RECEIPT_BYTES
 
 MAX_BYTES = 4096
 CONTRACT = "copilot-driver.host-inspection"
+ATTACHMENT_EPOCH = "attachment_epoch"
+
+
+def live_attachment_epoch(front: proto.Front | None, epoch: int) -> int | None:
+    if (
+        not isinstance(front, proto.StreamFront) or front.closed or not front.replay_ready
+        or front.reader.at_eof() or front.writer.is_closing()
+    ):
+        return None
+    return epoch
+
+
+def v2_snapshot(
+    snapshot: dict[str, Any], *, launch_id: str, host_ticks: str, boot_id: str, port: int,
+    front: proto.Front | None, attachment_epoch: int | None,
+) -> bytes:
+    value = {
+        "contract": CONTRACT, "version": 2, "launch_id": launch_id, **snapshot,
+        "host_start_ticks": host_ticks, "boot_id": boot_id, "port": port,
+    }
+    if attachment_epoch is not None:
+        value[ATTACHMENT_EPOCH] = live_attachment_epoch(front, attachment_epoch)
+    return encode(value)
+
+
+def hello_payload(
+    max_seq: int, child_pid: int, receipt: dict[str, Any] | None, *, attachment_epoch: int | None,
+) -> bytes:
+    wire = proto.pack_u64(max_seq) + proto.pack_u64(child_pid)
+    if attachment_epoch is not None:
+        value = {ATTACHMENT_EPOCH: attachment_epoch, "preference_receipt": receipt}
+        payload = json.dumps(value, separators=(",", ":")).encode()
+        if len(payload) <= MAX_RECEIPT_BYTES:
+            return wire + payload
+    return wire + (json.dumps(receipt).encode("utf-8")[:MAX_RECEIPT_BYTES] if receipt is not None else b"")
 
 
 def encode(value: dict[str, Any]) -> bytes:

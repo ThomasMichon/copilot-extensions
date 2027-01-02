@@ -39,6 +39,8 @@ from .driver_transport import (
 from .transports import (
     DirectTunnel,
     HostRegistration,
+    LaunchAdmission,
+    LaunchNotStarted,
     TransportUnavailableError,
     TunnelHandle,
     VenueCapabilities,
@@ -301,6 +303,7 @@ class LocalDriverVenueTransport:
         input_bytes: bytes | None = None,
         env: Mapping[str, str] | None = None,
         internal_env: Mapping[str, str] | None = None,
+        before_dispatch: LaunchAdmission | None = None,
     ) -> tuple[int, str, str]:
         bundle = await self._ensure_bundle()
         argv = [self._python_executable, "-I", "-S", str(bundle), *args]
@@ -321,10 +324,34 @@ class LocalDriverVenueTransport:
                 start_new_session=os.name != "nt",
             )
         except OSError as exc:
-            raise TransportUnavailableError(
-                f"local driver spawn failed ({type(exc).__name__})"
-            ) from exc
+            message = f"local driver spawn failed ({type(exc).__name__})"
+            if (
+                before_dispatch is not None and isinstance(exc, (FileNotFoundError, PermissionError))
+                and exc.filename == argv[0]
+            ):
+                raise LaunchNotStarted(message) from exc
+            raise TransportUnavailableError(message) from exc
+
+        def require_input_pipe() -> asyncio.StreamWriter:
+            pipe = proc.stdin
+            if proc.returncode is not None or pipe is None or pipe.is_closing():
+                raise LaunchNotStarted("local driver launch helper closed before input")
+            return pipe
+
         try:
+            if before_dispatch is not None:
+                if input_bytes is not None:
+                    require_input_pipe()
+                permit = await before_dispatch()
+                if input_bytes is not None:
+                    if permit is not None and not permit.is_current():
+                        await permit.withdraw()
+                        raise LaunchNotStarted("local driver launch admission was withdrawn")
+                    pipe = require_input_pipe()
+                    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                        pipe.write(input_bytes)
+                    pipe.close()
+                    input_bytes = None
             out_b, err_b = await asyncio.wait_for(
                 proc.communicate(input_bytes) if input_bytes is not None else proc.communicate(),
                 timeout=timeout,
@@ -353,15 +380,39 @@ class LocalDriverVenueTransport:
     async def is_target_awake(self) -> bool | None:
         return True
 
-    async def list_registrations(self, session_id: str) -> list[HostRegistration]:
+    async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+        return await self.list_registrations(session_id, require_complete=True)
+
+    async def confirm_end_absence(self, _session_id: str, reg: HostRegistration | None) -> bool:
+        if reg is None:
+            return True
+        try:
+            pidns = os.readlink("/proc/self/ns/pid")
+        except OSError:
+            return False
+        current_boot = _read_local_boot_id()
+        if current_boot is None or reg.boot_id is None or reg.host_start_ticks is None:
+            return False
+        if reg.boot_id != current_boot:
+            from uuid import UUID
+
+            try:
+                return UUID(reg.boot_id) != UUID(current_boot)
+            except ValueError:
+                return False
+        return (
+            reg.pidns == pidns and not _filter_live_local_registrations([reg])
+        )
+
+    async def list_registrations(self, session_id: str, *, require_complete: bool = False) -> list[HostRegistration]:
         try:
             far_side_v2.list_command("bundle.pyz", session_id)
         except far_side_v2.FarSideError as exc:
             raise ValueError(f"invalid session_id: {exc.code}") from None
-        rc, out, _err = await self._run_bundle(
-            ["--list-registrations", f"--session={session_id}"],
-            timeout=self._list_timeout_s,
-        )
+        args = ["--list-registrations", f"--session={session_id}"]
+        if require_complete:
+            args.append("--require-complete")
+        rc, out, _err = await self._run_bundle(args, timeout=self._list_timeout_s)
         try:
             listing = far_side_v2.parse_list(rc, out, session_id=session_id)
         except far_side_v2.FarSideRefusal as refusal:
@@ -371,7 +422,15 @@ class LocalDriverVenueTransport:
         except far_side_v2.FarSideError as exc:
             raise TransportUnavailableError(f"registration-list-{exc.code}") from None
 
-        regs = _registrations_from_listing(listing, session_id=session_id)
+        regs = _registrations_from_listing(listing, session_id=session_id, require_complete=require_complete)
+        if require_complete:
+            try:
+                pidns = os.readlink("/proc/self/ns/pid")
+            except OSError as exc:
+                raise TransportUnavailableError("registration-list-instance-unreadable") from exc
+            if listing.instance["boot_id"] != _read_local_boot_id() or listing.instance["pidns"] != pidns:
+                raise TransportUnavailableError("registration-list-instance-changed")
+            return regs
         return _filter_live_local_registrations(regs)
 
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
@@ -450,6 +509,8 @@ class LocalDriverVenueTransport:
                 f"Local launch preparation failed: {exc}"
             ) from exc
 
+    launch_dispatch_guard = True
+
     async def launch(
         self,
         *,
@@ -457,6 +518,7 @@ class LocalDriverVenueTransport:
         launch_id: str,
         secret_hex: str,
         env: Mapping[str, str] | None = None,
+        before_dispatch: LaunchAdmission | None = None,
     ) -> HostRegistration:
         try:
             stdin = far_side_v2.launch_input(secret_hex)
@@ -522,21 +584,29 @@ class LocalDriverVenueTransport:
             args.append(f"--repository-policy-context={self._policy_context}")
         args.extend(["--", *child_argv])
 
-        # Cache before dispatch so lost-reply recovery can still authenticate stop_host().
-        self._secrets[(session_id, launch_id)] = secret_hex
-        rc, out, _err = await self._run_bundle(
-            args,
-            timeout=self._launch_timeout_s,
-            input_bytes=stdin,
-            env=launch_env,
-            internal_env=internal_env,
-        )
+        from .launch_input import remember_admission
+
+        admit_launch = remember_admission(before_dispatch, self._secrets, (session_id, launch_id), secret_hex)
+
+        try:
+            rc, out, _err = await self._run_bundle(
+                args,
+                timeout=self._launch_timeout_s,
+                input_bytes=stdin,
+                env=launch_env,
+                internal_env=internal_env,
+                before_dispatch=admit_launch,
+            )
+        except LaunchNotStarted:
+            self._secrets.pop((session_id, launch_id), None)
+            raise
         boot_id = str(prepared.instance["boot_id"])
         outcome = far_side_v2.parse_launch(rc, out, launch_id=launch_id, boot_id=boot_id)
         if isinstance(outcome, far_side_v2.LaunchFailure):
             if outcome.code in _LAUNCH_REFUSAL_CODES:
                 self._secrets.pop((session_id, launch_id), None)
-                raise RuntimeError(f"driver launch refused: {outcome.code}")
+                error_type = LaunchNotStarted if outcome.before_fork else RuntimeError
+                raise error_type(f"driver launch refused: {outcome.code}")
             raise TransportUnavailableError(f"driver launch unsettled: {outcome.code}")
 
         raw_pidns = prepared.instance.get("pidns")
@@ -574,3 +644,20 @@ class LocalDriverVenueTransport:
         if stopped:
             self._secrets.pop((reg.session_id, reg.launch_id), None)
         return stopped
+
+    async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: far_side_client.StopDispatch) -> bool:
+        if await self.confirm_end_absence(reg.session_id, reg):
+            return not await self.list_registrations_for_end(reg.session_id)
+        secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
+        if secret_hex is None:
+            return False
+        try:
+            complete = await _terminate_via_protocol(
+                reg.host or "127.0.0.1", reg.remote_port, reg, secret_hex,
+                timeout=self._terminate_timeout_s, before_dispatch=before_dispatch,
+            )
+        except far_side_v2.FarSideError:
+            return False
+        if complete:
+            self._secrets.pop((reg.session_id, reg.launch_id), None)
+        return complete

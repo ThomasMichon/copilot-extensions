@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import errno
+from collections.abc import Callable
 from contextlib import ExitStack
+import math
 import os
 from pathlib import Path
 import select
@@ -24,6 +26,7 @@ class CommandPipe:
         self.deadline = float("inf")
         self.process: Any = None
         self.job: Any = None
+        self.native_pid: int | None = None
         self._lifetime: int | None = None
         self._control: int | None = None
         self._events: int | None = None
@@ -38,10 +41,15 @@ class CommandPipe:
             raise TimeoutError("command pipe deadline")
         return remaining
 
-    def start(self, argv: list[str], cwd: str, env: dict[str, str]) -> None:
+    def start(
+        self, argv: list[str], cwd: str, env: dict[str, str], *,
+        before_exec: Callable[[int, int, float], None] | None = None,
+    ) -> None:
         """Establish native custody and nonblocking stdin within two seconds."""
         deadline = min(time.monotonic() + 2, self.deadline)
         self._remaining(deadline)
+        if before_exec is not None and sys.platform != "linux":
+            raise RuntimeError("gated command custody requires Linux")
         if os.name == "nt":
             from ._windows_caller_owned import spawn
 
@@ -61,7 +69,7 @@ class CommandPipe:
             self._stdin = self.process.stdin
             self._windows_nonblocking()
         elif sys.platform == "linux":
-            self._start_linux(argv, cwd, env, deadline)
+            self._start_linux(argv, cwd, env, deadline, before_exec)
         else:
             raise RuntimeError("continuous command custody is unsupported")
         self._remaining(deadline)
@@ -86,6 +94,7 @@ class CommandPipe:
 
     def _start_linux(
         self, argv: list[str], cwd: str, env: dict[str, str], deadline: float,
+        before_exec: Callable[[int, int, float], None] | None,
     ) -> None:
         from ._caller_owned import _lifetime_lock, _lifetime_writers
         from .owned_process import require_caller_owned_support
@@ -133,6 +142,10 @@ class CommandPipe:
             native = self._frame(deadline)
             if not native.startswith(b"native ") or not native[7:].isdigit():
                 raise RuntimeError("command identity unavailable")
+            self.native_pid = int(native[7:])
+            if before_exec is not None:
+                before_exec(self.process.pid, self.native_pid, deadline)
+                self._remaining(deadline)
             os.write(control, b"g")
             if self._frame(deadline) != b"running":
                 raise RuntimeError("command admission unavailable")
@@ -144,9 +157,12 @@ class CommandPipe:
 
     def _frame(self, deadline: float) -> bytes:
         assert self._events is not None
+        poller = getattr(select, "poll")()
+        poller.register(self._events, getattr(select, "POLLIN"))
         while b"\n" not in self._frames:
-            if not select.select([self._events], [], [], self._remaining(deadline))[0]:
+            if not poller.poll(math.ceil(self._remaining(deadline) * 1000)):
                 raise TimeoutError("command guardian deadline")
+            self._remaining(deadline)
             chunk = os.read(self._events, 256)
             if not chunk or len(self._frames) + len(chunk) > 256:
                 raise RuntimeError("command guardian framing")

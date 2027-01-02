@@ -531,6 +531,295 @@ class TestConnectionManagerDirect:
         await manager.disconnect("no-such-host")
 
     @pytest.mark.asyncio
+    async def test_guarded_exec_without_input_refuses_before_spawn(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ssh_manager import manager as manager_module
+
+        manager = ConnectionManager(platform=win_platform)
+        await manager.ensure_connected("test-host", source)
+        spawn, admit = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(manager_module, "create_ssh_subprocess", spawn)
+        try:
+            with pytest.raises(ValueError, match="before_input requires input_bytes"):
+                await manager.exec_command("test-host", "fixture", before_input=admit)
+            spawn.assert_not_called()
+            admit.assert_not_called()
+        finally:
+            await manager.disconnect("test-host")
+
+    @pytest.mark.asyncio
+    async def test_guarded_exec_writes_input_once_after_admission(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ssh_manager import manager as manager_module
+
+        manager = ConnectionManager(platform=win_platform)
+        await manager.ensure_connected("test-host", source)
+        steps: list[str | bytes] = []
+        pipe = SimpleNamespace(write=steps.append, close=lambda: steps.append("close"), is_closing=lambda: False)
+        process = SimpleNamespace(stdin=pipe, returncode=None)
+
+        async def communicate(input: bytes | None) -> tuple[bytes, bytes]:
+            assert input is None
+            process.returncode = 0
+            steps.append("read")
+            return b"fixture", b""
+
+        async def admit() -> None:
+            steps.append("admitted")
+
+        process.communicate = communicate
+        monkeypatch.setattr(manager_module, "create_ssh_subprocess", AsyncMock(return_value=process))
+        result = await manager.exec_command("test-host", "fixture", input_bytes=b"data", before_input=admit)
+        assert result.ok and result.stdout == "fixture"
+        assert steps == ["admitted", b"data", "close", "read"]
+        await manager.disconnect("test-host")
+
+    @pytest.mark.asyncio
+    async def test_guarded_output_timeout_does_not_wait_again_for_unconfirmed_child(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ssh_manager import manager as manager_module
+
+        manager = ConnectionManager(platform=win_platform)
+        owner = await manager.ensure_connected("test-host", source)
+        writes: list[bytes] = []
+        pipe = SimpleNamespace(write=writes.append, close=lambda: None, is_closing=lambda: False)
+
+        async def broken_output(input: bytes | None = None) -> tuple[bytes, bytes]:
+            assert input is None
+            await asyncio.Event().wait()
+            return b"", b""
+
+        process = SimpleNamespace(stdin=pipe, returncode=None, communicate=AsyncMock(side_effect=broken_output))
+        terminate = AsyncMock()
+        monkeypatch.setattr(manager_module, "create_ssh_subprocess", AsyncMock(return_value=process))
+        monkeypatch.setattr(manager_module, "_terminate_process_tree", terminate)
+        try:
+            result = await asyncio.wait_for(
+                manager.exec_command(
+                    "test-host", "fixture", timeout=.1, input_bytes=b"data", before_input=AsyncMock(return_value=None),
+                ),
+                2,
+            )
+            assert result.timed_out and result.exit_code == -1
+            assert writes == [b"data"] and process in owner.child_processes
+            process.communicate.assert_awaited_once()
+            terminate.assert_awaited_once()
+        finally:
+            process.returncode = 0
+            await manager.disconnect("test-host")
+
+    @pytest.mark.asyncio
+    async def test_guarded_exec_timeout_ends_child_wait_without_sending_input(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ssh_manager import manager as manager_module
+        from ssh_manager.connection_info import GuardedInputUnavailable
+
+        manager = ConnectionManager(platform=win_platform)
+        owner = await manager.ensure_connected("test-host", source)
+        blocked, release, termination = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        written: list[bytes] = []
+        pipe = SimpleNamespace(write=written.append, close=lambda: None, is_closing=lambda: False)
+        process = SimpleNamespace(
+            stdin=pipe, returncode=None, communicate=AsyncMock(return_value=(b"fixture", b"")),
+        )
+
+        async def admit() -> None:
+            blocked.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()
+                raise
+
+        async def terminate(_child: asyncio.subprocess.Process, **_kwargs: object) -> None:
+            termination.set()
+
+        monkeypatch.setattr(manager_module, "create_ssh_subprocess", AsyncMock(return_value=process))
+        monkeypatch.setattr(manager_module, "_terminate_process_tree", terminate)
+        running = asyncio.create_task(
+            manager.exec_command("test-host", "fixture", timeout=.1, input_bytes=b"data", before_input=admit)
+        )
+        try:
+            await asyncio.wait_for(blocked.wait(), 2)
+            await asyncio.wait_for(termination.wait(), 2)
+            assert process in owner.child_processes and not running.done()
+            with pytest.raises(TimeoutError, match="SSH command input cleanup is pending"):
+                await asyncio.wait_for(manager.disconnect("test-host", require_exit=True), 1)
+            release.set()
+            with pytest.raises(GuardedInputUnavailable):
+                await running
+            assert not written and process in owner.child_processes
+            process.communicate.assert_not_awaited()
+        finally:
+            release.set()
+            if not running.done():
+                running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+            process.returncode = 0
+            await manager.disconnect("test-host")
+
+    @pytest.mark.asyncio
+    async def test_guarded_exec_serializes_admission_and_input_with_retirement(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ssh_manager import manager as manager_module
+
+        manager = ConnectionManager(platform=win_platform)
+        await manager.ensure_connected("test-host", source)
+        entered, release = asyncio.Event(), asyncio.Event()
+        observed: list[str | bytes] = []
+        pipe = SimpleNamespace(write=observed.append, close=lambda: None, is_closing=lambda: False)
+        process = SimpleNamespace(
+            stdin=pipe, returncode=None, communicate=AsyncMock(return_value=(b"fixture", b"")),
+        )
+
+        async def admit() -> None:
+            entered.set()
+            await release.wait()
+            observed.append("admitted")
+
+        async def terminate(_child: asyncio.subprocess.Process, **_kwargs: object) -> None:
+            observed.append("retired")
+            process.returncode = 0
+
+        monkeypatch.setattr(manager_module, "create_ssh_subprocess", AsyncMock(return_value=process))
+        monkeypatch.setattr(manager_module, "_terminate_process_tree", terminate)
+        running = asyncio.create_task(
+            manager.exec_command("test-host", "fixture", input_bytes=b"data", before_input=admit)
+        )
+        await asyncio.wait_for(entered.wait(), 2)
+        retirement = asyncio.create_task(manager.disconnect("test-host", require_exit=True))
+        try:
+            finished, _ = await asyncio.wait({retirement}, timeout=.05)
+            assert not finished and not observed
+            release.set()
+            await asyncio.gather(running, retirement)
+            assert observed == ["admitted", b"data", "retired"]
+        finally:
+            release.set()
+            await asyncio.gather(running, retirement, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stdio", [False, True])
+    async def test_confirmed_disconnect_waits_for_admitted_spawn(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch, stdio: bool,
+    ) -> None:
+        from ssh_manager import manager as manager_module
+
+        manager = ConnectionManager(platform=win_platform)
+        info = await manager.ensure_connected("test-host", source)
+        entering, release = asyncio.Event(), asyncio.Event()
+        process = SimpleNamespace(returncode=None, communicate=AsyncMock())
+        child = cast(asyncio.subprocess.Process, process)
+        terminate_attempts: list[asyncio.subprocess.Process] = []
+
+        async def spawn(*_args: object, **_kwargs: object) -> asyncio.subprocess.Process:
+            entering.set()
+            await release.wait()
+            return child
+
+        async def terminate(proc: asyncio.subprocess.Process, **_kwargs: object) -> None:
+            terminate_attempts.append(proc)
+
+        monkeypatch.setattr(manager_module, "create_ssh_subprocess", spawn)
+        monkeypatch.setattr(manager_module, "_terminate_process_tree", terminate)
+        pending = asyncio.create_task(
+            manager.open_stdio_channel("test-host", "fixture") if stdio
+            else manager.exec_command("test-host", "fixture", input_bytes=b"fixture")
+        )
+        try:
+            await asyncio.wait_for(entering.wait(), 2)
+            with pytest.raises(TimeoutError):
+                await manager.disconnect("test-host", require_exit=True)
+            assert not manager.list_connections() and not info.child_processes
+            release.set()
+            with pytest.raises(RuntimeError, match="retired"):
+                await pending
+            assert info.child_processes == [child]
+            process.communicate.assert_not_awaited()
+            with pytest.raises(TimeoutError):
+                await manager.disconnect("test-host", require_exit=True)
+            assert child in info.child_processes and terminate_attempts == [child, child]
+            process.returncode = 0
+            await manager.disconnect("test-host", require_exit=True)
+            assert not info.child_processes
+        finally:
+            release.set()
+            await asyncio.gather(pending, return_exceptions=True)
+            process.returncode = 0
+            await manager.disconnect("test-host", require_exit=True)
+
+    @pytest.mark.asyncio
+    async def test_direct_retirement_waits_for_exited_childs_registered_cleanup(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ssh_manager import connection_info, manager as manager_module
+        from ssh_manager.process import register_process_cleanup, run_process_cleanup
+
+        manager = ConnectionManager(platform=win_platform)
+        info = await manager.ensure_connected("test-host", source)
+        closing, release = asyncio.Event(), asyncio.Event()
+        process = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"fixture", b"")))
+        child = cast(asyncio.subprocess.Process, process)
+
+        async def close_proxy() -> None:
+            closing.set()
+            await release.wait()
+
+        register_process_cleanup(child, close_proxy)
+        monkeypatch.setattr(manager_module, "create_ssh_subprocess", AsyncMock(return_value=process))
+        monkeypatch.setattr(connection_info, "_CONFIRM_CLEANUP_TIMEOUT", .05, raising=False)
+        try:
+            assert (await manager.exec_command("test-host", "fixture")).ok
+            assert info.child_processes == [child]
+            with pytest.raises(TimeoutError, match="SSH child cleanup is pending"):
+                await manager.disconnect("test-host", require_exit=True)
+            assert closing.is_set() and info.child_processes == [child]
+            release.set()
+            await manager.disconnect("test-host", require_exit=True)
+            assert not info.child_processes
+        finally:
+            release.set()
+            await run_process_cleanup(child)
+            await manager.disconnect("test-host", require_exit=True)
+
+    @pytest.mark.asyncio
+    async def test_confirmed_disconnect_retries_cancelled_stdio_cleanup(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ssh_manager import manager as manager_module
+
+        manager = ConnectionManager(platform=win_platform)
+        info = await manager.ensure_connected("test-host", source)
+        process = SimpleNamespace(stdin=None, returncode=None, wait=AsyncMock(side_effect=TimeoutError))
+        child = cast(asyncio.subprocess.Process, process)
+        info.child_processes.append(child)
+        monkeypatch.setattr(manager_module, "terminate_ssh_process_tree", AsyncMock())
+        await manager.close_stdio_channel("test-host", child)
+        assert info.child_processes == [child]
+
+        async def exited(proc: asyncio.subprocess.Process, **_kwargs: object) -> None:
+            assert proc is child
+            process.returncode = 0
+
+        terminate = AsyncMock(side_effect=asyncio.CancelledError)
+        monkeypatch.setattr(manager_module, "_terminate_process_tree", terminate)
+        with pytest.raises(asyncio.CancelledError):
+            await manager.disconnect("test-host", require_exit=True)
+        with pytest.raises(RuntimeError, match="disconnect is pending"):
+            await manager.ensure_connected("test-host", source)
+        assert info.child_processes == [child] and not manager.list_connections()
+        monkeypatch.setattr(manager_module, "_terminate_process_tree", exited)
+        await manager.disconnect("test-host", require_exit=True)
+        assert not info.child_processes
+        assert await manager.ensure_connected("test-host", source) is not info
+        await manager.disconnect("test-host")
+
+    @pytest.mark.asyncio
     async def test_list_connections(self, win_platform: PlatformInfo) -> None:
         """list_connections returns all active connections."""
         manager = ConnectionManager(platform=win_platform)

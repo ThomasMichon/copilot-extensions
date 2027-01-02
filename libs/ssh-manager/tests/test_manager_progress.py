@@ -1,6 +1,7 @@
 import asyncio
 import subprocess
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, Mock
@@ -8,6 +9,9 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from ssh_manager import manager as module
+from ssh_manager.config_sources import SSHConfig
+from ssh_manager.connection_info import ConnectionInfo
+from ssh_manager.platform import MultiplexMode, PlatformInfo
 
 
 class Process:
@@ -27,13 +31,14 @@ class Process:
 
 def manager(
     monkeypatch: pytest.MonkeyPatch, process: Process,
-) -> tuple[module.ConnectionManager, SimpleNamespace]:
+) -> tuple[module.ConnectionManager, ConnectionInfo]:
     item = module.ConnectionManager.__new__(module.ConnectionManager)
-    info = SimpleNamespace(
-        config=SimpleNamespace(ssh_target="fixture-alias"),
-        env={}, multiplexed=True, child_processes=[],
+    info = ConnectionInfo(
+        host="fixture-alias", config=SSHConfig(host_alias="fixture-alias"),
+        socket_path=Path("unused-fixture-socket"), master_process=None,
+        platform=PlatformInfo(MultiplexMode.CONTROL_MASTER, Path("unused-fixture-root"), 108), env={},
     )
-    item._connections = {"fixture-alias": cast(module.ConnectionInfo, info)}
+    item._connections = {"fixture-alias": info}
     monkeypatch.setattr(item, "_mux_ssh_args", lambda info: [])
 
     async def spawn(*args: object, **kwargs: object) -> Process:
@@ -62,7 +67,7 @@ async def test_existing_exec_boundary_forwards_output_before_command_completion(
     process.stderr.feed_data(b"[launch] instruction synchronization: starting\n")
     await asyncio.wait_for(received.wait(), timeout=2)
     assert not operation.done()
-    assert process in info.child_processes
+    assert cast(asyncio.subprocess.Process, process) in info.child_processes
     assert updates == [("stderr", b"[launch] instruction synchronization: starting\n")]
     process.stdout.feed_data(b'{"worktree":"same"}\n')
     process.stdout.feed_eof()
@@ -131,7 +136,7 @@ async def test_command_timeout_joins_cleanup_when_the_outer_caller_cancels(
         operation.cancel()
         await asyncio.sleep(0)
         assert not operation.done()
-        assert process in info.child_processes
+        assert cast(asyncio.subprocess.Process, process) in info.child_processes
     finally:
         release.set()
         with pytest.raises(asyncio.CancelledError):
@@ -151,4 +156,4 @@ async def test_unconfirmed_cancel_cleanup_retains_the_original_child(
 
     with pytest.raises(asyncio.CancelledError):
         await item.exec_command("fixture-alias", "fixture resolve")
-    assert process in info.child_processes
+    assert cast(asyncio.subprocess.Process, process) in info.child_processes

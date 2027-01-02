@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import types
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -73,6 +73,9 @@ class _Transport:
     async def list_registrations(self, session_id: str) -> list[HostRegistration]:
         return [r for r in self.live_regs if r.session_id == session_id]
 
+    async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+        return await self.list_registrations(session_id)
+
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
         return DirectTunnel("127.0.0.1", reg.remote_port)
 
@@ -91,6 +94,16 @@ class _Transport:
     async def stop_host(self, reg: HostRegistration) -> bool:
         self.live_regs = [r for r in self.live_regs if r.session_id != reg.session_id]
         return True
+
+
+@dataclass
+class _ExactTransport(_Transport):
+    exact_stops: int = 0
+
+    async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]]) -> bool:
+        await before_dispatch()
+        self.exact_stops += 1
+        return await super().stop_host(reg)
 
 
 class _FakeDriver:
@@ -864,8 +877,10 @@ async def test_round2_guards_placement_incomplete_connect_reap_resume_legacy_his
         c_exact, tool_call_id="ex-1", title="bash", raw_input={"mode": "async"},
         output_text="Command started in background with shellId: sh-exact",
     )
-    with pytest.raises(SessionBusyError):
+    with pytest.raises(ValueError, match="native_end_not_idle") as refusal:
         await f_exact.end_session_exact_v2(sid_exact, f"acp-{sid_exact}", if_idle=True)
+    assert isinstance(refusal.value.__cause__, SessionBusyError)
+    assert len(t_exact.live_regs) == 1
 
     # 3. Incomplete ACP driver connect keeps sid in _reattach_pending until connect succeeds.
     sid_conn = "v2-conn-fail"
@@ -1308,7 +1323,7 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Covers Round 8 findings: cross-turn tool starts, late rawInput, local/remote permissions,
-    stale-stop-seq adoption race, and disconnected end_session_if_idle activity restoration."""
+    stale-stop-seq adoption race, and observer-free end_session_if_idle refusal."""
     import asyncio as _asyncio
     from agent_bridge.core_v2.adopted_reconcile import complete_reattached_host_adoption
     from agent_bridge.events import EventLog
@@ -1400,7 +1415,7 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     assert sid_race not in f_race._adopted_hosts
     assert sid_race not in f_race._reattach_pending
 
-    # 5. end_session_if_idle after transport disconnect adopts ACP client & refuses retirement when durable shell is live!
+    # 5. Disconnected idle end refuses a live Host without attaching to recover activity.
     sid_idle = "v2-disc-end-idle"
     _seed_record(reg, tmp_path, sid_idle, state=SessionState.DISCONNECTED, bg_recovery=True)
     t_idle = _Transport(live_regs=[HostRegistration(sid_idle, _LAUNCH_A, 52041, 4271, 10, _BOOT_ID)])
@@ -1409,7 +1424,9 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     db.flush()
     with pytest.raises(SessionBusyError):
         await f_idle.end_session_if_idle(sid_idle)
-    assert len(t_idle.live_regs) == 1
+    unobserved = f_idle.engine.get_snapshot(sid_idle)
+    assert len(t_idle.live_regs) == 1 and unobserved is not None
+    assert unobserved.state is SessionState.DISCONNECTED
 
     # 6. Restored unfinished tool call blocks quiescence & conditional parking before completion arrives.
     pend_dir = tmp_path / "pend"
@@ -1551,7 +1568,7 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     reg_13 = SessionRegistryStore(r13_dir / "reg.db")
     sid_nt = "v2-native-turn-restart"
     _seed_record(reg_13, r13_dir, sid_nt, state=SessionState.IDLE, bg_recovery=True)
-    t_nt = _Transport(live_regs=[HostRegistration(sid_nt, _LAUNCH_A, 52050, 4280, 10, _BOOT_ID)])
+    t_nt = _ExactTransport(live_regs=[HostRegistration(sid_nt, _LAUNCH_A, 52050, 4280, 10, _BOOT_ID)])
     f_nt1 = _make_facade(r13_dir, reg_13, host, t_nt, db=db_13)
     f_nt1._event_log_for(sid_nt).append("native_turn_started", {})
     db_13.flush()
@@ -1574,24 +1591,23 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     c_nt2._prompt_in_flight = True
     c_nt2._activity.pending_tool_starts["fg-tc"] = ("bash", {"command": "sleep 5"})
     await f_nt2.end_session_exact_v2(sid_nt, f"acp-{sid_nt}", if_idle=False)
-    assert t_nt.live_regs == []
+    assert t_nt.live_regs == [] and t_nt.exact_stops == 1
 
-    # 14. Stalled adoption handshake in end_session_exact_v2(if_idle=True) obeys _END_TIMEOUT_SECONDS!
+    # 14. Stalled authoritative discovery obeys the native exact-end deadline.
     from agent_bridge import managed_exact_end
 
     sid_stall = "v2-exact-stall"
     _seed_record(reg_13, r13_dir, sid_stall, state=SessionState.DISCONNECTED, bg_recovery=True)
-    t_stall = _Transport(live_regs=[HostRegistration(sid_stall, _LAUNCH_A, 52051, 4281, 10, _BOOT_ID)])
-
-    class _StallingConnectDriver(_FakeDriver):
-        async def connect(self, *, adopt: bool = False) -> str:
+    class _StallingDiscovery(_Transport):
+        async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
             await _asyncio.sleep(30.0)
-            return await super().connect(adopt=adopt)
+            return await super().list_registrations_for_end(session_id)
 
+    t_stall = _StallingDiscovery()
     eng_st = SessionEngine(
         r13_dir / "ops_st.db",
         reconciler=RegistrationReconciler(attach_fn=_att_fn),
-        driver_factory=lambda c: _StallingConnectDriver(c),
+        driver_factory=lambda c: _FakeDriver(c),
     )
     f_st = CoreV2SessionFacade(
         legacy_manager=_LegacyStub(), engine=eng_st, registry=reg_13,

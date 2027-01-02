@@ -247,8 +247,7 @@ async def _sse_event_stream(  # noqa: ANN001
     the (up to 30s) event wait against a fine poll of uvicorn's
     ``server.should_exit`` -- without this a long-lived stream pins
     graceful shutdown open until systemd's TimeoutStopSec SIGKILL (#1789).
-    While live it counts as an active **subscriber** (#1826) via
-    ``mgr.add_subscriber``/``remove_subscriber`` so the idle reaper never
+    While live it counts as an active **subscriber** (#1826) so the idle reaper never
     reaps a session someone is watching. The decrement is in a ``finally``.
     """
     cursor = start
@@ -274,9 +273,11 @@ async def _sse_event_stream(  # noqa: ANN001
         )
         return
 
-    if mgr is not None:
-        # Count on this exact object: the registry may already hold a replacement.
-        session.subscriber_count += 1
+    from ..session_subscribers import begin_watch, end_watch
+
+    if mgr is not None and not begin_watch(session):
+        yield _control_sse("source_unavailable", "the session is being retired")
+        return
     reported_status = getattr(getattr(session, "status", None), "value", None)
     seen_refresh = getattr(session, "refreshed_status", None)
 
@@ -415,9 +416,7 @@ async def _sse_event_stream(  # noqa: ANN001
                 yield ": heartbeat\n\n"
     finally:
         if mgr is not None:
-            session.subscriber_count = max(0, session.subscriber_count - 1)
-            if session.subscriber_count == 0:
-                session.touch()
+            end_watch(session)
 
 
 def _session_info(s: Session, manager: SessionManager | None = None) -> SessionInfo:
@@ -889,23 +888,23 @@ async def get_session_status(
     import time as _time
     from datetime import datetime, timezone
 
+    from ..core_v2.facade_ops import session_for_status
+    from ..session_inspection import inspect_session
+    from ..session_activity import evaluate_session_quiescence
+
     mgr: SessionManager = request.app.state.session_manager
-    session = mgr.get_session(session_id)
+    session = session_for_status(mgr, session_id)
     if not session:
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
-
-    from ..session_inspection import inspect_session
-
     inspection = await inspect_session(session)
     status, at_rest, _liveness = session.public_state()
     active = session.event_log.active_tool_call() if session.event_log else None
     if active and active.get("started_at") is not None:
         active = {**active, "elapsed_s": max(0.0, _time.time() - active["started_at"])}
 
-    head_id = mgr.db.get_max_event_id(session_id)
-    last_acked = mgr.db.get_cursor(_cursor_key(caller_id), session_id)
-
-    from ..session_activity import evaluate_session_quiescence
+    head_id, last_acked = await asyncio.to_thread(
+        lambda: (mgr.db.get_max_event_id(session_id), mgr.db.get_cursor(_cursor_key(caller_id), session_id)),
+    )
 
     q = evaluate_session_quiescence(session, mgr)
     is_stopping = bool(getattr(session, "stopping", False) or session.status == SessionStatus.STOPPING or getattr(session, "_stop_settling", False) or getattr(session, "_stopping_count", 0) > 0)

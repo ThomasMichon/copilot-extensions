@@ -79,6 +79,7 @@ from ssh_manager import (
     get_default_manager,
     is_transient_ssh_failure,
 )
+from ssh_manager.connection_info import BeforeInput, GuardedInputUnavailable, InputAdmission
 from ssh_manager.generated_profile import GeneratedHostProfile, RetainedGeneratedProfile
 
 from .deferred_cleanup import CLOSE_TIMEOUT, DeferredCleanup
@@ -148,7 +149,7 @@ class SshRemoteError(RuntimeError):
 
 
 #: Errors this module raises itself, already value-free and unchained.
-_OWN_ERRORS = (SshDestinationError, SshRemoteError)
+_OWN_ERRORS = (SshDestinationError, SshRemoteError, GuardedInputUnavailable)
 
 
 class _ConnectionLost(Exception):
@@ -164,6 +165,7 @@ class MeshSshTransport:
     """
 
     boundary = "ssh"
+    guards_launch_input = True
 
     def __init__(
         self,
@@ -183,7 +185,10 @@ class MeshSshTransport:
         self._config = SSHConfig(host_alias=host_alias)
         rebuilt = expected_destination is not _LAUNCH
         self._expected = parse_destination(expected_destination) if rebuilt else None
+        self._selected_generated = generated
         self._generated: RetainedGeneratedProfile | None = None
+        self._profile_needs_restore = False
+        self._retained_profile_cleanup: list[RetainedGeneratedProfile] = []
         self._generated_identity = generated_identity
         self._source: PinnedProfileSource | RetainedGeneratedProfile
         if generated is not None:
@@ -233,6 +238,7 @@ class MeshSshTransport:
         *,
         timeout: float = 60.0,
         input_bytes: bytes | None = None,
+        before_input: BeforeInput | None = None,
     ) -> tuple[int, str, str]:
         """Run ``command`` on the far side within ``timeout`` seconds overall.
 
@@ -249,14 +255,15 @@ class MeshSshTransport:
         """
         return await self._bounded(
             "command", timeout,
-            lambda deadline: self._run_until(command, deadline, input_bytes=input_bytes),
+            lambda deadline: self._run_until(command, deadline, input_bytes=input_bytes, before_input=before_input),
         )
 
     async def _run_until(
         self, command: str, deadline: float, *, input_bytes: bytes | None = None,
+        before_input: BeforeInput | None = None,
     ) -> tuple[int, str, str]:
         await self._establish(deadline)
-        return await self._exec(command, deadline, input_bytes=input_bytes, guarded=True)
+        return await self._exec(command, deadline, input_bytes=input_bytes, guarded=True, before_input=before_input)
 
     async def _establish(self, deadline: float) -> tuple[str, str]:
         """Pin the destination and verify the far side, once per transport.
@@ -269,6 +276,7 @@ class MeshSshTransport:
         connection reaches another machine. A failed verification stores
         nothing, so the next caller verifies afresh.
         """
+        self._restore_generated_profile()
         if self._identity is None:
             async with self._establish_lock:
                 if self._identity is None:
@@ -285,6 +293,7 @@ class MeshSshTransport:
         *,
         input_bytes: bytes | None = None,
         guarded: bool = False,
+        before_input: BeforeInput | None = None,
     ) -> tuple[int, str, str]:
         """Run one far-side command; ``guarded`` prefixes :func:`~.ssh_remote_scripts.identity_guard`.
 
@@ -303,12 +312,14 @@ class MeshSshTransport:
         # long-lived recovery transport keeps working across master loss. The
         # shared manager's own logs, launches and errors for this key stay
         # value-free (its ``redact_diagnostics`` policy, sticky for the key).
+        cleanup = {"retry_retired_direct": True} if self._generated is not None else {}
         await self._manager.ensure_connected(
-            self._key, self._source, [], redact_diagnostics=True,
+            self._key, self._source, [], redact_diagnostics=True, **cleanup,
         )
+        admission: InputAdmission = {"before_input": before_input} if before_input is not None else {}
         result = await self._manager.exec_command(
             self._key, command, timeout=_remaining(deadline), input_bytes=input_bytes,
-            redact_diagnostics=True,
+            redact_diagnostics=True, **admission,
         )
         if getattr(result, "timed_out", False):
             raise TimeoutError
@@ -532,6 +543,7 @@ class MeshSshTransport:
         alias, and the pinned ``HostName``/``Port``/``User``/``HostKeyAlias``
         options win.
         """
+        self._restore_generated_profile()
         if self._generated is not None:
             return self._generated.ssh_config(forwarding=True)
         return self._config
@@ -540,6 +552,14 @@ class MeshSshTransport:
         """Check the command-side route; the new forward must authenticate separately."""
         if self._generated is not None:
             await self.home_dir()
+
+    async def verify_generated_resolution(self, profile: GeneratedHostProfile, *, timeout: float) -> None:
+        """Check the current owner export and the far identity without replacing the pinned route."""
+        if self._identity is None or self._selected_generated is None or profile != self._selected_generated:
+            raise SshDestinationError("Generated mesh route no longer matches the original admission")
+        status, _out, _err = await self.run("true", timeout=timeout)
+        if status != 0:
+            raise SshDestinationError("Generated mesh route's far identity could not be rechecked")
 
     @property
     def requires_forward_identity(self) -> bool:
@@ -569,24 +589,52 @@ class MeshSshTransport:
         self._forwards.add(close)
         return lambda: self._forwards.discard(close)
 
-    async def aclose(self, timeout: float = CLOSE_TIMEOUT) -> None:
+    def _restore_generated_profile(self) -> None:
+        if not self._profile_needs_restore:
+            return
+        if self._cleanup.admission_blocked:
+            raise SshTransportError("the mesh SSH profile is retiring")
+        assert self._selected_generated is not None
+        restored = RetainedGeneratedProfile(self._selected_generated)
+        try:
+            config = restored.ssh_config(forwarding=True)
+        except BaseException:
+            restored.close()
+            raise
+        self._generated = self._source = restored
+        self._config, self._key = config, _transport_key(config)
+        self._profile_needs_restore = False
+
+    async def close_generated_profile_for_end(self) -> None:
+        """Close scratch copies; only the same immutable profile can be restored on retry."""
+        if self._generated is not None and not self._profile_needs_restore:
+            await self._manager.disconnect(self._key, redact_diagnostics=True, require_exit=True)
+            self._retained_profile_cleanup.append(self._generated)
+            self._profile_needs_restore = True
+        for profile in tuple(self._retained_profile_cleanup):
+            await asyncio.to_thread(profile.close)
+            self._retained_profile_cleanup.remove(profile)
+
+    async def aclose(
+        self, timeout: float = CLOSE_TIMEOUT, *, before_profile_close: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
         """Finish cleanup that operations abandoned at their deadline.
 
-        Bounded by ``timeout``; cleanup still running afterwards stays
-        referenced until it settles. The transport's ControlMaster is left to
-        ssh-manager, as before.
+        Return whether cleanup settled within ``timeout``. Unfinished cleanup
+        stays referenced until it settles. The transport's ControlMaster is
+        left to ssh-manager, as before.
         """
         if self._generated is None:
             await self._cleanup.aclose(timeout)
-            return
-        generated = self._generated
-
+            return self._cleanup.pending == 0
         async def settle() -> None:
             for close in tuple(self._forwards):
                 await close()
-            await asyncio.to_thread(generated.close)
+            if before_profile_close is not None:
+                await before_profile_close()
+            await self.close_generated_profile_for_end()
 
-        await self._cleanup.retire(settle, timeout)
+        return await self._cleanup.retire(settle, timeout)
 
     async def _bounded(
         self, what: str, timeout: float, body: Callable[[float], Awaitable[_T]],

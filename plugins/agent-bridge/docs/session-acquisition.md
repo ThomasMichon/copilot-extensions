@@ -561,6 +561,19 @@ bridge is draining; started effects stay in the installation's durable database.
 The per-worktree OS executor lease prevents a replacement frontend from
 reconciling an acquisition still executing in the previous frontend. Native
 hosts remain owned by their existing lifecycle providers, not this HTTP request.
+An unresolved exact-end stop or local teardown receipt keeps its live writer
+selected until the hold settles. If the original process is confirmed gone,
+the successor can reconcile a retained receipt only after independently
+verifying the original store boundary and its durable state. An attempted stop
+is reconciled from that evidence without sending another stop. If the store
+cannot be verified, publication remains blocked rather than treating an empty
+replacement store as evidence that no hold exists.
+A conditional cutover must also verify that the successor opened the
+captured stores before publishing its route. Shutdown retains the binding
+as evidence, not as a dialable fallback.
+Startup records an unconfirmed dispatched turn as unknown rather than
+replaying it. A diagnostic summary does not append to the retained event
+journal or hold route publication.
 Stopped established conversations recover strictly; failed attachment without
 actual host-absence evidence retains its gate. No shutdown, forced takeover,
 host kill or production rollout is introduced by acquisition.
@@ -578,6 +591,10 @@ Existing unbound/explicit-fresh `create` and legacy resume behavior are
 unchanged except respecting an in-flight acquisition launch fence.
 Unsupported modes, providers, or strict-continuation capability must refuse,
 never switch mode or bypass bridge.
+An anonymous forwarded route can still serve ordinary reads, but it does not
+prove that the same daemon will receive a capability-gated mutation or
+qualified lookup after its health check. The client refuses those requests
+rather than sending them on an unbound forward.
 Pre-request protocol refusal is typed as `unsupported_acquisition_protocol`
 with `effect=not_started`; it is not an ambiguous launch result.
 

@@ -9,7 +9,7 @@ following ``client_worktree_restart.py``'s precedent.
 from __future__ import annotations
 
 import urllib.parse
-from typing import Any
+from typing import Any, cast
 
 from .client_worktree_restart import _Base
 
@@ -33,26 +33,32 @@ class CliModeClientMixin(_Base):
     ) -> dict[str, Any]:
         from .client_protocol_floor import protocol_floored_request
         from .live_controls import SetModeRequest
+        from .plugin_readiness import PluginReadinessRequest
         from .protocol import PLUGIN_READINESS_PROTOCOL_VERSION
 
-        body = SetModeRequest(
-            mode=mode, plugin_readiness=expectation, wait_timeout=wait_timeout,
-            expected_session_id=expectation.get("expected_session_id"),
-        )
+        readiness = PluginReadinessRequest.model_validate(expectation)
+        body = SetModeRequest.model_validate({
+            "mode": mode, "plugin_readiness": readiness, "wait_timeout": wait_timeout,
+            "expected_session_id": expectation.get("expected_session_id"),
+        })
         return protocol_floored_request(self, PLUGIN_READINESS_PROTOCOL_VERSION)(
             "POST", f"/api/v1/live-sessions/{session_id}/mode", body.model_dump(),
-            request_timeout=body.plugin_readiness.timeout_seconds + body.wait_timeout + 20,
+            request_timeout=readiness.timeout_seconds + body.wait_timeout + 20,
         ) or {}
 
     def resolve_live_session(self, handle: str, *, qualified_peer: bool = False) -> dict[str, Any]:
         """Resolve an exact session, legacy local worktree, or qualified peer address."""
         from .client import BridgeClientError
+        from .client_protocol_floor import request_after_protocol_check
         from .protocol import QUALIFIED_LIVE_PEER_PROTOCOL_VERSION
 
         if qualified_peer and not self.daemon_supports(QUALIFIED_LIVE_PEER_PROTOCOL_VERSION):
             raise BridgeClientError(426, f"qualified peer addressing requires HTTP protocol {QUALIFIED_LIVE_PEER_PROTOCOL_VERSION}")
+        request = request_after_protocol_check(
+            self, QUALIFIED_LIVE_PEER_PROTOCOL_VERSION, bind_serving=True,
+        ) if qualified_peer else self._request
         try:
-            return self._request(
+            return request(
                 "GET", "/api/v1/live-sessions/resolve",
                 params={"handle": handle, **({"qualified_peer": True} if qualified_peer else {})},
             ) or {}
@@ -84,15 +90,18 @@ class CliModeClientMixin(_Base):
     ) -> dict[str, Any]:
         """Resolve an exact session or an explicitly qualified peer on its host."""
         from .client import BridgeClientError
+        from .client_protocol_floor import request_after_protocol_check
         from .protocol import QUALIFIED_LIVE_PEER_PROTOCOL_VERSION
 
         self._require_remote_operations()
         if qualified_peer and not self.daemon_supports(QUALIFIED_LIVE_PEER_PROTOCOL_VERSION):
             raise BridgeClientError(426, f"remote qualified peer resolution requires HTTP protocol {QUALIFIED_LIVE_PEER_PROTOCOL_VERSION}")
-        return self._request(
-            "GET", self._remote_path(host, "/live-sessions/" + urllib.parse.quote(target, safe="")),
-            **({"params": {"qualified_peer": True}} if qualified_peer else {}),
-        ) or {}
+        path = self._remote_path(host, "/live-sessions/" + urllib.parse.quote(target, safe=""))
+        if qualified_peer:
+            return request_after_protocol_check(
+                self, QUALIFIED_LIVE_PEER_PROTOCOL_VERSION, bind_serving=True,
+            )("GET", path, params={"qualified_peer": True}) or {}
+        return self._request("GET", path) or {}
 
     def get_cli_mode_reservation(self, worktree_id: str) -> dict[str, Any]:
         """GET /api/v1/live-sessions/cli-mode-reservations/{worktree_id}; {} if none."""
@@ -120,8 +129,10 @@ class CliModeClientMixin(_Base):
         ``reservation_id`` compare-deletes one exact reservation; ``unclaimed_only``
         additionally refuses to delete a reservation a session already claimed.
         """
+        request = self._request
         if unclaimed_only:
             from .client import BridgeClientError
+            from .client_protocol_floor import request_after_protocol_check
             from .protocol import CLI_MODE_UNCLAIMED_RELEASE_PROTOCOL_VERSION
 
             if not self.daemon_supports(CLI_MODE_UNCLAIMED_RELEASE_PROTOCOL_VERSION):
@@ -134,14 +145,15 @@ class CliModeClientMixin(_Base):
                     f"advertises v{version}. Skipping DELETE so the reservation "
                     "can expire instead of risking removal of a claimed session.",
                 )
+            request = request_after_protocol_check(self, CLI_MODE_UNCLAIMED_RELEASE_PROTOCOL_VERSION)
         params = {}
         if reservation_id:
             params["reservation_id"] = reservation_id
         if unclaimed_only:
             params["unclaimed_only"] = "true"
         query = "?" + urllib.parse.urlencode(params) if params else ""
-        resp = self._request("DELETE", f"/api/v1/live-sessions/cli-mode-reservations/{worktree_id}{query}")
-        return (resp or {}).get("removed", 0)
+        resp = request("DELETE", f"/api/v1/live-sessions/cli-mode-reservations/{worktree_id}{query}")
+        return cast(int, (resp or {}).get("removed", 0))
 
     def deregister_live_session(self, session_id: str) -> dict[str, Any]:
         """DELETE /api/v1/live-sessions/{id} -- idempotent; exact id only."""

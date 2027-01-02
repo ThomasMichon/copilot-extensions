@@ -1,6 +1,10 @@
 """Nonblocking command-pipe backpressure retains the original finite deadline."""
 
 import errno
+import os
+import sys
+import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -55,3 +59,53 @@ def test_crt_full_pipe_still_obeys_original_write_deadline(
     with pytest.raises(TimeoutError):
         pipe.write(b"frame\n")
     assert 1 <= now[0] < 1.006 and writes
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux command guardian")
+def test_native_guardian_starts_with_an_events_fd_above_select_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform != "linux":
+        return
+    import fcntl
+    import resource
+
+    soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if 0 < soft_limit <= 1024:
+        pytest.skip("test requires a descriptor above 1023")
+    open_pipe = os.pipe
+    calls = 0
+
+    def move_events_reader() -> tuple[int, int]:
+        nonlocal calls
+        read, write = open_pipe()
+        calls += 1
+        if calls != 2:
+            return read, write
+        try:
+            moved = int(fcntl.fcntl(read, fcntl.F_DUPFD_CLOEXEC, 1024))
+        except BaseException:
+            os.close(write)
+            raise
+        finally:
+            os.close(read)
+        return moved, write
+
+    result = tmp_path / "command-received"
+    code = (
+        "import sys; from pathlib import Path; "
+        "Path(sys.argv[1]).write_bytes(sys.stdin.buffer.readline())"
+    )
+    pipe = command_pipe.CommandPipe()
+    try:
+        with monkeypatch.context() as events:
+            events.setattr(os, "pipe", move_events_reader)
+            pipe.start([sys.executable, "-c", code, str(result)], str(tmp_path), dict(os.environ))
+        assert pipe._events is not None and pipe._events >= 1024
+        pipe.write(b"guardian ready\n")
+        deadline = time.monotonic() + 2
+        while not pipe.exited() and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert result.read_bytes() == b"guardian ready\n"
+    finally:
+        pipe.close(time.monotonic() + 4)

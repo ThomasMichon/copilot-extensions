@@ -263,14 +263,19 @@ async def test_owned_cold_recovery_stamps_only_a_full_pass(
 ) -> None:
     confirmed: list[bool] = []
 
-    async def recover(_manager: object, *, automatic: bool, confirmed_only: bool) -> int:
+    async def recover(
+        _manager: object, *, automatic: bool, confirmed_only: bool, still_owner: Callable[[], Awaitable[bool]],
+    ) -> int:
+        assert await still_owner()
         confirmed.append(confirmed_only)
         return 0
 
     monkeypatch.setattr(cold_outages, "recover", recover)
     app = _owned_app(tmp_path, monkeypatch, ready=ready)
     before = time.monotonic()
-    assert await app_module._recover_owned_cold(app, automatic=True) == 0
+    from agent_bridge.app_supersession import recover_owned_cold
+
+    assert await recover_owned_cold(app, automatic=True) == 0
     assert confirmed == [not ready]
     stamp = getattr(app.state, "cold_recovery_full_pass_at", None)
     assert (stamp is not None and stamp >= before) is ready
@@ -282,7 +287,9 @@ async def test_failed_cold_recovery_does_not_defer_the_retry(
 ) -> None:
     monkeypatch.setattr(cold_outages, "recover", AsyncMock(side_effect=OSError("busy")))
     app = _owned_app(tmp_path, monkeypatch, ready=True)
-    assert await app_module._recover_owned_cold(app, automatic=True) == 0
+    from agent_bridge.app_supersession import recover_owned_cold
+
+    assert await recover_owned_cold(app, automatic=True) == 0
     assert getattr(app.state, "cold_recovery_full_pass_at", None) is None
 
 
