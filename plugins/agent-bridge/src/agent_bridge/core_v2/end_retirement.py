@@ -6,18 +6,19 @@ import json
 import sqlite3
 import time
 import contextlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from .end_observer import ObserverBundle
-from .store_identity import owner_read_blocks, verify_open_store
+from .store_identity import nonwaiting_store, owner_read_blocks, verify_open_store
 
 if TYPE_CHECKING:
     from .actor import SessionActor
     from .actor_types import SessionSnapshot
     from .facade import CoreV2SessionFacade
     from .session_view import CoreV2SessionRecord, SessionRegistryStore
+    from .transports import HostRegistration
 
 _FENCE = "exact_end_transport_fence"
 _DELETING = f"CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.{_FENCE}.phase') END = 'deleting'"
@@ -51,6 +52,27 @@ def end_stop_scope(session_id: str, *, internal: bool) -> str:
     return f"unkeyed-end:{session_id}" if internal else f"session:{session_id}"
 
 
+def recorded_stop_registration(raw: object, sid: str, launch_id: str | None) -> HostRegistration:
+    from .transports import HostRegistration, TransportUnavailableError
+
+    if type(raw) is not dict:
+        raise TransportUnavailableError("session-end-target-unconfirmed")
+    try:
+        original = HostRegistration(**raw)
+    except TypeError as exc:
+        raise TransportUnavailableError("session-end-target-unconfirmed") from exc
+    if (
+        original.session_id != sid or original.launch_id != launch_id
+        or type(original.launch_id) is not str or not original.launch_id
+        or type(original.host_pid) is not int or original.host_pid <= 1
+        or (original.host_start_ticks is not None and type(original.host_start_ticks) is not int)
+        or (original.boot_id is not None and type(original.boot_id) is not str)
+        or (original.pidns is not None and type(original.pidns) is not str)
+    ):
+        raise TransportUnavailableError("session-end-target-unconfirmed")
+    return original
+
+
 def sync_record(
     facade: CoreV2SessionFacade, snap: SessionSnapshot, acp_session_id: str | None,
     background_recovery_enabled: bool | None, preserve_ownership: bool,
@@ -75,7 +97,7 @@ def sync_record(
         db = facade._legacy_db()
         if db is None:
             raise TransportUnavailableError("session-end-retirement-store-unconfirmed")
-        with db._runtime_transaction(write=True, membership=True) as conn, store.end_writer_admission():
+        with db._runtime_transaction(write=True, membership=True) as conn, registry_nowait(facade._registry), store.end_writer_admission():
             update_registry()
             conn.execute(
                 "UPDATE sessions SET status=?,pid=NULL,acp_session_id=COALESCE(?,acp_session_id),updated_at=? WHERE id=?",
@@ -234,6 +256,32 @@ def read_fence(store: SessionRegistryStore, session_id: str) -> EndFence | None:
         return _decode(row[0])[1] if row is not None else None
 
 
+def registry_nowait(store: SessionRegistryStore) -> contextlib.AbstractContextManager[None]:
+    return nonwaiting_store(store._conn, store._lock)
+
+
+def clear_end_queues(facade: CoreV2SessionFacade, sid: str, invalidate: Callable[[], None]) -> int:
+    from agent_bridge.managed_messages import removed
+    from .transports import TransportUnavailableError
+
+    registry, operations = facade._registry, facade._engine._store
+    if operations.end_writer_route is None:
+        cleared = registry.clear_pending_prompts(sid) + facade._clear_legacy_managed_queue(sid)
+        invalidate()
+        return cleared
+    db = facade._legacy_db()
+    if db is None:
+        raise TransportUnavailableError("session-end-retirement-store-unconfirmed")
+    with contextlib.ExitStack() as guard, db._runtime_transaction(write=True, full_sync=True) as legacy:
+        guard.enter_context(registry_nowait(registry))
+        guard.enter_context(operations.end_writer_admission())
+        cleared = registry.clear_pending_prompts(sid)
+        removed(legacy, sid)
+        cleared += int(legacy.execute("DELETE FROM pending_prompts WHERE session_id=?", (sid,)).rowcount or 0)
+        invalidate()
+        return cleared
+
+
 def retain_end_worktree(
     facade: CoreV2SessionFacade, session_id: str, *, receipt: tuple[str, str] | None,
 ) -> int:
@@ -259,13 +307,18 @@ def retain_end_worktree(
         revision = persist_fence(registry, session_id, "stopping", receipt=receipt, observer=observer)
         return revision
 
+    @contextlib.contextmanager
+    def write_guard() -> Iterator[None]:
+        with registry_nowait(registry), store.end_writer_admission():
+            yield
+
     try:
         if store.end_writer_route is None:
             return int(db.retain_worktree_for_exact_end(session_id, revision=prepare()))
-        return int(db.retain_worktree_for_exact_end(session_id, prepare=prepare, write_guard=store.end_writer_admission))
+        return int(db.retain_worktree_for_exact_end(session_id, prepare=prepare, write_guard=write_guard))
     except Exception:
         if newly_fenced and revision is not None:
-            with contextlib.suppress(Exception), store.end_writer_admission():
+            with contextlib.suppress(Exception), write_guard():
                 if not db.exact_end_worktree_held(session_id):
                     persist_fence(registry, session_id, None, expected_revision=revision)
         raise
@@ -278,7 +331,7 @@ def withdraw_end_worktree(facade: CoreV2SessionFacade, sid: str, revision: int) 
     store = facade._engine._store
     guard = store.end_writer_admission
     db.withdraw_exact_end_worktree_hold(sid, revision, **({"write_guard": guard} if store.end_writer_route else {}))
-    with guard():
+    with registry_nowait(facade._registry), guard():
         if db.exact_end_worktree_held(sid):
             return False
         persist_fence(facade._registry, sid, None, expected_revision=revision)
@@ -313,7 +366,7 @@ def commit_end_retirement(facade: CoreV2SessionFacade, record: CoreV2SessionReco
 
     @contextlib.contextmanager
     def write_guard() -> Iterator[None]:
-        with operations.end_writer_admission():
+        with registry_nowait(registry), operations.end_writer_admission():
             if (
                 verify_open_store(db.owner_database_identity, db.db_path) is None
                 or verify_open_store(registry.owner_store_identity, registry._db_path) is None

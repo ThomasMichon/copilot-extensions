@@ -929,7 +929,7 @@ async def test_cached_absence_error_allows_same_end_key_to_retry(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stall_at", ["witness", "before_prove", "demoted"])
+@pytest.mark.parametrize("stall_at", ["witness", "before_prove", "demoted", "demoted-after-reply"])
 async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_attempt(
     reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stall_at: str,
 ) -> None:
@@ -974,7 +974,13 @@ async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_
             except far_side_v2.FarSideError:
                 return False
             assert result == ("complete", 0)
-            return await self.stop_host(reg)
+            stopped = await self.stop_host(reg)
+            if stall_at == "demoted-after-reply":
+                facade._registry.enqueue_pending_prompt(reg.session_id, "retain Core work")
+                db.enqueue_prompt(reg.session_id, "retain legacy work", time.time())
+                assert facade._registry.count_pending_prompts(reg.session_id) == db.count_pending_prompts(reg.session_id) == 1
+                routing.publish_active(tmp_path, bind="127.0.0.1", port=41002, pid=os.getpid())
+            return stopped
 
     transport = AuthenticatedStop()
     facade, db = reopen_facade(transport)
@@ -991,7 +997,7 @@ async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_
     try:
         sid = "terminate-deadline"
         await facade.start_session(session_id=sid, cwd=str(tmp_path))
-        if stall_at == "demoted":
+        if stall_at.startswith("demoted"):
             routing.publish_active(tmp_path, bind="127.0.0.1", port=41001, pid=os.getpid())
             coordinator._store.end_writer_route = tmp_path
             coordinator._store.end_writer_port = 41001
@@ -1010,9 +1016,12 @@ async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_
         monkeypatch.setattr(host_auth, "PREAUTH_DEADLINE_S", .35)
         async with _running_incumbent() as incumbent:
             cast(Any, actor.driver).acp_client = incumbent
-            error = "session-end-witness-unconfirmed" if stall_at == "demoted" else "stop was not confirmed"
+            error = {
+                "demoted": "session-end-witness-unconfirmed",
+                "demoted-after-reply": "session-end-writer-demoted",
+            }.get(stall_at, "stop was not confirmed")
             with pytest.raises(TransportUnavailableError, match=error):
-                await facade.end_session(sid, dedup_key="same-key")
+                await facade.end_session(sid, dedup_key="same-key", force=stall_at == "demoted-after-reply")
             admit.assert_not_called()
             receipt = coordinator._store.get(scope=f"session:{sid}", dedup_key="same-key")
             assert receipt is not None and receipt.status.value == "pending"
@@ -1020,6 +1029,12 @@ async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_
                 assert receipt.result is not None and "attempted" in receipt.result
                 assert db.exact_end_worktree_held(sid)
                 assert not child.killed and transport.stop_calls == 0 and sid in transport.registrations
+                return
+            if stall_at == "demoted-after-reply":
+                assert receipt.result is not None and "attempted" in receipt.result
+                assert db.exact_end_worktree_held(sid)
+                assert facade._registry.count_pending_prompts(sid) == db.count_pending_prompts(sid) == 1
+                assert transport.stop_calls == 1
                 return
             assert receipt.result is None
             assert not db.exact_end_worktree_held(sid)

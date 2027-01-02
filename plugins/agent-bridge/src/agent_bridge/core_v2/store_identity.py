@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 
@@ -41,6 +43,22 @@ def verify_open_store(before: StoreIdentity | None, path: Path) -> StoreIdentity
         return before if before is not None and observe_store(path) == before else None
     except (OSError, ValueError):
         return None
+
+
+@contextmanager
+def nonwaiting_store(conn: sqlite3.Connection, lock: RLock) -> Iterator[None]:
+    """Keep route-guarded transitions from waiting on a process or SQLite writer."""
+    if not lock.acquire(blocking=False):
+        raise sqlite3.OperationalError("retirement store is busy")
+    try:
+        timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        conn.execute("PRAGMA busy_timeout=0")
+        try:
+            yield
+        finally:
+            conn.execute(f"PRAGMA busy_timeout={timeout}")
+    finally:
+        lock.release()
 
 
 def owner_read_blocks(

@@ -3531,6 +3531,7 @@ async def test_retirement_retries_after_abrupt_exit_between_durable_stores(
     import os
     import subprocess
     import textwrap
+    from contextlib import closing
 
     from agent_procutil import no_window_kwargs
     from zdd import process_exit, routing
@@ -3608,6 +3609,15 @@ async def test_retirement_retries_after_abrupt_exit_between_durable_stores(
             commit_end_retirement(after, record)
         assert after._require_record(sid).exact_end_phase == "deleting"
         after.engine._store.end_writer_port = successor.port
+        with closing(sqlite3.connect(tmp_path / "core_v2.db", isolation_level=None)) as unrelated:
+            unrelated.execute("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                commit_end_retirement(after, record)
+            assert time.monotonic() - started < 2
+            with routing.routing_lock(route, deadline=time.monotonic()):
+                assert routing.read_active_endpoint(route, verify_listener=False) == successor
+            unrelated.rollback()
         commit_end_retirement(after, record)
         commit_end_retirement(after, record)
         assert after._registry.is_ended(sid)

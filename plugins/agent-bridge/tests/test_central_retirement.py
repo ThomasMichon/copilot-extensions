@@ -154,6 +154,9 @@ def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custod
             return
         assert observed["active"] == crashed.to_dict()
         assert observed["previous"] == older.to_dict()
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: 302)
+            retirement_store.bind_retirement_store(db, 31002, operations=None)
         active, prior = RetirementPublicationRouting(routing, tmp_path, path).publish_active_with_previous_guarded(
             tmp_path, bind="127.0.0.1", port=31002, pid=302, process_start_time="302",
             expected_active=crashed, demote_existing=True,
@@ -712,7 +715,19 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
             assert self.terminated
             return 0
 
-    monkeypatch.setattr(core, "_launch_bridge_daemon", lambda *_a, **_kw: Candidate())
+    def launch_fixture(argv: list[str], **_kwargs: Any) -> Candidate:
+        candidate = Candidate()
+        if case == "held-exited-previous":
+            incoming_db = Database(path)
+            try:
+                with monkeypatch.context() as native_owner:
+                    native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: candidate.pid)
+                    retirement_store.bind_retirement_store(incoming_db, int(argv[argv.index("--port") + 1]), operations=None)
+            finally:
+                incoming_db.close()
+        return candidate
+
+    monkeypatch.setattr(core, "_launch_bridge_daemon", launch_fixture)
 
     class Response:
         status = 200

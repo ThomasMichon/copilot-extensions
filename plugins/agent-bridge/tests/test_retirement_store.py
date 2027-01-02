@@ -225,9 +225,9 @@ def test_publication_refuses_an_empty_replacement_store_without_changing_the_rou
         successor_db.close()
 
 
-@pytest.mark.parametrize("exited", [False, True])
+@pytest.mark.parametrize(("exited", "incoming_opened"), [(False, True), (True, False), (True, True)])
 def test_core_deleting_fence_preserves_live_writer_but_allows_verified_exit_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exited: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exited: bool, incoming_opened: bool,
 ) -> None:
     import time
 
@@ -242,6 +242,8 @@ def test_core_deleting_fence_preserves_live_writer_but_allows_verified_exit_reco
         with OperationStore(core_path) as store:
             owner = routing.publish_active(tmp_path, bind="127.0.0.1", port=40231, pid=os.getpid(), version="old")
             bind_retirement_store(legacy, owner.port, operations=store.owner_store_identity)
+            if incoming_opened:
+                bind_retirement_store(legacy, 40232, operations=store.owner_store_identity)
             registry.upsert(
                 session_id="split", venue_id="local", cwd=str(tmp_path), secret_hex="00" * 32,
                 state=SessionState.STOPPED,
@@ -258,11 +260,12 @@ def test_core_deleting_fence_preserves_live_writer_but_allows_verified_exit_reco
                     demote_existing=True, expected_active=owner,
                 )
 
-            if exited:
+            if exited and incoming_opened:
                 publish()
                 assert (routing.read_table(tmp_path, strict=True) or {})["active"]["version"] == "new"
             else:
-                with pytest.raises(routing.ActivePublicationRefused, match="Exact retirement"):
+                message = "incoming retirement store" if exited else "Exact retirement"
+                with pytest.raises(routing.ActivePublicationRefused, match=message):
                     publish()
                 assert routing.read_active_endpoint(tmp_path, verify_listener=False) == owner
             fence = read_fence(registry, "split")
@@ -313,6 +316,9 @@ def test_crashed_writer_store_is_required_before_route_repair(tmp_path: Path, mo
         with pytest.raises(routing.ActivePublicationRefused, match=STORE_UNCONFIRMED):
             publish(incoming)
         assert routing.read_table(tmp_path, strict=True) == table
+        with monkeypatch.context() as native_owner:
+            native_owner.setattr("agent_bridge.retirement_store.os.getpid", lambda: 303)
+            bind_retirement_store(old_db, 40233, operations=None)
         publish(original)
         assert (routing.read_table(tmp_path, strict=True) or {})["active"]["port"] == 40233
         assert old_db.exact_end_worktree_held("held")
@@ -442,7 +448,7 @@ def test_record_is_ineligible_after_operation_store_replacement(tmp_path: Path, 
         db.close()
 
 
-@pytest.mark.parametrize("phase", ["stopping", "deleting"])
+@pytest.mark.parametrize("phase", ["stopping", "deleting", "malformed-attempt", "absence-only"])
 def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
 ) -> None:
@@ -480,11 +486,19 @@ def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
             )
             legacy.create_session(sid, sid, None, str(tmp_path), "local", "stopped", time.time())
             assert legacy.reserve_worktree_ownership("held-worktree", sid, now=time.time())
-            old.acquire(scope=scope, dedup_key=key, kind="end-stop")
+            old.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": "initial"})
             assert old.reserve_end_preparation(scope=scope, alternate=f"unkeyed-end:{sid}", dedup_key=key, owner="old")
-            revision = persist_fence(registry, sid, phase, receipt=(scope, key))
+            revision = persist_fence(registry, sid, "deleting" if phase == "deleting" else "stopping", receipt=(scope, key))
             assert legacy.retain_worktree_for_exact_end(sid, revision=revision)
-            old.set_end_stop_attempted(scope=scope, dedup_key=key, registration={"launch_id": "initial"}, owner="old")
+            attempt = {} if phase == "malformed-attempt" else {
+                "session_id": sid, "launch_id": "initial", "remote_port": 51000, "host_pid": 201,
+            }
+            if phase == "absence-only":
+                assert old.mark_end_local_teardown(
+                    scope=scope, dedup_key=key, owner="old", marker={"local_teardown": None},
+                )
+            else:
+                old.set_end_stop_attempted(scope=scope, dedup_key=key, registration=attempt, owner="old")
             receipt = old.get(scope=scope, dedup_key=key)
             fence = read_fence(registry, sid)
 
@@ -493,7 +507,7 @@ def test_qualified_live_handoff_preserves_pending_state_and_fences_old_writes(
                     root, bind="127.0.0.1", port=40232, pid=os.getpid(), demote_existing=True, expected_active=owner,
                 )
 
-            if phase == "deleting":
+            if phase in {"deleting", "malformed-attempt"}:
                 with pytest.raises(routing.ActivePublicationRefused, match="Exact retirement"):
                     publish()
                 assert routing.read_active_endpoint(root, verify_listener=False) == owner

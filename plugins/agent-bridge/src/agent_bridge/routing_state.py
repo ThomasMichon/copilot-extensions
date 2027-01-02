@@ -300,7 +300,13 @@ def _retirement_publication_refusal(
     if previous.pid is not None and previous.process_start_time:
         exited = process_exit.observe_original_exit(previous.pid, previous.process_start_time)
         enrolled = same_retirement_store(database, previous, original_exited=exited)
-        if enrolled and (exited or not held()):
+        if enrolled and exited:
+            try:
+                selection.required_boundary = storage_boundary(root, database)
+            except (OSError, ValueError):
+                return STORE_UNCONFIRMED
+            return None
+        if enrolled and not held():
             return None
     elif (
         boundary is not None and previous.pid is None and previous.process_start_time is None

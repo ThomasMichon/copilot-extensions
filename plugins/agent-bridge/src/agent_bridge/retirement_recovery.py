@@ -8,7 +8,9 @@ import time
 from contextlib import ExitStack, closing
 from pathlib import Path
 
-from .core_v2.end_retirement import REGISTRY_RETIREMENT_ROWS, _decode, end_stop_scope
+from .core_v2.end_retirement import REGISTRY_RETIREMENT_ROWS, _decode, end_stop_scope, recorded_stop_registration
+from .core_v2.operations import payload_hash
+from .core_v2.transports import TransportUnavailableError
 from .db_end_retirement import _HOLD_PATH, exact_end_operation_db, retirement_held_sql
 
 
@@ -67,17 +69,27 @@ def recoverable_retirement_state(
                         return False
                 elif fence.phase == "stopping":
                     return False
-            for scope, result in core.execute(
-                "SELECT scope,result_json FROM v2_operations INDEXED BY idx_v2_end_stop_witness "
+            for scope, target, result in core.execute(
+                "SELECT scope,payload_hash,result_json FROM v2_operations INDEXED BY idx_v2_end_stop_witness "
                 "WHERE kind='end-stop' AND status='pending' AND result_json IS NOT NULL",
             ):
                 payload = json.loads(result)
+                kind, _, sid = scope.partition(":")
                 if (
-                    expired() or not scope.startswith(("session:", "unkeyed-end:")) or type(payload) is not dict
-                    or not (type(payload.get("preparing")) is str
-                            or type(payload.get("attempted")) is dict or "local_teardown" in payload)
+                    expired() or kind not in {"session", "unkeyed-end"} or not sid or type(payload) is not dict
+                    or ("attempted" in payload and "local_teardown" in payload)
                 ):
                     return False
+                if "attempted" in payload or "local_teardown" in payload:
+                    evidence = payload["attempted"] if "attempted" in payload else payload["local_teardown"]
+                    if evidence is None and "local_teardown" in payload:
+                        continue
+                    launch_id = evidence.get("launch_id") if isinstance(evidence, dict) else None
+                    recorded_stop_registration(evidence, sid, launch_id)
+                    if payload_hash({"launch_id": launch_id}) != target:
+                        return False
+                elif type(preparer := payload.get("preparing")) is not str or not preparer:
+                    return False
             return matched == held.keys() and not expired()
-        except (OSError, sqlite3.Error, TypeError, ValueError):
+        except (OSError, sqlite3.Error, TypeError, ValueError, TransportUnavailableError):
             return False

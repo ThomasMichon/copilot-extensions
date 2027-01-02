@@ -744,17 +744,23 @@ class _FacadeResumeMixin:
             raise SessionBusyError(sid, busy)
 
     def _admit_stop_turn(self, sid: str, *, cancel_turn: bool, ending: bool) -> None:
+        from .end_retirement import clear_end_queues
+
         facade = cast("CoreV2SessionFacade", self)
+
+        def invalidate() -> None:
+            handle = facade._turn_handles.get(sid)
+            if handle is not None and (cancel_turn or not handle.dispatched):
+                if not handle.dispatched:
+                    facade._registry.update_turn_status(sid, handle.turn_index, "interrupted")
+                handle.interrupted = True
+            facade._turn_generations[sid] = facade._turn_generations.get(sid, 0) + 1
+
         if ending:
-            cleared = facade._registry.clear_pending_prompts(sid) + facade._clear_legacy_managed_queue(sid)
-            if cleared:
+            if cleared := clear_end_queues(facade, sid, invalidate):
                 facade._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
-        handle = facade._turn_handles.get(sid)
-        if handle is not None and (cancel_turn or not handle.dispatched):
-            if not handle.dispatched:
-                facade._registry.update_turn_status(sid, handle.turn_index, "interrupted")
-            handle.interrupted = True
-        facade._turn_generations[sid] = facade._turn_generations.get(sid, 0) + 1
+        else:
+            invalidate()
 
     @contextlib.contextmanager
     def _starting_scope(

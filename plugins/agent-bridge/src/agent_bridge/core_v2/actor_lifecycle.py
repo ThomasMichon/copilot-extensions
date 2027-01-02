@@ -410,7 +410,8 @@ class _SessionActorLifecycleMixin:
                                     await reserve_local_teardown()
                                     check_target(sends_stop=False)
                                 begin_dispatch()
-                            actor._state = SessionState.STOPPED
+                            with coordinator._store.end_writer_admission():
+                                actor._state = SessionState.STOPPED
                             if on_stop is not None and (
                                 local_receipt is None or actor._end_local_teardown_receipt != local_receipt
                             ):
@@ -614,22 +615,9 @@ class _SessionActorLifecycleMixin:
             )
 
     def _recorded_end_attempt(self, raw: object, launch_id: str | None) -> HostRegistration:
-        actor = cast("SessionActor", self)
-        if type(raw) is not dict:
-            raise TransportUnavailableError("session-end-target-unconfirmed")
-        try:
-            original = HostRegistration(**raw)
-        except TypeError as exc:
-            raise TransportUnavailableError("session-end-target-unconfirmed") from exc
-        if (
-            original.session_id != actor.session_id or original.launch_id != launch_id
-            or type(original.host_pid) is not int or original.host_pid <= 1
-            or (original.host_start_ticks is not None and type(original.host_start_ticks) is not int)
-            or (original.boot_id is not None and type(original.boot_id) is not str)
-            or (original.pidns is not None and type(original.pidns) is not str)
-        ):
-            raise TransportUnavailableError("session-end-target-unconfirmed")
-        return original
+        from .end_retirement import recorded_stop_registration
+
+        return recorded_stop_registration(raw, cast("SessionActor", self).session_id, launch_id)
 
     async def _confirm_previous_end(self, original: HostRegistration, *, forward: object = None) -> None:
         actor = cast("SessionActor", self)

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from agent_bridge.committed_cleanup import run_held
 
 from .actor_types import SessionSnapshot, SessionState
-from .end_retirement import deleting_records, end_stop_scope, persist_fence, read_fence, wake_released_end_drains
+from .end_retirement import deleting_records, end_stop_scope, persist_fence, read_fence, registry_nowait, wake_released_end_drains
 from .operations import OperationRecord, OperationStatus, OperationStore
 from .session_lineage import unresolved_launch_origin
 from .transports import LaunchOriginUnconfirmed, TransportUnavailableError
@@ -524,7 +524,7 @@ async def _finish_split_end(
             db is not None and current is not None and current.created_at == record.created_at
             and current.exact_end_phase == "deleting" and db.get_session(sid) is None
         ):
-            with (write_guard or contextlib.nullcontext)():
+            with registry_nowait(facade._registry), (write_guard or contextlib.nullcontext)():
                 facade._complete_end_retirement(sid)
 
 
@@ -604,7 +604,7 @@ def _finish_transferred(
             return False
     elif db is not None and db.exact_end_worktree_held(sid):
         return False
-    with (write_guard or contextlib.nullcontext)():
+    with registry_nowait(facade._registry), (write_guard or contextlib.nullcontext)():
         if fence is not None:
             persist_fence(facade._registry, sid, None, expected_revision=fence.revision)
             if read_fence(facade._registry, sid) is not None:
@@ -751,7 +751,7 @@ async def _prepare(
                         return None
                     _withdraw_end_hold(db, sid, fence.revision, write_guard)
                     if not db.exact_end_worktree_held(sid):
-                        with (write_guard or contextlib.nullcontext)():
+                        with registry_nowait(facade._registry), (write_guard or contextlib.nullcontext)():
                             persist_fence(
                                 facade._registry, sid, None, expected_revision=fence.revision,
                             )
@@ -774,7 +774,7 @@ async def _prepare(
                 current.exact_end_phase == "deleting"
                 and db is not None and db.get_session(sid) is None
             ):
-                with (write_guard or contextlib.nullcontext)():
+                with registry_nowait(facade._registry), (write_guard or contextlib.nullcontext)():
                     facade._complete_end_retirement(sid)
                 return (None,)
             if current.exact_end_phase not in (None, "stopping") or coordinator.has_pending_end_stop():
