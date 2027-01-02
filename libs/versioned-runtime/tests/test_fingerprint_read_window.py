@@ -508,4 +508,24 @@ def test_assembly_files_skips_vanished_pyc_before_stat(
     assert rels == ["mod.py"]
 
 
+def test_assembly_files_uses_platform_case_for_root_sidecars(tmp_path: Path) -> None:
+    import os
+    import versioned_runtime_identity as vri
+
+    root = tmp_path / "pkg"
+    root.mkdir()
+    (root / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (root / "RUNTIME-SOURCE.JSON").write_text("{}", encoding="utf-8")
+    (root / "SNAPSHOT-PROVENANCE.JSON").write_text("{}", encoding="utf-8")
+    files = vri.assembly_files(root, native_root=fingerprint.native_path(root))
+    rels = sorted(
+        Path(fingerprint.normalize_windows_extended_path(str(p))).relative_to(root).as_posix()
+        for p in files
+    )
+    if os.name == "nt":
+        assert rels == ["mod.py"]
+    else:
+        assert rels == ["RUNTIME-SOURCE.JSON", "SNAPSHOT-PROVENANCE.JSON", "mod.py"]
+
+
 

@@ -114,14 +114,17 @@ def assembly_files(
             stats: list[tuple[os.DirEntry[str], os.stat_result]] = []
             for e in scanned:
                 n = e.name
-                if (is_root and n == SOURCE_FILE) or n.endswith((".pyc", ".pyo")):
+                if (is_root and os.path.normcase(n) == SOURCE_FILE) or n.endswith((".pyc", ".pyo")):
                     try:
                         if not e.is_dir(follow_symlinks=True):
                             continue
                     except FileNotFoundError:
                         continue
                 stats.append((e, e.stat(follow_symlinks=False)))
-        pr = any(e.name == "pyproject.toml" and not linked(i) and stat.S_ISREG(i.st_mode) for e, i in stats)
+        pr = any(
+            os.path.normcase(e.name) == "pyproject.toml" and not linked(i) and stat.S_ISREG(i.st_mode)
+            for e, i in stats
+        )
         subdirs: list[tuple[Path, bool]] = []
         for entry, info in stats:
             n = entry.name
@@ -137,7 +140,7 @@ def assembly_files(
             if stat.S_ISDIR(info.st_mode):
                 if not skip:
                     subdirs.append((Path(entry.path), False))
-            elif not (is_root and n == "snapshot-provenance.json"):
+            elif not (is_root and os.path.normcase(n) == "snapshot-provenance.json"):
                 files.append(Path(entry.path))
                 if on_progress is not None:
                     on_progress()
