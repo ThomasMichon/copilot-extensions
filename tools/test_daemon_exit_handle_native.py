@@ -10,9 +10,12 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+
+if TYPE_CHECKING:
+    from agent_procutil.daemon_instances import DaemonInstanceReceipt
 
 pytestmark = [
     pytest.mark.portfolio_tier("T3"),
@@ -40,16 +43,13 @@ def test_windows_daemon_cleanup_observes_original_handle(
 ) -> None:
     source = Path(__file__).resolve().parents[1] / "libs" / "agent-procutil" / "src"
     monkeypatch.syspath_prepend(str(source))
-    from agent_procutil import _daemon_instance_identity as identity
     from agent_procutil import daemon_broker, no_window_kwargs
     from agent_procutil.daemon_instances import (
+        TEST_CONTEXT_ENV,
         DaemonInstanceSpec,
         DaemonLeasePolicy,
-        InstanceCleanupResult,
-        bind_instance,
         cancel_instance_reservation,
-        cleanup_instance,
-        inspect_instances,
+        daemon_test_lifecycle,
         reserve_instance,
     )
 
@@ -58,36 +58,71 @@ def test_windows_daemon_cleanup_observes_original_handle(
     runtime.mkdir()
     registry = (tmp_path / "registry").resolve()
     native = daemon_broker._kernel32()
-    receipt = reserve_instance(
-        DaemonInstanceSpec(
-            "daemon-exit-handle-fixture",
-            runtime,
-            Path(__file__).resolve(),
-            purpose="unattended-test",
-            registry_root=registry,
-            lease=DaemonLeasePolicy(1, 1),
-        )
+    interpreter = str(
+        Path(getattr(sys, "_base_executable", sys.executable)).resolve(strict=True)
     )
-    interpreter = str(Path(getattr(sys, "_base_executable", sys.executable)).resolve(strict=True))
-    try:
-        child = subprocess.Popen(  # noqa: S603 - selected Python and a fixed fixture body.
-            [
-                interpreter,
-                "-I",
-                "-S",
-                "-B",
-                "-c",
-                "import sys; sys.stdin.buffer.read(1); raise SystemExit(23)",
-            ],
-            cwd=runtime,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            **no_window_kwargs(),
+    with daemon_test_lifecycle(
+        owner="daemon-exit-handle-fixture",
+        registry_root=registry,
+        lease=DaemonLeasePolicy(1, 1),
+        deadline=time.monotonic() + 15,
+    ) as lifecycle_environment:
+        receipt = reserve_instance(
+            DaemonInstanceSpec(
+                "daemon-exit-handle-fixture",
+                runtime,
+                Path(__file__).resolve(),
+                purpose="unattended-test",
+            ),
+            # Override only this record; the test stays in the runner's outer Job.
+            environment=lifecycle_environment,
         )
-    except OSError:
-        cancel_instance_reservation(receipt, creation_refused=True)
-        raise
+        assert receipt.registry_root == registry
+        assert (
+            os.environ.get(TEST_CONTEXT_ENV) != lifecycle_environment[TEST_CONTEXT_ENV]
+        )
+        try:
+            child = subprocess.Popen(  # noqa: S603 - selected Python and a fixed fixture body.
+                [
+                    interpreter,
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    "import sys; sys.stdin.buffer.read(1); raise SystemExit(23)",
+                ],
+                cwd=runtime,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **no_window_kwargs(),
+            )
+        except OSError:
+            cancel_instance_reservation(receipt, creation_refused=True)
+            raise
+        _qualify_pinned_cleanup(
+            child, receipt, native, monkeypatch, record_property, self_exits
+        )
+
+
+def _qualify_pinned_cleanup(
+    child: subprocess.Popen[bytes],
+    receipt: DaemonInstanceReceipt,
+    native: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, object], None],
+    self_exits: bool,
+) -> None:
+    from agent_procutil import _daemon_instance_identity as identity
+    from agent_procutil import daemon_broker
+    from agent_procutil.daemon_instances import (
+        InstanceCleanupResult,
+        bind_instance,
+        cleanup_instance,
+        inspect_instances,
+    )
+
+    registry = receipt.registry_root
     pipe = child.stdin
     assert pipe is not None
     opened: list[int] = []
@@ -124,7 +159,8 @@ def test_windows_daemon_cleanup_observes_original_handle(
             assert opened == [handle] and waits
             assert identity._windows_birth(handle) == birth
             assert all(
-                ms == 0 and result == daemon_broker._WAIT_TIMEOUT for _, ms, result in waits
+                ms == 0 and result == daemon_broker._WAIT_TIMEOUT
+                for _, ms, result in waits
             )
             denied.append(handle)
             if self_exits:
