@@ -247,13 +247,10 @@ def _aiohttp_connector(cfg: FederationGatewayConfig, tls: ssl.SSLContext) -> Any
     aiohttp_mod = importlib.import_module("aiohttp")
 
     if cfg.conduit_file is not None:
-        from fleet_manager.gateway_connect_route import (
-            GatewayTCPConnector,
-            LoopbackRoute,
-        )
+        from ._gateway_client_primitives import LoopbackRoute, make_gateway_tcp_connector
 
         host, port = read_conduit_route(cfg.conduit_file, cfg.origin)
-        return GatewayTCPConnector(cfg.origin, LoopbackRoute(host, port), ssl=tls)
+        return make_gateway_tcp_connector(cfg.origin, LoopbackRoute(host, port), ssl=tls)
     return aiohttp_mod.TCPConnector(ssl=tls)
 
 
@@ -301,16 +298,8 @@ def sign_machine_headers(
     body: bytes = b"",
 ) -> dict[str, str]:
     """Construct signed ``Authorization: Fleet-Machine ...`` and ``Fleet-Machine-Proof``."""
-    try:
-        from fleet_manager.machine_identity import (
-            machine_headers,
-            make_machine_proof,
-        )
-    except ImportError as exc:
-        raise RuntimeError(
-            "Shared Fleet Gateway client requires the 'agent-bridge[fleet]' extra "
-            "(fleet-manager[service-gateway])."
-        ) from exc
+    from ._gateway_client_primitives import machine_headers, make_machine_proof
+
     key = _load_machine_proof_key(cfg.proof_key_file)
     proof = make_machine_proof(
         key,
@@ -323,8 +312,7 @@ def sign_machine_headers(
         nonce=nonce,
         body=body,
     )
-    signed: dict[str, str] = dict(machine_headers(cfg.principal, proof))
-    return signed
+    return machine_headers(cfg.principal, proof)
 
 
 @contextlib.asynccontextmanager

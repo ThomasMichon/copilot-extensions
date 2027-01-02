@@ -1,0 +1,9 @@
+{
+  "comment": "Include fleet-manager[service-gateway] in agent-bridge default runtime dependencies so standard workstation installations support Shared Fleet Gateway federation out of the box",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

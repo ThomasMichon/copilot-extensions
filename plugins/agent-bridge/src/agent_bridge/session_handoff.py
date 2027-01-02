@@ -224,6 +224,9 @@ class _SessionHandoffMixin:
         concurrency guard see a coherent state.
         """
         self = cast("SessionManager", self)
+        from .acp_turn_continuity import flush_superseded_out_of_turn
+
+        flush_superseded_out_of_turn(session)
         turn_index = session.turn_count
         native_owner = session._native_turn_transport
         if native_owner is None:

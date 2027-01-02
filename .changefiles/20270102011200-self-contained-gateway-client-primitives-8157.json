@@ -1,0 +1,9 @@
+{
+  "comment": "Replace standalone fleet-manager dependency in agent-bridge default dependencies with ordinary PyPI packages (aiohttp, cryptography, joserfc) and self-contained Shared Fleet Gateway client primitives to preserve source-application embedding during promotion",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

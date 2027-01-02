@@ -286,20 +286,25 @@ def _emit_settled_tool(
     raw_output: Any = None,
     status: Literal["pending", "in_progress", "completed", "failed"] = "completed",
 ) -> None:
-    client._handle_session_update(ToolCallStart(
-        session_update="tool_call",
-        tool_call_id=tool_call_id,
-        title=title,
-        kind="other",
-        status="pending",
-        raw_input=raw_input,
-    ))
-    client._handle_session_update(ToolCallProgress(
-        session_update="tool_call_update",
-        tool_call_id=tool_call_id,
-        status=status,
-        raw_output=output_text if raw_output is None else raw_output,
-    ))
+    prev = client._prompt_in_flight
+    client._prompt_in_flight = True
+    try:
+        client._handle_session_update(ToolCallStart(
+            session_update="tool_call",
+            tool_call_id=tool_call_id,
+            title=title,
+            kind="other",
+            status="pending",
+            raw_input=raw_input,
+        ))
+        client._handle_session_update(ToolCallProgress(
+            session_update="tool_call_update",
+            tool_call_id=tool_call_id,
+            status=status,
+            raw_output=output_text if raw_output is None else raw_output,
+        ))
+    finally:
+        client._prompt_in_flight = prev
 
 
 def test_acp_client_tracks_background_shells_and_schedules() -> None:

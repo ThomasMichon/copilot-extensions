@@ -349,6 +349,9 @@ class _FacadeNativeCompatMixin:
 
                 # Reserve a non-executable pending_receipt turn -> commit durable receipt ->
                 # promote to admitted only after receipt commit succeeds.
+                from agent_bridge.acp_turn_continuity import flush_superseded_out_of_turn
+
+                flush_superseded_out_of_turn(actor)
                 delivery_id = request.delivery_id()
                 turn_index, is_new = facade._registry.allocate_turn_index(
                     sid,

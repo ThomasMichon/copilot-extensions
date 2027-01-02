@@ -1,0 +1,9 @@
+{
+  "comment": "Observe pinned Windows daemon exit within the remaining cleanup budget after TerminateProcess reports access denied.",
+  "changes": [
+    {
+      "plugin": "libs/agent-procutil",
+      "type": "patch"
+    }
+  ]
+}
