@@ -57,6 +57,9 @@ class FixtureOwner:
         self.locked = True
         try:
             yield
+        except RuntimeError:
+            if self.fail != "suppressed_publish_error":
+                raise
         finally:
             self.locked = False
 
@@ -166,6 +169,8 @@ class FixtureOwner:
             route=self.incoming.endpoint,
             admitted=self.incoming.peer if self.fail == "early_admit" else None,
         )
+        if self.fail == "suppressed_publish_error":
+            raise RuntimeError("fixture lost publication response")
         return self.fail != "publication_receipt"
 
     def open_admission(self, deadline: Deadline) -> bool:
@@ -374,6 +379,7 @@ def native_channel(
         ("stale_read", "aborted", ["transfer", "read-primary", "restore"]),
         ("early_admit", "unconfirmed", ["transfer", "read-primary", "publish"]),
         ("publication_receipt", "unconfirmed", ["transfer", "read-primary", "publish"]),
+        ("suppressed_publish_error", "unconfirmed", ["transfer", "read-primary", "publish"]),
     ],
 )
 def test_private_prepare_to_commit(
@@ -504,7 +510,7 @@ def test_private_prepare_to_commit(
         assert owner.trace == operations
         assert owner.snapshot().route == (
             candidate.endpoint
-            if case in {"ready", "early_admit", "publication_receipt"}
+            if case in {"ready", "early_admit", "publication_receipt", "suppressed_publish_error"}
             else original_endpoint
         )
     finally:

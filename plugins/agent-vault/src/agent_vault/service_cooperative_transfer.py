@@ -307,7 +307,8 @@ class CooperativeTransfer:
                 )
                 return "committed" if self._observe(self._deadline) == landed else "unconfirmed"
         except (OSError, RuntimeError, ValueError):
-            return "unconfirmed" if effects_started else "refused"
+            pass
+        return "unconfirmed" if effects_started else "refused"
 
     def _transfer_and_read(self) -> _TransferVerdict:
         successor = self._candidate
