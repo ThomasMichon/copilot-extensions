@@ -1,0 +1,9 @@
+{
+  "comment": "dtssh install-host: the Python 3.10+ pre-check now tries every python on PATH, so an older machine-wide Python no longer blocks a usable user install.",
+  "changes": [
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    }
+  ]
+}
