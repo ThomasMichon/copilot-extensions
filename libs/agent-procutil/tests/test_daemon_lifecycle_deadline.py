@@ -20,15 +20,17 @@ from agent_procutil import daemon_broker as broker
 from agent_procutil.daemon_instances import DaemonInstanceReceipt, InstanceCleanupResult, TEST_CONTEXT_ENV
 
 
-@pytest.mark.parametrize(("same_birth", "error_code", "signals", "poll_fails"), [
-    pytest.param(True, 5, True, False, id="access-denied-then-exit"),
-    pytest.param(True, 5, False, False, id="access-denied-unconfirmed"),
-    pytest.param(True, 1314, False, False, id="different-permission-error"),
-    pytest.param(True, 5, False, True, id="access-denied-while-polling"),
-    pytest.param(False, 5, False, False, id="reused-pid"),
+@pytest.mark.parametrize(("same_birth", "error_code", "signals", "failed_wait"), [
+    pytest.param(True, 5, True, None, id="access-denied-then-exit"),
+    pytest.param(True, 5, False, None, id="access-denied-unconfirmed"),
+    pytest.param(True, 1314, False, None, id="different-permission-error"),
+    pytest.param(True, 5, False, 2, id="access-denied-before-termination"),
+    pytest.param(True, 5, False, 3, id="failed-poll-after-termination"),
+    pytest.param(True, 5, False, 4, id="failed-bounded-wait-after-termination"),
+    pytest.param(False, 5, False, None, id="reused-pid"),
 ])
 def test_windows_daemon_stop_settles_only_with_exit_on_the_pinned_handle(
-    monkeypatch: pytest.MonkeyPatch, same_birth: bool, error_code: int, signals: bool, poll_fails: bool,
+    monkeypatch: pytest.MonkeyPatch, same_birth: bool, error_code: int, signals: bool, failed_wait: int | None,
 ) -> None:
     pid, handle = 731, 42
     last_error = 0
@@ -36,6 +38,7 @@ def test_windows_daemon_stop_settles_only_with_exit_on_the_pinned_handle(
     waits: list[tuple[int, int]] = []
     failure = PermissionError("native terminate failed")
     setattr(failure, "winerror", error_code)
+    observation_error = OSError("observation failed")
 
     def terminate(native_handle: int, _exit_code: int) -> bool:
         nonlocal last_error
@@ -46,15 +49,16 @@ def test_windows_daemon_stop_settles_only_with_exit_on_the_pinned_handle(
     def wait(native_handle: int, milliseconds: int) -> int:
         nonlocal exited, last_error
         waits.append((native_handle, milliseconds))
-        if poll_fails and len(waits) == 2:
-            last_error = error_code
+        if len(waits) == failed_wait:
+            last_error = error_code if failed_wait == 2 else 6
             return 0xFFFFFFFF  # WAIT_FAILED
         last_error = 0
         exited |= bool(milliseconds and signals)
         return 0 if exited else broker._WAIT_TIMEOUT
 
     def win_error(code: int) -> OSError:
-        return failure if code == error_code else OSError(f"unexpected native error {code}")
+        assert code in {error_code, 6}
+        return failure if code == error_code else observation_error
 
     kernel = Mock(OpenProcess=Mock(return_value=handle), CloseHandle=Mock(return_value=True),
                   TerminateProcess=Mock(side_effect=terminate), WaitForSingleObject=wait)
@@ -74,10 +78,11 @@ def test_windows_daemon_stop_settles_only_with_exit_on_the_pinned_handle(
         with pytest.raises(PermissionError) as exc:
             identity.stop_identity(pid, "expected", timeout=3)
         assert exc.value is failure
+        assert exc.value.__cause__ is (observation_error if failed_wait in (3, 4) else None)
 
     assert all(native_handle == handle for native_handle, _ in waits)
-    issued_stop = same_birth and not poll_fails
-    assert [ms for _, ms in waits if ms] == ([2000] if issued_stop and error_code == 5 else [])
+    issued_stop = same_birth and failed_wait != 2
+    assert [ms for _, ms in waits if ms] == ([2000] if issued_stop and error_code == 5 and failed_wait != 3 else [])
     if issued_stop:
         kernel.TerminateProcess.assert_called_once_with(handle, 1)
     else:

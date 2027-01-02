@@ -140,6 +140,8 @@ class WindowsDaemonProcess:
         result = _kernel32().WaitForSingleObject(self._handle, milliseconds)
         if result == _WAIT_TIMEOUT:
             raise subprocess.TimeoutExpired(self.args, cast(float, timeout))
+        if result != 0:
+            raise _windows_ctypes.WinError(_windows_ctypes.get_last_error())
         code = self.poll()
         if code is None:
             raise OSError("daemon wait did not observe process exit")
@@ -148,17 +150,22 @@ class WindowsDaemonProcess:
     def terminate(self, *, exit_race_timeout: float | None = None) -> None:
         deadline = monotonic() + exit_race_timeout if exit_race_timeout is not None else None
         if self.poll() is None and not _kernel32().TerminateProcess(self._handle, 1):
-            error = _windows_ctypes.get_last_error()
-            if self.poll() is None:
+            error_code = _windows_ctypes.get_last_error()
+            error = _windows_ctypes.WinError(error_code)
+            try:
+                if self.poll() is not None:
+                    return
                 # An already exiting process can refuse termination before its handle signals.
-                if error == _ERROR_ACCESS_DENIED and deadline is not None:
+                if error_code == _ERROR_ACCESS_DENIED and deadline is not None:
                     try:
                         self.wait(timeout=max(0.0, deadline - monotonic()))
                     except subprocess.TimeoutExpired:
                         pass
                     else:
                         return
-                raise _windows_ctypes.WinError(error)
+            except OSError as observation_error:
+                raise error from observation_error
+            raise error
 
     kill = terminate
 
