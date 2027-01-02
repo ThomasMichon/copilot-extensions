@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import uuid
@@ -15,6 +16,7 @@ from typing import Literal, Protocol
 
 import pytest
 from agent_procutil._daemon_instance_identity import path_identity
+from agent_procutil._short_runtime_slot import short_runtime_name
 from single_instance_lease import AlreadyRunningError, SingleInstance
 from zdd.private_protocol import Channel, Deadline, PeerIdentity, read_frame, write_frame
 from zdd.private_receiver import GuardedChannel
@@ -86,6 +88,8 @@ def native_channel(
         "replaced_key_during_read",
         "keyless_primary",
         "changed_selection",
+        "same_generation_other_slot",
+        "compact_slot",
         "expired",
         "legacy_peer",
         "replayed_reply",
@@ -97,13 +101,30 @@ def test_private_preparation_keeps_incumbent_intact(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = hermetic_vault_ipc / "run"
-    slot = root / "versions" / "selected"
+    logical_slot = "1.2+fixture" if case == "compact_slot" else "selected"
+    slot_name = short_runtime_name(logical_slot) if case == "compact_slot" else logical_slot
+    slot = root / "versions" / slot_name
     marker = slot / ".runtime-bootstrap" / "runtime-generation"
     marker.parent.mkdir(parents=True)
     generation = "a" * 32
     marker.write_text(generation, encoding="ascii")
     selector = root / "current-version"
-    selector.write_text(slot.name, encoding="ascii")
+    selector.write_text(logical_slot, encoding="ascii")
+    if case == "compact_slot":
+        (slot / ".runtime-slot-ownership.json").write_text(
+            json.dumps(
+                {
+                    "schema": "copilot-extensions.runtime-slot-ownership",
+                    "version": 1,
+                    "runtime": {"version": logical_slot, "root": str(slot)},
+                }
+            ),
+            encoding="utf-8",
+        )
+    if case == "same_generation_other_slot":
+        other = root / "versions" / "different" / ".runtime-bootstrap"
+        other.mkdir(parents=True)
+        (other / "runtime-generation").write_text(generation, encoding="ascii")
     route = root / "endpoint.json"
     route.write_bytes(b'{"fixture":"incumbent"}')
     primary = root / "primary"
@@ -158,7 +179,7 @@ def test_private_preparation_keeps_incumbent_intact(
                 replacement = primary / "key-replacement"
                 replacement.write_bytes(b"different-fixture-key")
                 replacement.replace(key_file)
-            elif case == "changed_selection":
+            elif case in {"changed_selection", "same_generation_other_slot"}:
                 selector.write_text("different", encoding="ascii")
             elif case == "expired":
                 cancelled.set()
@@ -227,7 +248,12 @@ def test_private_preparation_keeps_incumbent_intact(
             else:
                 with ThreadPoolExecutor(max_workers=1) as worker:
                     response = worker.submit(respond, candidate)
-                    expected = case in {"ready", "replayed_reply", "keyless_primary"}
+                    expected = case in {
+                        "ready",
+                        "replayed_reply",
+                        "keyless_primary",
+                        "compact_slot",
+                    }
                     assert preparation.prepare(caller, target, deadline) is expected
                     assert response.result(timeout=3) is expected
         if case == "replayed_reply":

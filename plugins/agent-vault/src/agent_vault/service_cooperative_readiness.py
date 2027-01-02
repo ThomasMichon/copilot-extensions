@@ -36,7 +36,7 @@ def _slot_evidence() -> tuple[str, tuple[str, str]]:
     slot = generation.PROCESS_SLOT
     root = config.home_dir()
     marker = slot / ".runtime-bootstrap" / "runtime-generation"
-    if slot.parent != root / "versions" or not generation.selected():
+    if slot.parent != root / "versions" or generation.selected_slot() != slot:
         raise ValueError("No selected installed slot")
     for path in (root, slot.parent, slot, marker.parent, marker):
         info = path.lstat()
@@ -47,6 +47,7 @@ def _slot_evidence() -> tuple[str, tuple[str, str]]:
             or getattr(info, "st_file_attributes", 0) & 0x400
         ):
             raise ValueError("Invalid selected slot provenance")
+    identity = path_identity(slot)
     with marker.open("rb") as stream:
         value = stream.read(65).strip()
     if (
@@ -54,7 +55,9 @@ def _slot_evidence() -> tuple[str, tuple[str, str]]:
         or value.decode("ascii") != generation.PROCESS_GENERATION
     ):
         raise ValueError("No exact selected generation marker")
-    return generation.PROCESS_GENERATION, path_identity(slot)
+    if generation.selected_slot() != slot or path_identity(slot) != identity:
+        raise ValueError("Selected physical Vault slot changed")
+    return generation.PROCESS_GENERATION, identity
 
 
 def _probe(endpoint: Endpoint, peer: PeerIdentity) -> dict[str, Any] | None:

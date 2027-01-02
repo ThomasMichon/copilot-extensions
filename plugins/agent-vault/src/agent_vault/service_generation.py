@@ -91,7 +91,8 @@ def same_generation(response: dict[str, Any] | None) -> bool:
     )
 
 
-def selected_generation() -> str | None:
+def selected_slot() -> Path | None:
+    """Resolve the current logical selector, including compact runtime slots."""
     root = home_dir()
     try:
         name = (root / "current-version").read_text(encoding="utf-8").strip()
@@ -101,7 +102,15 @@ def selected_generation() -> str | None:
         return None
     versions = root / "versions"
     try:
-        return slot_generation(find_short_runtime_slot(versions, name) or versions / name)
+        return find_short_runtime_slot(versions, name) or versions / name
+    except (OSError, ValueError):
+        return None
+
+
+def selected_generation() -> str | None:
+    slot = selected_slot()
+    try:
+        return slot_generation(slot) if slot is not None else None
     except (OSError, ValueError):
         return None
 
