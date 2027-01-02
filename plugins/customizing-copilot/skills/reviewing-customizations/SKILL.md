@@ -1,6 +1,6 @@
 ---
 name: reviewing-customizations
-description: 'Audit Copilot skills, agents, instructions, hooks, and MCP configs via mechanical checks and independent design critique.'
+description: 'Scan and critique Copilot skills, agents, instructions, hooks and MCP.'
 ---
 
 # Reviewing Customizations

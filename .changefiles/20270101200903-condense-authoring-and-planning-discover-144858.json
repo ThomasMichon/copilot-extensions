@@ -1,0 +1,21 @@
+{
+  "comment": "Condense authoring and planning discovery metadata to fit the shared launch budget alongside module skills; preserve task procedures.",
+  "changes": [
+    {
+      "plugin": "customizing-copilot",
+      "type": "patch"
+    },
+    {
+      "plugin": "copilot-extensions-maintainer",
+      "type": "patch"
+    },
+    {
+      "plugin": "efforts",
+      "type": "patch"
+    },
+    {
+      "plugin": "visions",
+      "type": "patch"
+    }
+  ]
+}

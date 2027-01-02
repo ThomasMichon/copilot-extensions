@@ -8,9 +8,9 @@ that pattern to this repository.
 
 ## Active effort index
 
-The [agent-modules proposal](active/agent-modules/README.md) specifies
-guidance for repository setup, isolated development, behavioral qualification
-and application composition under #18093. It does not register a plugin.
+The [agent-modules effort](active/agent-modules/README.md) tracks
+the #18093 design and #18097 guidance payload for repository setup,
+isolated development, behavioral qualification and application composition.
 
 The [Native ADO Worker Credentials](active/native-ado-worker-credentials/README.md)
 plan addresses #16470 through the existing credential owner and native publication

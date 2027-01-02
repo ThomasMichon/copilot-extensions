@@ -1,6 +1,6 @@
 ---
 name: installing-plugins
-description: 'Choose a Copilot plugin format, register a marketplace, or verify repo vs user plugin activation without affecting unrelated sessions.'
+description: 'Choose plugin format, register marketplaces or check activation scope.'
 ---
 
 # Install or enable a Copilot CLI plugin

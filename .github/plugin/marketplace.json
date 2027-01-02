@@ -161,6 +161,13 @@
       "description": "Sustained agent role charters over existing owners: a fleet monitor (task master) for progress audits and separately authorized corrective steers, and a pull-request reviewer role with independent lanes. Guidance-only, with no task queue, scheduler, daemon or required companion plugin.",
       "version": "0.1.0-dev1",
       "source": "plugins/agent-roles"
+    },
+    {
+      "name": "agent-modules",
+      "description": "Set up, define, validate, drive, audit and compose pure modules using versioned contracts, isolated agents and independent simulations.",
+      "version": "0.1.0-dev1",
+      "source": "plugins/agent-modules",
+      "defaultEnabled": false
     }
   ]
 }

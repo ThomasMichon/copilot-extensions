@@ -2,8 +2,9 @@
 
 - **Subject:** Specification-driven module development
 - **Scope:** leaf (child of agent-fabric)
-- **Status:** Draft
+- **Status:** Active
 - **Last revised:** 2027-01-01
+- **Reality docs:** [Agent Modules](../../../plugins/agent-modules/README.md)
 
 ## Purpose & Intent
 
@@ -91,4 +92,4 @@ isolated working directory alone is not a security boundary.
 - [Harness guidance](../../harness-guidance/README.md)
 - [Application footprints](../../installer/application-footprints/README.md)
 - [Suite invariants](../../../docs/INVARIANTS.md)
-- [Proposed contract and acceptance plan](../../../efforts/active/agent-modules/README.md)
+- [Contract and acceptance plan](https://github.com/ThomasMichon/copilot-extensions/tree/dev/efforts/active/agent-modules)

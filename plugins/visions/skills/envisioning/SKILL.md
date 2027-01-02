@@ -1,6 +1,6 @@
 ---
 name: envisioning
-description: 'Author or revise north-star visions (purpose, concepts, expected behaviors) and turn vision-vs-reality deltas into efforts/issues. Use visions-setup to adopt.'
+description: 'Write or revise north-star visions; derive issues and efforts from gaps.'
 ---
 
 # Envisioning

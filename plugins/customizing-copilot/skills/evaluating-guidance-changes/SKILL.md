@@ -1,6 +1,6 @@
 ---
 name: evaluating-guidance-changes
-description: 'Design or judge controlled A/B tests of instructions, hooks, skills, or agents. Not for static lint, unit tests, model comparisons, or live consequential systems.'
+description: 'Use when designing or judging isolated guidance A/B tests. Not for lint or model comparisons.'
 ---
 
 # Evaluating Guidance Changes
