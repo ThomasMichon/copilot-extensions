@@ -1,0 +1,13 @@
+{
+  "comment": "Keep release archives scoped to the selected applications when the metadata file list outgrows the command-line budget.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
