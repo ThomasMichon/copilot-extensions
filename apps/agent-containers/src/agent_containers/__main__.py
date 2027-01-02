@@ -1057,7 +1057,8 @@ def _launch_container_agent(
             retarget_exec_subdir(process_auth.wrap_command(acp_command, copilot_auth_env), workspace_folder, exec_subdir),
             workspace_folder, portable=portable_policy and not plan.ssh, subdir=exec_subdir,
         )
-        remote_command = build_remote_command(acp_command, remote_env)
+        from .container_shims import workspace_base_repo_reconcile_prefix
+        remote_command = build_remote_command(f"{workspace_base_repo_reconcile_prefix(workspace_folder)}\n{acp_command}" if workspace_folder.startswith("/") else acp_command, remote_env)
         spawn_cmd = build_ssh_command(
             ssh_config,
             remote_command,
@@ -1077,7 +1078,6 @@ def _launch_container_agent(
     finally:
         cleanup_remote_env(member, user, remote_env)
         cleanup_remote_env(member, user, copilot_auth_env)
-
 
 
 def _exec_stdio(spawn_cmd: list[str], env: dict[str, str]) -> int:

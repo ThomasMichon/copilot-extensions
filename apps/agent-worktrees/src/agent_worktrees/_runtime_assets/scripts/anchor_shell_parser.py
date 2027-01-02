@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import sys
 from collections.abc import Callable
@@ -58,6 +59,43 @@ def git_branch_invocation_is_readonly(args: list[str]) -> bool:
         or _GIT_BRANCH_SAFE_SHORT_CLUSTER.match(token)
         for token in args
     )
+
+
+_GIT_STASH_LIST_SAFE_FLAG = re.compile(
+    r"^(?:--oneline|--stat|--shortstat|--numstat|--summary|--name-only|--name-status|"
+    r"--abbrev-commit|--no-abbrev-commit|--decorate|--no-decorate|--no-color|--color(?:=\S+)?|"
+    r"--reverse|--no-patch|-s|-p|--patch|--no-ext-diff|--no-textconv|-\d+|-n\d+|"
+    r"--max-count=\d+|--skip=\d+|--abbrev=\d+|--(?:date|format|pretty|grep|since|until|after|before)=.+)$",
+    re.IGNORECASE,
+)
+_GIT_STASH_SHOW_SAFE_FLAG = re.compile(
+    r"^(?:-p|--patch|--stat|--shortstat|--numstat|--summary|--name-only|--name-status|"
+    r"--no-color|--color(?:=\S+)?|-u|--include-untracked|--only-untracked|--no-patch|-s|"
+    r"-w|--ignore-all-space|-b|--ignore-space-change|--no-ext-diff|--no-textconv|--abbrev(?:=\d+)?)$",
+    re.IGNORECASE,
+)
+_GIT_STASH_REF = re.compile(r"^(?:stash@\{\d+\}|\d+)$")
+
+
+def git_stash_invocation_is_readonly(args: list[str]) -> bool:
+    """Whether a ``git stash`` invocation is an allowlisted read-only form."""
+    if not args:
+        return False
+    action, rest = args[0], [t for t in args[1:] if t]
+    if action == "list":
+        i = 0
+        while i < len(rest):
+            if rest[i] == "-n" and i + 1 < len(rest) and rest[i + 1].isdigit():
+                i += 2
+            elif _GIT_STASH_LIST_SAFE_FLAG.match(rest[i]):
+                i += 1
+            else:
+                return False
+        return True
+    if action == "show":
+        refs = [t for t in rest if not _GIT_STASH_SHOW_SAFE_FLAG.match(t)]
+        return len(refs) <= 1 and all(_GIT_STASH_REF.match(t) for t in refs)
+    return False
 
 
 def _charge_budget(scan_budget: list[int] | None, amount: int = 1) -> None:
@@ -372,72 +410,135 @@ def normalize_post_command(
     return re.sub(r"^\s*\.\s+", "", seg, count=1), False
 
 
+_ANSI_SIMPLE = {"a": b"\a", "b": b"\b", "e": b"\x1b", "E": b"\x1b", "f": b"\f", "n": b"\n", "r": b"\r", "t": b"\t", "v": b"\v", "\\": b"\\", "'": b"'", '"': b'"', "?": b"?"}
+
+
+def _ansi_char_bytes(ch: str) -> bytes:
+    code = ord(ch)
+    return bytes([code - 0xDC00]) if 0xDC80 <= code <= 0xDCFF else ch.encode("utf-8", "surrogatepass")
+
+
+def _decode_ansi_bytes(raw: bytes) -> str:
+    return os.fsdecode(raw) if os.name != "nt" else raw.decode("utf-8", "surrogateescape")
+
+
+def _decode_ansi_escape(seg: str, index: int) -> tuple[bytes, int]:
+    """Decode one Bash ANSI-C escape starting at ``seg[index] == '\\\\'`` to raw bytes."""
+    esc = seg[index + 1]
+    if esc in _ANSI_SIMPLE: return _ANSI_SIMPLE[esc], index + 2
+    if esc == "x" and (m := re.match(r"[0-9A-Fa-f]{1,2}", seg[index + 2:])):
+        return bytes([int(m.group(0), 16)]), index + 2 + len(m.group(0))
+    if esc in {"u", "U"} and (m := re.match(rf"[0-9A-Fa-f]{{1,{4 if esc == 'u' else 8}}}", seg[index + 2:])):
+        code = int(m.group(0), 16)
+        raw = chr(code).encode("utf-8") if 0 <= code <= 0x10FFFF and not (0xD800 <= code <= 0xDFFF) else ("\\" + esc + m.group(0)).encode("utf-8")
+        return raw, index + 2 + len(m.group(0))
+    if "0" <= esc <= "7" and (m := re.match(r"[0-7]{1,3}", seg[index + 1:])):
+        return bytes([int(m.group(0), 8) & 0xFF]), index + 1 + len(m.group(0))
+    if esc == "c" and index + 2 < len(seg) and seg[index + 2] != "'":
+        nxt = seg[index + 2]
+        if nxt == "\\" and index + 3 < len(seg) and seg[index + 3] in {"\\", "'"}:
+            return (b"\x1c" if seg[index + 3] == "\\" else b"\x1c'"), index + 4
+        raw = _ansi_char_bytes(nxt)
+        return bytes([0x7F if raw[0] == 0x3F else (raw[0] & 0x1F)]) + raw[1:], index + 3
+    return b"\\" + _ansi_char_bytes(esc), index + 2
+
+
 def git_tokens(
-    seg: str, tool: str, *, split_redirects: bool = False, syntax: set[str] | None = None,
+    seg: str, tool: str, *, split_redirects: bool = False,
+    strip_redirects: bool = False, syntax: set[str] | None = None,
+    token_meta: dict[str, set[int]] | None = None,
 ) -> list[str]:
     """Tokenize literal arguments with the selected shell's quoting rules."""
     posix_escapes = tool.lower() in {"bash", "sh"}
     powershell_escapes = tool.lower() in {"powershell", "pwsh"}
+    split_ops = split_redirects or strip_redirects
     tokens: list[str] = []
+    redirect_indices = token_meta.setdefault("redirects", set()) if token_meta is not None else set()
+    quoted_indices = token_meta.setdefault("quoted", set()) if token_meta is not None else set()
+    expansion_indices = token_meta.setdefault("expansions", set()) if token_meta is not None else set()
+    attached_fd_indices: set[int] = set()
     current: list[str] = []
-    token_started = False
-    quote = None
+    ansi_buf = bytearray()
+    token_started = token_quoted = token_expandable = ansi_truncated = False
+    quote: str | None = None
+
+    def _flush() -> None:
+        nonlocal current, token_started, token_quoted, token_expandable
+        if not token_started: return
+        if ansi_buf:
+            current.append(_decode_ansi_bytes(bytes(ansi_buf)))
+            ansi_buf.clear()
+        word = "".join(current)
+        if any(0xDC80 <= ord(c) <= 0xDCFF for c in word):
+            word = _decode_ansi_bytes(b"".join(_ansi_char_bytes(c) for c in word))
+        idx = len(tokens)
+        tokens.append(word)
+        if token_quoted: quoted_indices.add(idx)
+        if token_expandable: expansion_indices.add(idx)
+        current, token_started, token_quoted, token_expandable = [], False, False, False
+
     index = 0
     while index < len(seg):
         char = seg[index]
-        if quote:
-            if (
-                powershell_escapes
-                and quote == "'"
-                and char == "'"
-                and index + 1 < len(seg)
-                and seg[index + 1] == "'"
-            ):
+        if quote == "ansi":
+            if char == "'":
+                if ansi_buf:
+                    current.append(_decode_ansi_bytes(bytes(ansi_buf)))
+                    ansi_buf.clear()
+                quote = None
+            elif char == "\\" and index + 1 < len(seg):
+                decoded, index = _decode_ansi_escape(seg, index)
+                if b"\x00" in decoded:
+                    if not ansi_truncated: ansi_buf.extend(decoded.split(b"\x00", 1)[0])
+                    ansi_truncated = True
+                elif not ansi_truncated:
+                    ansi_buf.extend(decoded)
+                continue
+            elif char == "\x00":
+                ansi_truncated = True
+            elif not ansi_truncated:
+                ansi_buf.extend(_ansi_char_bytes(char))
+        elif quote:
+            if powershell_escapes and quote == "'" and char == "'" and index + 1 < len(seg) and seg[index + 1] == "'":
                 current.append("'")
                 index += 1
             elif char == quote:
                 quote = None
-            elif (
-                posix_escapes
-                and char == "\\"
-                and quote == '"'
-                and index + 1 < len(seg)
-                and seg[index + 1] in {'"', "\\", "$", "`"}
-            ):
+            elif posix_escapes and char == "\\" and quote == '"' and index + 1 < len(seg) and seg[index + 1] in {'"', "\\", "$", "`"}:
                 current.append(seg[index + 1])
                 index += 1
-            elif (
-                powershell_escapes
-                and quote == '"'
-                and char == "`"
-                and index + 1 < len(seg)
-            ):
+            elif powershell_escapes and quote == '"' and char == "`" and index + 1 < len(seg):
                 current.append(seg[index + 1])
                 index += 1
             else:
+                if not current and quote == '"' and ((char == "$" and (posix_escapes or powershell_escapes)) or (char == "%" and tool.lower() == "cmd")):
+                    token_expandable = True
                 current.append(char)
         elif powershell_escapes and char == "@":
             bounds = _powershell_herestring_bounds(seg, index)
             if bounds is not None:
                 body_start, body_end, end_pos, hs_quote = bounds
-                body_text = seg[body_start:body_end]
-                if hs_quote == '"':
-                    body_text = re.sub(r"`(.)", r"\1", body_text)
+                body_text = re.sub(r"`(.)", r"\1", seg[body_start:body_end]) if hs_quote == '"' else seg[body_start:body_end]
                 current.append(body_text)
-                token_started = True
+                token_started = token_quoted = True
                 index = end_pos
                 continue
             current.append(char)
             token_started = True
+        elif posix_escapes and seg.startswith("$'", index):
+            token_started = token_quoted = True
+            ansi_truncated = False
+            quote = "ansi"
+            index += 2
+            continue
         elif char in {"'", '"'}:
-            token_started = True
+            token_started = token_quoted = True
             quote = char
         elif char.isspace():
-            if token_started:
-                tokens.append("".join(current))
-                current = []
-                token_started = False
+            _flush()
         elif (posix_escapes or powershell_escapes) and seg.startswith("${", index):
+            if not current:
+                token_expandable = True
             end = _braced_variable_end(seg, index, tool)
             if end is None:
                 if syntax is not None:
@@ -449,43 +550,47 @@ def git_tokens(
             token_started = True
             index = end
             continue
-        elif split_redirects and char == ">":
+        elif split_ops and (char == ">" or (char == "&" and seg.startswith("&>", index))):
             if token_started:
-                tokens.append("".join(current))
-                current = []
-                token_started = False
-            if index + 1 < len(seg) and seg[index + 1] == ">":
-                tokens.append(">>")
-                index += 1
-            else:
-                tokens.append(">")
-        elif (
-            posix_escapes
-            and char == "\\"
-            and index + 1 < len(seg)
-            and (
-                seg[index + 1].isspace() or seg[index + 1] in {"'", '"', "\\"}
-                or split_redirects and seg[index + 1] in {">", "<", "|", "&"}
+                prefix_tok = "".join(current)
+                if strip_redirects and not token_quoted and (prefix_tok.isdigit() or prefix_tok == "&"):
+                    attached_fd_indices.add(len(tokens))
+                _flush()
+            redirect_indices.add(len(tokens))
+            op = ("&>>" if seg.startswith("&>>", index) else "&>") if char == "&" else (
+                ">" + seg[index + 1] if index + 1 < len(seg) and seg[index + 1] in {">", "|", "&"} else ">"
             )
+            tokens.append(op)
+            index += len(op) - 1
+        elif posix_escapes and char == "\\" and index + 1 < len(seg) and (
+            seg[index + 1].isspace() or seg[index + 1] in {"'", '"', "\\", "$", "~", "%"}
+            or (split_ops and seg[index + 1] in {">", "<", "|", "&"})
+            or not (sys.platform == "win32" and "/" not in current and ((len(current) >= 2 and current[1] == ":") or (len(current) >= 4 and current[0] == "-" and current[1] == "C" and current[3] == ":")))
         ):
             current.append(seg[index + 1])
-            token_started = True
+            token_started = token_quoted = True
             index += 1
         elif powershell_escapes and char == "`" and index + 1 < len(seg):
             current.append(seg[index + 1])
-            token_started = True
+            token_started = token_quoted = True
             index += 1
         elif syntax is not None and char in "{[=(":
             syntax.add(char)
             current.append(char)
             token_started = True
         else:
+            if not current and (
+                (char in {"$", "~"} and (posix_escapes or powershell_escapes))
+                or (char == "%" and tool.lower() == "cmd")
+            ):
+                token_expandable = True
             current.append(char)
             token_started = True
         index += 1
-    if token_started:
-        tokens.append("".join(current))
-    return tokens
+    _flush()
+    if not strip_redirects or not redirect_indices: return tokens
+    skip = redirect_indices | attached_fd_indices | {i + 1 for i in redirect_indices}
+    return [tok for idx, tok in enumerate(tokens) if idx not in skip]
 
 
 def _sed_in_place(args: list[str]) -> bool:
@@ -512,25 +617,34 @@ def _sed_in_place(args: list[str]) -> bool:
     return False
 
 
-def literal_write_targets(seg: str, tool: str, *, syntax: set[str] | None = None) -> list[str]:
+def literal_write_targets(
+    seg: str, tool: str, *, syntax: set[str] | None = None, skip_expansions: bool = False,
+) -> list[str]:
     """Extract literal redirect operands and target-bearing shell arguments."""
-    tokens = git_tokens(seg, tool, split_redirects=True, syntax=syntax)
-    targets = []
-    arguments = []
+    meta: dict[str, set[int]] = {}
+    tokens = git_tokens(seg, tool, split_redirects=True, syntax=syntax, token_meta=meta)
+    redir_pos = meta.get("redirects", set())
+    quoted_pos = meta.get("quoted", set())
+    exp_pos = meta.get("expansions", set()) if skip_expansions else set()
+    targets: list[str] = []
+    arguments: list[tuple[int, str]] = []
     index = 0
     while index < len(tokens):
         token = tokens[index]
-        if token in {">", ">>"}:
-            if index + 1 < len(tokens) and not tokens[index + 1].startswith("&"):
-                targets.append(tokens[index + 1])
+        if index in redir_pos:
+            if index + 1 < len(tokens):
+                nxt = tokens[index + 1]
+                is_fd_dup = token == ">&" and (index + 1) not in quoted_pos and (nxt.isdigit() or nxt == "-")
+                if not is_fd_dup and (index + 1) not in exp_pos:
+                    targets.append(nxt)
             index += 2
         else:
-            arguments.append(token)
+            arguments.append((index, token))
             index += 1
     if not arguments:
         return targets
-    verb = arguments[0].lower().replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
-    args = arguments[1:]
+    verb = arguments[0][1].lower().replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
+    args = [tok for idx, tok in arguments[1:] if idx not in exp_pos]
     if syntax is not None and verb in {"invoke-expression", "iex", "eval"}:
         syntax.add("evaluation")
     if syntax is not None and (
@@ -619,8 +733,10 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
     backtick_substitution = False
     line_comment = False
     block_comment = False
+    after_redirect_gt = False
     index = 0
     while index < len(cmd):
+        prev_redirect_gt, after_redirect_gt = after_redirect_gt, False
         char = cmd[index]
         if block_comment:
             if cmd.startswith("#>", index):
@@ -646,61 +762,30 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
             or (powershell_escapes and char == "`")
             or (cmd_escapes and char == "^")
         )
-        if (
-            quote != "'"
-            and continuation_escape
-            and index + 1 < len(cmd)
-            and cmd[index + 1] in {"\r", "\n"}
-        ):
-            index += 2
-            if (
-                index < len(cmd)
-                and cmd[index - 1] == "\r"
-                and cmd[index] == "\n"
-            ):
-                index += 1
+        if quote != "'" and continuation_escape and index + 1 < len(cmd) and cmd[index + 1] in {"\r", "\n"}:
+            index += 2 + int(index + 2 < len(cmd) and cmd[index + 1] == "\r" and cmd[index + 2] == "\n")
+            after_redirect_gt = prev_redirect_gt
             continue
         if quote:
-            if (
-                posix_escapes
-                and quote == '"'
-                and cmd.startswith("$(", index)
-                and (end := _shell_expression_end(cmd, index, "$(", tool)) is not None
-            ):
+            if posix_escapes and quote == '"' and cmd.startswith("$(", index) and (end := _shell_expression_end(cmd, index, "$(", tool)) is not None:
                 current.append(cmd[index:end])
                 index = end
                 continue
             current.append(char)
             if (
-                powershell_escapes
-                and quote == "'"
-                and char == "'"
-                and index + 1 < len(cmd)
-                and cmd[index + 1] == "'"
+                (powershell_escapes and quote == "'" and char == "'" and index + 1 < len(cmd) and cmd[index + 1] == "'")
+                or (posix_escapes and quote in {'"', "ansi"} and char == "\\" and index + 1 < len(cmd))
+                or (powershell_escapes and quote == '"' and char == "`" and index + 1 < len(cmd))
             ):
                 current.append(cmd[index + 1])
                 index += 1
-            elif (
-                posix_escapes
-                and quote == '"'
-                and char == "\\"
-                and index + 1 < len(cmd)
-            ):
-                current.append(cmd[index + 1])
-                index += 1
-            elif (
-                powershell_escapes
-                and quote == '"'
-                and char == "`"
-                and index + 1 < len(cmd)
-            ):
-                current.append(cmd[index + 1])
-                index += 1
-            elif char == quote:
+            elif char == ("'" if quote == "ansi" else quote):
                 quote = None
-        elif powershell_escapes and char == "@" and (
-            bounds := _powershell_herestring_bounds(cmd, index)
-        ) is not None:
+        elif posix_escapes and cmd.startswith("$'", index):
+            quote, index = "ansi", index + 2
+            current.extend(("$", "'"))
+            continue
+        elif powershell_escapes and char == "@" and (bounds := _powershell_herestring_bounds(cmd, index)) is not None:
             current.append(cmd[index:bounds[2]])
             index = bounds[2]
             continue
@@ -782,6 +867,8 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
             not substitution_depth
             and not backtick_substitution
             and char in {";", "|", "&", "\n", "\r"}
+            and not (char in {"|", "&"} and prev_redirect_gt)
+            and not (char == "&" and index + 1 < len(cmd) and cmd[index + 1] == ">")
         ):
             segment = "".join(current)
             if segment.strip():
@@ -794,6 +881,7 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
             ):
                 index += 1
         else:
+            after_redirect_gt = not substitution_depth and not backtick_substitution and char == ">"
             current.append(char)
         index += 1
     segment = "".join(current)
@@ -845,13 +933,14 @@ def shell_command_substitutions(
                     return substitutions
                 index = end_pos
                 continue
-        if char == "'" and quote != '"':
-            quote = None if quote == "'" else "'"
-            index += 1
+        if lower_tool in {"bash", "sh"} and quote is None and seg.startswith("$'", index):
+            quote, index = "ansi", index + 2
             continue
-        if char == '"' and quote != "'":
-            quote = None if quote == '"' else '"'
-            index += 1
+        if char == "'" and quote != '"':
+            quote, index = (None if quote in {"'", "ansi"} else "'"), index + 1
+            continue
+        if char == '"' and quote not in {"'", "ansi"}:
+            quote, index = (None if quote == '"' else '"'), index + 1
             continue
         if lower_tool in {"powershell", "pwsh"} and quote != "'" and seg.startswith("${", index):
             end = _braced_variable_end(seg, index, tool, scan_budget=scan_budget)
@@ -862,7 +951,7 @@ def shell_command_substitutions(
             index = end
             continue
         substitution_prefix = None
-        if quote != "'":
+        if quote not in {"'", "ansi"}:
             if lower_tool in {"bash", "sh"} and seg.startswith("$((", index):
                 end = _shell_expression_end(seg, index, "$((", tool, scan_budget=scan_budget)
                 if end is None:
@@ -879,44 +968,30 @@ def shell_command_substitutions(
                 continue
             if seg.startswith("$(", index):
                 substitution_prefix = "$("
-            elif (
-                lower_tool in {"powershell", "pwsh"}
-                and quote is None
-                and seg.startswith("@(", index)
-            ):
+            elif lower_tool in {"powershell", "pwsh"} and quote is None and seg.startswith("@(", index):
                 substitution_prefix = "@("
             elif lower_tool in {"powershell", "pwsh"} and quote is None and char == "(":
                 substitution_prefix = "("
-            elif (
-                lower_tool in {"bash", "sh"}
-                and (
-                    seg.startswith("<(", index)
-                    or seg.startswith(">(", index)
-                )
-            ):
+            elif lower_tool in {"bash", "sh"} and seg.startswith(("<(", ">("), index):
                 substitution_prefix = seg[index:index + 2]
         if substitution_prefix:
             start = index + len(substitution_prefix)
             end = _shell_expression_end(seg, index, substitution_prefix, tool, scan_budget=scan_budget)
             if end is None:
-                if scan_budget is not None:
-                    raise ValueError("unterminated shell substitution")
+                if scan_budget is not None: raise ValueError("unterminated shell substitution")
                 return substitutions
             substitutions.append(seg[start:end - 1])
-            if spans is not None:
-                spans.append((index, end))
+            if spans is not None: spans.append((index, end))
             index = end
             continue
-        if quote != "'" and lower_tool in {"bash", "sh"} and char == "`":
+        if quote not in {"'", "ansi"} and lower_tool in {"bash", "sh"} and char == "`":
             start = index + 1
             end = _shell_expression_end(seg, index, "`", tool, scan_budget=scan_budget)
             if end is None:
-                if scan_budget is not None:
-                    raise ValueError("unterminated shell substitution")
+                if scan_budget is not None: raise ValueError("unterminated shell substitution")
                 return substitutions
             substitutions.append(seg[start:end - 1])
-            if spans is not None:
-                spans.append((index, end))
+            if spans is not None: spans.append((index, end))
             index = end
             continue
         index += 1
