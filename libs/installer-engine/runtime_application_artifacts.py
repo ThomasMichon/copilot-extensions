@@ -91,7 +91,8 @@ def _matches_open_file(named: os.stat_result, opened: os.stat_result) -> bool:
         and named.st_size == opened.st_size
         and named.st_mtime_ns == opened.st_mtime_ns
         and named.st_nlink == opened.st_nlink
-        and getattr(named, "st_birthtime_ns", None) == getattr(opened, "st_birthtime_ns", None)
+        and getattr(named, "st_birthtime_ns", named.st_ctime_ns)
+        == getattr(opened, "st_birthtime_ns", opened.st_ctime_ns)
         and not _indirect(opened)
     )
 
