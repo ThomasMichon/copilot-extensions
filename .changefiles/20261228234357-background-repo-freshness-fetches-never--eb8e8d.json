@@ -1,0 +1,9 @@
+{
+  "comment": "Background repo freshness fetches never open a Git Credential Manager sign-in window, and timed git network calls kill the whole process tree on timeout",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

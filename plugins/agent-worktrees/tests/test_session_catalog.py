@@ -437,7 +437,8 @@ def test_repo_freshness_sweep_fetches_and_records_when_stale(
     monkeypatch.setattr(
         git_ops, "git",
         lambda *args, **kw: (
-            fetch_calls.append((args, kw.get("cwd"))) or _fake_git_result(0)
+            fetch_calls.append((args, kw.get("cwd"), kw.get("unattended")))
+            or _fake_git_result(0)
         ),
     )
     recorded: list[str] = []
@@ -450,6 +451,7 @@ def test_repo_freshness_sweep_fetches_and_records_when_stale(
 
     assert len(fetch_calls) == 1
     assert fetch_calls[0][1] == str(wt_dir)
+    assert fetch_calls[0][2] is True  # never opens a sign-in window
     assert recorded == ["owner/repo"]
 
 
