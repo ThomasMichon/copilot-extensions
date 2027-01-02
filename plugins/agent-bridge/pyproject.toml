@@ -69,6 +69,7 @@ dependencies = [
     "agent-worktree-identity",
     "agent-venue-copilot",
     "agent-killswitch",
+    "fleet-manager[service-gateway]>=0.1.0.dev1",
 ]
 
 [tool.uv.sources]

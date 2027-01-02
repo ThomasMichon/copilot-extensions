@@ -761,6 +761,21 @@ def test_hub_gateway_adapter_retries_transient_conduit_and_recovers(tmp_path: Pa
     asyncio.run(scenario())
 
 
+def test_default_runtime_dependencies_include_shared_gateway_client() -> None:
+    """Default installed agent-bridge runtimes must include fleet-manager[service-gateway]."""
+    import tomllib
+
+    pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    deps = data["project"]["dependencies"]
+    assert any(
+        dep.startswith("fleet-manager[service-gateway]")
+        for dep in deps
+    ), f"fleet-manager[service-gateway] missing from default dependencies: {deps}"
+    sources = data["tool"]["copilot-extensions"]["application-sources"]
+    assert sources.get("fleet-manager") == "standalone:fleet-manager"
+
+
 def test_private_file_reader_enforces_owner_only_acl(tmp_path: Path) -> None:
     import os
     import subprocess
