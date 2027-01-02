@@ -3272,6 +3272,64 @@ def test_application_constructor_facts_share_one_fresh_source_read(
             source.application_inputs(selected, inputs)
 
 
+def test_closed_wheel_single_pass_identity_matches_fresh_construction_hash(
+    native_source: tuple[ModuleType, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, snapshot = native_source
+    manifest = snapshot / source.MANIFEST
+    record = json.loads(manifest.read_text(encoding="utf-8"))
+    proj = record["projects"]["demo-app"]
+    proj["input_mode"] = "closed-wheels"
+    proj["source_artifact"] = {
+        "schema": "copilot-extensions.source-associated-wheel",
+        "version": 1,
+        "source": proj["source"],
+        "wheel": proj["artifact"]["wheels"][0],
+    }
+    manifest.write_text(json.dumps(record), encoding="utf-8")
+
+    runtime = source.sources._runtime()
+    orig_fp = runtime.fingerprint_source
+    orig_eng_fp = source.engine.runtime.fingerprint_source
+    fp_calls = 0
+
+    def counted_fp(*args: Any, **kwargs: Any) -> str:
+        nonlocal fp_calls
+        fp_calls += 1
+        return str(orig_fp(*args, **kwargs))
+
+    def counted_eng_fp(*args: Any, **kwargs: Any) -> str:
+        nonlocal fp_calls
+        fp_calls += 1
+        return str(orig_eng_fp(*args, **kwargs))
+
+    monkeypatch.setattr(runtime, "fingerprint_source", counted_fp)
+    monkeypatch.setattr(source.engine.runtime, "fingerprint_source", counted_eng_fp)
+    selected = source.select_project(snapshot, "demo-app", capture_source_fingerprint=True)
+    assert selected.source_fingerprint is not None
+    assert fp_calls == 1
+    with source.project_inputs(snapshot, "demo-app", selected=selected, read_only=True) as (observed, inputs):
+        reused_sel, reused_src_hash, _ = source._native_selection_facts(
+            observed, inputs, verified=True, reuse_source_fingerprint=True,
+        )
+        assert fp_calls == 1
+        fresh_sel, fresh_src_hash, _ = source._native_selection_facts(
+            observed, inputs, verified=True, reuse_source_fingerprint=False,
+        )
+        assert fp_calls == 2
+        assert reused_sel == fresh_sel
+        assert reused_src_hash == fresh_src_hash
+
+    pkg_file = next((selected.payload / "src").rglob("*.py"))
+    original_bytes = pkg_file.read_bytes()
+    pkg_file.write_bytes(original_bytes + b"\nTAMPERED = True\n")
+    try:
+        with pytest.raises(source.sources.SourceIdentityError, match="do not match"):
+            source.select_project(snapshot, "demo-app", capture_source_fingerprint=True)
+    finally:
+        pkg_file.write_bytes(original_bytes)
+
+
 @pytest.mark.parametrize("failure", [
     None, "profile", "construction", "source", "late", "target", "record", "record-late", "worker-map",
 ])

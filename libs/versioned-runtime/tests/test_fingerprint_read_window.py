@@ -391,3 +391,208 @@ def test_bounded_signature_sweeps_concurrency_owner_callbacks_and_freeze_failure
     monkeypatch.setattr(engine, "_sig_c", orig_sig_c)
 
 
+def test_large_batch_scales_read_window_to_eight_workers_and_preserves_framing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = tuple(tmp_path / f"f-{index:02d}.py" for index in range(40))
+    contents = {p.name: f"body-{index}\0".encode("utf-8") for index, p in enumerate(paths)}
+    for p in paths:
+        p.write_bytes(contents[p.name])
+    active = peak = 0
+    lock = threading.Lock()
+    eight_started = threading.Event()
+    release = threading.Event()
+    original_read = Path.read_bytes
+
+    def gated_read(path: Path) -> bytes:
+        nonlocal active, peak
+        if path.parent != tmp_path:
+            return original_read(path)
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if active >= 8:
+                eight_started.set()
+        try:
+            assert release.wait(timeout=5.0)
+            return original_read(path)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(Path, "read_bytes", gated_read)
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        fut = caller.submit(_fingerprint, paths)
+        try:
+            assert eight_started.wait(timeout=5.0), "large batch (>32 files) did not scale to 8 readers"
+        finally:
+            release.set()
+        digest = fut.result(timeout=10.0)
+    assert digest == _expected_digest(contents)
+    assert peak == 8
+    assert active == 0
+
+
+def test_assembly_files_scandir_skips_generated_and_preserves_subproject_rules(
+    tmp_path: Path,
+) -> None:
+    import versioned_runtime_identity as vri
+
+    root = tmp_path / "pkg"
+    (root / "src").mkdir(parents=True)
+    (root / "pyproject.toml").write_text('[project]\nname="demo"\nversion="1.0.0"\n', encoding="utf-8")
+    (root / "src" / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (root / "src" / "mod.pyc").write_bytes(b"pyc")
+    (root / "runtime-source.json").write_text("{}", encoding="utf-8")
+    (root / "snapshot-provenance.json").write_text("{}", encoding="utf-8")
+    (root / "build").mkdir()
+    (root / "build" / "ignored.txt").write_text("skip", encoding="utf-8")
+    (root / ".venv").mkdir()
+    (root / ".venv" / "ignored.py").write_text("skip", encoding="utf-8")
+    (root / "src" / "dist").mkdir()
+    (root / "src" / "dist" / "kept.py").write_text("keep", encoding="utf-8")
+
+    files = vri.assembly_files(root, native_root=fingerprint.native_path(root))
+    rels = sorted(
+        Path(fingerprint.normalize_windows_extended_path(str(p))).relative_to(root).as_posix()
+        for p in files
+    )
+    assert rels == ["pyproject.toml", "src/dist/kept.py", "src/mod.py"]
+    assert vri.assembly_hash(
+        root, native_path=fingerprint.native_path, fingerprint=fingerprint.fingerprint_source,
+    ) == fingerprint.fingerprint_source([root / r for r in rels])
+
+
+def test_assembly_files_skips_vanished_pyc_before_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import versioned_runtime_identity as vri
+
+    root = tmp_path / "pkg"
+    root.mkdir()
+    (root / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (root / "mod.pyc").write_bytes(b"pyc")
+
+    class _VanishedPyc:
+        def __init__(self, inner: os.DirEntry[str]) -> None:
+            self._inner = inner
+            self.name = inner.name
+            self.path = inner.path
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            if self.name.endswith(".pyc"):
+                raise FileNotFoundError(self.path)
+            return self._inner.is_dir(follow_symlinks=follow_symlinks)
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            if self.name.endswith(".pyc"):
+                raise AssertionError("excluded .pyc must not be statted")
+            return self._inner.stat(follow_symlinks=follow_symlinks)
+
+    real_scandir = os.scandir
+
+    class _WrappedScan:
+        def __init__(self, path: Any) -> None:
+            self._ctx = real_scandir(path)
+
+        def __enter__(self) -> list[Any]:
+            return [_VanishedPyc(e) for e in self._ctx.__enter__()]
+
+        def __exit__(self, *exc: object) -> None:
+            self._ctx.__exit__(*exc)
+
+    monkeypatch.setattr(os, "scandir", lambda path: _WrappedScan(path))
+    files = vri.assembly_files(root, native_root=fingerprint.native_path(root))
+    rels = [Path(fingerprint.normalize_windows_extended_path(str(p))).relative_to(root).as_posix() for p in files]
+    assert rels == ["mod.py"]
+
+
+def test_assembly_files_uses_platform_case_for_root_sidecars(tmp_path: Path) -> None:
+    import os
+    import versioned_runtime_identity as vri
+
+    root = tmp_path / "pkg"
+    root.mkdir()
+    (root / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (root / "RUNTIME-SOURCE.JSON").write_text("{}", encoding="utf-8")
+    (root / "SNAPSHOT-PROVENANCE.JSON").write_text("{}", encoding="utf-8")
+    files = vri.assembly_files(root, native_root=fingerprint.native_path(root))
+    rels = sorted(
+        Path(fingerprint.normalize_windows_extended_path(str(p))).relative_to(root).as_posix()
+        for p in files
+    )
+    if os.name == "nt":
+        assert rels == ["mod.py"]
+    else:
+        assert rels == ["RUNTIME-SOURCE.JSON", "SNAPSHOT-PROVENANCE.JSON", "mod.py"]
+
+
+def _can_symlink(tmp_path: Path, target: Path) -> bool:
+    probe = tmp_path / ".symlink-probe"
+    try:
+        probe.symlink_to(target, target_is_directory=True)
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def test_assembly_files_rejects_directory_swapped_to_symlink_before_descent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import shutil
+    import stat
+    import versioned_runtime_identity as vri
+
+    root = tmp_path / "pkg"
+    nested = root / "sub"
+    nested.mkdir(parents=True)
+    (nested / "inner.py").write_text("X = 1\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text("SECRET = 1\n", encoding="utf-8")
+
+    real_symlinks = _can_symlink(tmp_path, outside)
+    real_scandir = os.scandir
+    real_path_lstat = Path.lstat
+    swapped = False
+
+    class _FakeLinkStat:
+        def __init__(self, base: os.stat_result) -> None:
+            self.st_mode = stat.S_IFLNK | 0o777
+            self.st_file_attributes = getattr(base, "st_file_attributes", 0) | 0x400
+
+    class _SwapOnExit:
+        def __init__(self, path: Any) -> None:
+            self._path = Path(fingerprint.normalize_windows_extended_path(str(path)))
+            self._ctx = real_scandir(path)
+
+        def __enter__(self) -> Any:
+            return self._ctx.__enter__()
+
+        def __exit__(self, *exc: object) -> None:
+            nonlocal swapped
+            self._ctx.__exit__(*exc)
+            if not swapped and self._path == root:
+                swapped = True
+                if real_symlinks:
+                    shutil.rmtree(nested)
+                    nested.symlink_to(outside, target_is_directory=True)
+
+    if not real_symlinks:
+        def _fake_path_lstat(self: Path) -> Any:
+            norm = Path(fingerprint.normalize_windows_extended_path(str(self)))
+            if swapped and norm == nested:
+                return _FakeLinkStat(real_path_lstat(self))
+            return real_path_lstat(self)
+
+        monkeypatch.setattr(Path, "lstat", _fake_path_lstat)
+
+    monkeypatch.setattr(os, "scandir", lambda path: _SwapOnExit(path))
+    with pytest.raises(vri.SourceIdentityError, match="must not be linked"):
+        vri.assembly_files(root, native_root=fingerprint.native_path(root))
+
+
+

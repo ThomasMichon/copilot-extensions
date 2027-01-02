@@ -64,6 +64,10 @@ if ($env:COPILOT_EXTENSIONS_HUMAN_UTF8 -eq '1') {
     . (Join-Path $PSScriptRoot 'installer-human-output.ps1')
 }
 
+if ($DryRun -and $Action -ne 'uninstall') {
+    throw 'Vault installer -DryRun is supported only for uninstall. No action was performed.'
+}
+
 if ($WheelProfile -or $WheelDirectory -or $WheelPython -or $WheelUv) {
     if (-not $WheelProfile -or -not $WheelDirectory -or -not $WheelPython -or -not $WheelUv -or
         $Action -notin @('install', 'update', 'provision')) {

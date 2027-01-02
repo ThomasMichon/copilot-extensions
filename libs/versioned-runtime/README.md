@@ -153,7 +153,9 @@ delete caches or rewrite installed content.
 ## Source fingerprinting
 
 `fingerprint_source()` retains its complete input, symlink and framed-digest
-contract while overlapping content reads in a sliding window of at most four.
+contract while overlapping content reads in a bounded sliding window: at most
+4 workers / 4 prefetched entries for small inputs (`<= 32` entries) and at most
+8 workers / 16 prefetched entries for larger trees (`> 32` entries).
 Path labels are computed once per call, without caching file content. Frames
 are hashed in label order regardless of read completion order; failures remain
 fail-closed and all in-flight readers settle before return or error. Each call
@@ -319,11 +321,15 @@ complete. Copying keeps at most four file buffers/writes pending, reports progre
 on the caller thread and settles every writer before cleanup or validation.
 It independently rechecks the source file set, source content and
 frozen content afterward; the buffer closes before frozen-tree validation.
-Read-only Windows scans may prefetch four regular files at a time, while
-framing and per-file digest collection remain ordered. Calls with `on_file`
-keep sequential reads and callbacks on the caller thread, preserving the
-complete-before-copy admission barrier. All paths still read every byte;
-worker read failures propagate rather than becoming cached evidence.
+Read-only scans may prefetch up to 4 regular files at a time with 4 workers
+for small sets (`<= 32` entries), scaling to up to 16 prefetched files with 8
+workers for larger trees (`> 32` entries), while framing and per-file digest
+collection remain ordered. Calls with `on_file` default to sequential reads and
+callbacks on the caller thread, preserving the complete-before-copy admission
+barrier; callers that opt into `parallel_reads=True` allow the same bounded
+worker read prefetch while still invoking `on_file` sequentially in label order
+on the caller thread. All paths still read every byte; worker read failures
+propagate rather than becoming cached evidence.
 
 ## Construction ownership (Python API)
 
