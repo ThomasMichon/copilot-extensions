@@ -65,8 +65,13 @@ Replace the placeholder with the returned digest. A pending action needs
 - **S2 - Virtual time.** Use the [example transition](simulation.md#portable-transition).
   At time 10 the launch is accepted but its reply is lost. Jump to
   3,600,010. Deliver a matching receipt before and after the observation
-  timer in separate runs, with a restart at each cut. Require one admission,
-  no second send and identical final custody. A separate zero-delay
+  timer in separate runs, with a restart at each cut. Also disconnect
+  before delivery without conclusive non-send evidence. For a peer with
+  durable effect deduplication, rediscover and retry unresolved requests
+  with the original key and body, including racing retries. Require one
+  admission, one effect and identical final custody after recovery.
+  With no such guarantee, require observation and bounded escalation
+  without resending the uncertain write. A separate zero-delay
   rescheduling loop hits its step limit instead of hanging.
 - **S3 - Confinement.** Supply one forbidden dependency and one attempted
   real effect, including an attempt caught by the candidate. Reject both.

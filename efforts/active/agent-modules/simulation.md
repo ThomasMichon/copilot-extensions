@@ -79,9 +79,15 @@ Keep development test support out of the production interface.
 Direct and queued delivery share `(source, destination, key)` across
 attempts. The delivery peer owns deduplication, optional acceptance
 receipts, debounce of explicitly coalescible refreshes and bounded backoff.
-Same identity with changed content conflicts. Retry a proven non-send;
-observe an uncertain send instead of issuing another write. An acceptance
-receipt does not prove business completion. If a budget expires require an
+Same identity with changed content conflicts. After disconnect, rediscover
+the intended peer and reconcile by key. Retry a proven non-send. If the
+outcome is uncertain, retry with bounded backoff using the original key
+and identical content when the peer guarantees one business effect across
+concurrent duplicates, restart and the entire retry window. Preserve that
+budget across restart. An inbox receipt alone does not establish this
+guarantee. For non-idempotent operations or expired deduplication coverage,
+observe rather than resend an uncertain write. An acceptance receipt does
+not prove business completion. If a budget expires require an
 observable continuation with subject, responsible owner, reason, next
 action, future deadline and fallback. Reconcile or compensate across
 domains, not through an assumed global transaction.

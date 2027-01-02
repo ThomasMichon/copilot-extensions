@@ -158,8 +158,11 @@ Keys are nonblank strings scoped to the selected repository and worktree.
 Record the resolved request and input digests before handing off work.
 Same key and request returns the existing disposition, not a second run.
 Changed intent conflicts; changed inputs cannot retarget an existing run.
-Reconcile lost replies by key. If the outcome cannot be established,
-report `unknown` and retain custody; do not start replacement work.
+Reconcile lost replies by key. Rediscover the original target after
+disconnect. Apply the [bounded retry rule](simulation.md#event-loop-and-effects)
+to the same request, never a new launch identity. If the outcome cannot
+be established, report `unknown` and retain an accountable next action;
+do not start replacement work.
 Keep this journal outside source and immutable runtime slots. Deleting a
 cache cannot erase an unsettled operation.
 
