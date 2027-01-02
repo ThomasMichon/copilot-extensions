@@ -268,7 +268,7 @@ class CoreV2SessionFacade(
         self,
         record: CoreV2SessionRecord,
         *,
-        snapshot: SessionSnapshot | None = None,
+        snapshot: SessionSnapshot | None = None, load_event_log: bool = True,
     ) -> CoreV2SessionView:
         actor = self._engine.get_actor(record.session_id)
         snap = snapshot if snapshot is not None else (actor.snapshot() if actor is not None else None)
@@ -286,7 +286,9 @@ class CoreV2SessionFacade(
         view = build_session_view(
             record,
             snapshot=snap,
-            event_log=self._event_log_for(record.session_id),
+            event_log=(
+                self._event_log_for(record.session_id) if load_event_log else self._event_logs.get(record.session_id)
+            ),
             client=client,
             pid=pid,
             pending_queue_count=self._registry.count_pending_prompts(record.session_id),
@@ -618,11 +620,13 @@ class CoreV2SessionFacade(
     def get_session(self, session_id: str, *, exact: bool = False, restore_dormant_progress: bool = False) -> Any:
         record = self._resolve_v2_record(session_id, exact=exact)
         if record is not None:
-            if restore_dormant_progress and record.session_id not in self._progress:
+            if restore_dormant_progress:
+                from .dormant_progress import schedule_dormant_progress
                 from .end_startup import dormant_startup_session
 
                 if dormant_startup_session(record):
-                    self._restore_progress_from_events(record.session_id)
+                    schedule_dormant_progress(self, record)
+                    return self._view_from_record(record, load_event_log=False)
             return self._view_from_record(record)
         legacy_get = self._legacy.get_session
         found = (

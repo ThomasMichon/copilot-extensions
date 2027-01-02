@@ -4936,6 +4936,9 @@ async def test_dormant_progress_recovers_on_public_read_or_direct_resume(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, public_read_first: bool,
 ) -> None:
+    from fastapi import HTTPException
+
+    from agent_bridge.core_v2 import dormant_progress
     from agent_bridge.routes.sessions import get_session_status
 
     transport = _FakeTransport()
@@ -4952,6 +4955,17 @@ async def test_dormant_progress_recovers_on_public_read_or_direct_resume(
         await before.shutdown_core_v2()
         db.close()
     after, db = reopen_facade(transport)
+    loop = asyncio.get_running_loop()
+    entered, timer = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    read_page = dormant_progress._progress_page
+
+    def held_page(*args: Any, **kwargs: Any) -> Any:
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(3):
+            raise TimeoutError("fixture failed to release the progress page")
+        return read_page(*args, **kwargs)
+
     try:
         restore = Mock(wraps=after._restore_progress_from_events)
         monkeypatch.setattr(after, "_restore_progress_from_events", restore)
@@ -4960,9 +4974,22 @@ async def test_dormant_progress_recovers_on_public_read_or_direct_resume(
         restore.assert_not_called()
         request = cast(Any, SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(session_manager=after))))
         if public_read_first:
+            monkeypatch.setattr(dormant_progress, "_progress_page", held_page)
+            assert (await get_session_status(sid, request))["progress"] == {"build": "stale"}
+            await asyncio.wait_for(entered.wait(), 1)
+            tick = loop.call_later(.01, timer.set)
+            try:
+                with pytest.raises(HTTPException) as absent:
+                    await asyncio.wait_for(get_session_status("unrelated-absent-session", request), 1)
+                assert absent.value.status_code == 404
+                await asyncio.wait_for(timer.wait(), 1)
+                assert sid in after.__dict__["_dormant_progress_pending"]
+            finally:
+                tick.cancel()
+                release.set()
+            await asyncio.wait_for(asyncio.gather(*after._drain_tasks), 1)
             assert (await get_session_status(sid, request))["progress"] == {"build": "done"}
-            assert (await get_session_status(sid, request))["progress"] == {"build": "done"}
-            restore.assert_called_once_with(sid)
+            restore.assert_not_called()
         assert transport.launch_calls == 1 and transport.stop_calls == 0
         await after.resume_session(sid)
         after._reduce_acp_event(sid, "agent_message", {"text": "PROGRESS: tests=ok"})
@@ -4973,6 +5000,7 @@ async def test_dormant_progress_recovers_on_public_read_or_direct_resume(
         after._flush_meta_patches_sync()
         assert after._require_record(sid).metadata["progress"] == expected
     finally:
+        release.set()
         await after.shutdown_core_v2()
         db.close()
 

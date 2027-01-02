@@ -903,8 +903,9 @@ async def get_session_status(
     if active and active.get("started_at") is not None:
         active = {**active, "elapsed_s": max(0.0, _time.time() - active["started_at"])}
 
-    head_id = mgr.db.get_max_event_id(session_id)
-    last_acked = mgr.db.get_cursor(_cursor_key(caller_id), session_id)
+    head_id, last_acked = await asyncio.to_thread(
+        lambda: (mgr.db.get_max_event_id(session_id), mgr.db.get_cursor(_cursor_key(caller_id), session_id)),
+    )
 
     q = evaluate_session_quiescence(session, mgr)
     is_stopping = bool(getattr(session, "stopping", False) or session.status == SessionStatus.STOPPING or getattr(session, "_stop_settling", False) or getattr(session, "_stopping_count", 0) > 0)
