@@ -4236,6 +4236,23 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     assert unbound.returncode != 0 and not unbound.stdout
     (slot / ".fixture-missing-ownership").rename(owner)
 
+    failed_root = tmp_path / "failed-app"
+
+    def fail_build(_inputs: object, candidate: Path, *_args: object, **_kwargs: object) -> Path:
+        (candidate / "partial-build").write_bytes(b"retain this incomplete candidate")
+        raise RuntimeError("fixture construction stopped")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(source.engine, "_construct", fail_build)
+        with pytest.raises(RuntimeError, match="fixture construction stopped"):
+            source.install_application(snapshot, "demo-app", selected.payload, failed_root, short_stage=True, **options)
+        partial_slot = failed_root / "versions" / slot.name
+        with pytest.raises(source.engine.HealthRepairRequired):
+            source.install_application(snapshot, "demo-app", selected.payload, failed_root, short_stage=True, **options)
+        assert (partial_slot / "partial-build").read_bytes() == b"retain this incomplete candidate"
+        assert not (partial_slot / ".install-complete.json").exists()
+        assert not any((failed_root / name).exists() for name in ("current-version", "last-known-good"))
+
     from installer_engine_short_slot import artifact_owner
 
     artifacts = artifact_owner(root, prepared_app)
@@ -4253,13 +4270,22 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     with pytest.raises(ValueError, match="artifact owner is unverified"):
         source.engine.open_short_slot(runtime, root, version, foreign_owner)
     assert _module_path(artifacts).samefile(_module_path(source.engine).with_name(artifact_helper.name))
-    if os.name != "nt":
-        root.chmod(0o770)
-        try:
-            with pytest.raises(PermissionError, match="owner-controlled installation root"):
-                retire(binding, cleanup_receipt, deadline=deadline)
-        finally:
-            root.chmod(0o700)
+    with monkeypatch.context() as unsupported:
+        unsupported.setattr(artifacts, "os", SimpleNamespace(name="nt"))
+        with pytest.raises(NotImplementedError, match="durable directory ordering"):
+            retire(binding, cleanup_receipt, deadline=deadline)
+        assert seal.is_file() and receipt.read_bytes() == before
+        assert not cleanup_receipt.exists() and not retire_owner.retirement_record.exists()
+    if os.name == "nt":
+        with pytest.raises(NotImplementedError, match="durable directory ordering"):
+            retire(binding, cleanup_receipt, deadline=deadline)
+        return
+    root.chmod(0o770)
+    try:
+        with pytest.raises(PermissionError, match="owner-controlled installation root"):
+            retire(binding, cleanup_receipt, deadline=deadline)
+    finally:
+        root.chmod(0o700)
     with pytest.raises(ValueError, match="selector names the short candidate"):
         retire(binding, cleanup_receipt, deadline=deadline)
     selectors[0].write_bytes(b"0.9\n")
@@ -4300,8 +4326,8 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     synced = []
     original_sync = artifacts._sync_directory
 
-    def record_sync(path: Path, owner: ModuleType) -> None:
-        original_sync(path, owner)
+    def record_sync(path: Path) -> None:
+        original_sync(path)
         synced.append((path, slot.exists()))
 
     def interrupt_issuer(staged: Path, target: Path) -> None:
@@ -4389,23 +4415,6 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     assert unrelated.read_bytes() == b"retirement must not inspect or remove this\n"
     assert all(path.read_bytes() == b"0.9\n" for path in selectors)
     assert old_python.read_bytes() == b"incumbent"
-
-    failed_root = tmp_path / "failed-app"
-
-    def fail_build(_inputs: object, candidate: Path, *_args: object, **_kwargs: object) -> Path:
-        (candidate / "partial-build").write_bytes(b"retain this incomplete candidate")
-        raise RuntimeError("fixture construction stopped")
-
-    monkeypatch.setattr(source.engine, "_construct", fail_build)
-    with pytest.raises(RuntimeError, match="fixture construction stopped"):
-        source.install_application(snapshot, "demo-app", selected.payload, failed_root, short_stage=True, **options)
-    partial_slot = failed_root / "versions" / slot.name
-    with pytest.raises(source.engine.HealthRepairRequired):
-        source.install_application(snapshot, "demo-app", selected.payload, failed_root, short_stage=True, **options)
-    assert (partial_slot / "partial-build").read_bytes() == b"retain this incomplete candidate"
-    assert not (partial_slot / ".install-complete.json").exists()
-    assert not any((failed_root / name).exists() for name in ("current-version", "last-known-good"))
-
 
 def test_short_application_budget_counts_windows_working_directory_and_payload_paths(
     application_adapter: SimpleNamespace,

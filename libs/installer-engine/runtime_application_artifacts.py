@@ -531,35 +531,17 @@ class ShortApplicationSlot:
             yield self.path, descriptor
 
 
-def _sync_directory(path: Path, publication: ModuleType) -> None:
+def _sync_directory(path: Path) -> None:
     _plain(path)
     native = _native(path)
     before = native.lstat()
-    if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-
-        kernel = publication._selector_kernel(ctypes, wintypes)
-        flush = kernel.FlushFileBuffers
-        flush.argtypes, flush.restype = [wintypes.HANDLE], wintypes.BOOL
-        # Open the directory itself, without access to the containing volume.
-        handle = kernel.CreateFileW(str(native), 0x40000000, 0x7, None, 3, 0x02200000, None)
-        error = getattr(ctypes, "WinError")
-        if handle == wintypes.HANDLE(-1).value:
-            raise error()
-        try:
-            if not flush(handle):
-                raise error()
-        finally:
-            kernel.CloseHandle(handle)
-    else:
-        fd = os.open(native, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
-        try:
-            if not os.path.samestat(before, os.fstat(fd)):
-                raise RuntimeError("Retirement directory changed before syncing.")
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+    fd = os.open(native, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not os.path.samestat(before, os.fstat(fd)):
+            raise RuntimeError("Retirement directory changed before syncing.")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     after = native.lstat()
     if _indirect(after) or not os.path.samestat(before, after):
         raise RuntimeError("Retirement directory changed while syncing.")
@@ -569,6 +551,8 @@ def _retire_unpublished(
     candidate: ShortApplicationSlot, runtime: ModuleType, binding: dict[str, str],
     receipt: Path, *, deadline: float,
 ) -> None:
+    if os.name != "posix":
+        raise NotImplementedError("Short retirement requires qualified durable directory ordering; unavailable on Windows.")
     root, version, slot = candidate.root, candidate.version, candidate.path
     if not receipt.is_absolute() or ".." in receipt.parts or any(
         Path(path).resolve().is_relative_to(root.resolve())
@@ -577,10 +561,9 @@ def _retire_unpublished(
         raise ValueError("Short retirement requires an external owner and receipt.")
     _deadline(deadline)
     _plain(slot.parent)
-    if os.name != "nt":
-        info = root.lstat()
-        if info.st_uid != getattr(os, "geteuid")() or info.st_mode & 0o022:
-            raise PermissionError("Short retirement requires an owner-controlled installation root.")
+    info = root.lstat()
+    if info.st_uid != getattr(os, "geteuid")() or info.st_mode & 0o022:
+        raise PermissionError("Short retirement requires an owner-controlled installation root.")
     publication = runtime._runtime_component("versioned_runtime_publication")
     issued = candidate.retirement_record
 
@@ -633,20 +616,20 @@ def _retire_unpublished(
             raise ValueError("Issued short retirement receipt is missing.")
         evidence = {"receipt": str(receipt), "state": asdict(receipt_state)}
         if issued_state is None:
-            _sync_directory(receipt.parent, publication)
+            _sync_directory(receipt.parent)
             if state(receipt, _MAX_RECORD_BYTES) != receipt_state:
                 raise ValueError("Short retirement requires its original issued receipt.")
             issued_state = _write_once(issued, evidence, deadline, publication=publication)
         if issued_state is None or _record(issued, deadline, physical=issued_state) != evidence:
             raise ValueError("Short retirement requires its original issued receipt.")
         for parent in (root, slot.parent):
-            _sync_directory(parent, publication)
+            _sync_directory(parent)
         unselected()
         remove_from_receipt(
             slot, binding, receipt, deadline=deadline, logical_version=version, _physical=receipt_state,
         )
         if state(issued, 4096) != issued_state or os.path.lexists(_native(slot)):
             raise RuntimeError("Short retirement changed before settlement.")
-        _sync_directory(slot.parent, publication)
+        _sync_directory(slot.parent)
         _native(issued).unlink()
-        _sync_directory(root, publication)
+        _sync_directory(root)

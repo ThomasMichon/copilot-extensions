@@ -221,6 +221,8 @@ issued, retirement verifies the bytes and physical identity from one bounded
 read. It syncs slot removal before clearing the active issuer and keeps the
 external receipt. If settlement is interrupted, the original receipt must
 finish it before staging can rebuild the same logical generation.
+Windows short staging remains available, but retirement refuses before creating
+evidence or removing anything until native directory durability is qualified.
 
 The optional [protected installation-owner entry](protected-installation.md)
 composes the existing prepared-application constructor through an independently
