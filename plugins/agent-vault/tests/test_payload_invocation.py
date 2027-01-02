@@ -14,6 +14,33 @@ import pytest
 PLUGIN = Path(__file__).resolve().parents[1]
 
 
+def test_vault_schedule_dry_run_refuses_before_installer_entry(tmp_path: Path) -> None:
+    shell = shutil.which("powershell" if os.name == "nt" else "pwsh")
+    if shell is None:
+        pytest.skip("PowerShell is unavailable")
+    # A copied entrypoint has no production helpers to fall through to.
+    installer = tmp_path / "install.ps1"
+    shutil.copyfile(PLUGIN / "scripts" / "install.ps1", installer)
+    shutil.copyfile(
+        PLUGIN / "scripts" / "installer-human-output.ps1",
+        tmp_path / "installer-human-output.ps1",
+    )
+    root = tmp_path / "selected-vault"
+    root.mkdir()
+    env = dict(
+        os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path),
+        COPILOT_EXTENSIONS_HUMAN_UTF8="1",
+    )
+    result = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-File", str(installer),
+         "-Action", "schedule", "-DryRun", "-InstallDir", str(root)],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=12, check=False,
+    )
+    assert result.returncode != 0
+    assert "Vault installer -DryRun is supported only for uninstall" in result.stderr
+    assert not list(root.iterdir())
+
+
 def _installer_function(name: str, source: Path = PLUGIN / "scripts" / "install.ps1") -> str:
     text = source.read_text(encoding="utf-8-sig")
     start = text.index(f"function {name} ")
@@ -632,7 +659,7 @@ def test_scheduled_task_launcher_resolves_slot_at_every_run() -> None:
     # Task-only setup may resolve the installed runtime for configuration reads.
     # The generated launcher's primary selection must still be resolved afresh.
     primary_selection = launcher_body[:launcher_body.index("if (-not (`$_py")]
-    assert ". `$_resolver; `$_py = `$AgentRtPy" in primary_selection
+    assert primary_selection.index(". `$_resolver") < primary_selection.index("`$_py = `$AgentRtPy")
     assert "$LinkPython" not in primary_selection
     assert "taskPy" not in primary_selection
 

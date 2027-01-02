@@ -1,0 +1,9 @@
+{
+  "comment": "Refuse unsupported Vault installer dry runs before task or runtime effects",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}
