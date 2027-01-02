@@ -10,7 +10,7 @@ import pytest
 from agent_dispatch.core_v2 import worktree_adapter as adapter
 
 
-def test_slow_windows_cleanup_can_verify_terminal_key(monkeypatch):
+def test_slow_windows_cleanup_can_verify_terminal_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(adapter, "sys", SimpleNamespace(platform="win32"), raising=False)
     elapsed = 0.0
 
@@ -44,9 +44,11 @@ def test_slow_windows_cleanup_can_verify_terminal_key(monkeypatch):
         ("darwin", {}, [15, 15, 15]),
     ],
 )
-def test_keyed_cleanup_probe_limits(monkeypatch, platform, options, expected):
+def test_keyed_cleanup_probe_limits(
+    monkeypatch: pytest.MonkeyPatch, platform: str, options: dict[str, float], expected: list[float],
+) -> None:
     monkeypatch.setattr(adapter, "sys", SimpleNamespace(platform=platform))
-    calls = []
+    calls: list[float] = []
 
     def run(argv: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
         calls.append(timeout)
@@ -59,7 +61,8 @@ def test_keyed_cleanup_probe_limits(monkeypatch, platform, options, expected):
         return subprocess.CompletedProcess(argv, 0, '{"creation":{"status":"terminal"}}', "")
 
     authority = adapter.WorktreesWorkspaceAuthority(
-        launch_prefix=["worktrees"], runner=run, clock=lambda: len(calls) * 17.0, **options,
+        launch_prefix=["worktrees"], runner=run, clock=lambda: len(calls) * 17.0,
+        timeout_s=options.get("timeout_s", 60.0), reconcile_timeout_s=options.get("reconcile_timeout_s"),
     )
     assert not authority.release_workspace_by_dedup_key(
         "key", task_id="task", repo="project", timeout_budget_s=60,
