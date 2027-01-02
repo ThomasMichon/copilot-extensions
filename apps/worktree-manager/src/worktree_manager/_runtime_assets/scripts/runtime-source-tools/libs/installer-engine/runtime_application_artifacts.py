@@ -81,6 +81,22 @@ def _identity(st: os.stat_result) -> tuple[int, ...]:
     return st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink
 
 
+def _matches_open_file(named: os.stat_result, opened: os.stat_result) -> bool:
+    if os.name != "nt":
+        return _identity(named) == _identity(opened)
+    # Windows path stats project creation time as ctime and derive execute bits from the suffix.
+    return (
+        os.path.samestat(named, opened)
+        and (named.st_mode ^ opened.st_mode) & ~0o111 == 0
+        and named.st_size == opened.st_size
+        and named.st_mtime_ns == opened.st_mtime_ns
+        and named.st_nlink == opened.st_nlink
+        and getattr(named, "st_birthtime_ns", named.st_ctime_ns)
+        == getattr(opened, "st_birthtime_ns", opened.st_ctime_ns)
+        and not _indirect(opened)
+    )
+
+
 def _state(
     path: Path, deadline: float, *, _parent_verified: bool = False,
     capture: bytearray | None = None, physical: Any = None,
@@ -114,7 +130,8 @@ def _state(
         hasher = hashlib.sha256()
         with os.fdopen(os.open(native, _READ_FLAGS), "rb") as stream:
             fd = stream.fileno()
-            if _identity(os.fstat(fd)) != identity:
+            opened = os.fstat(fd)
+            if not _matches_open_file(before, opened):
                 raise RuntimeError("application artifact changed before reading")
             count = 0
             while block := stream.read(min(1 << 20, size - count + 1)):
@@ -125,7 +142,7 @@ def _state(
                 hasher.update(block)
                 if capture is not None:
                     capture.extend(block)
-            if count != size or _identity(os.fstat(fd)) != identity:
+            if count != size or _identity(os.fstat(fd)) != _identity(opened):
                 raise RuntimeError("artifact changed while reading")
         digest = hasher.hexdigest()
     else:

@@ -549,6 +549,17 @@ def application_artifacts(tmp_path: Path) -> SimpleNamespace:
     )
 
 
+def test_application_inventory_checks_legacy_windows_creation_time(
+    application_artifacts: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    artifacts = application_artifacts.owner
+    monkeypatch.setattr(artifacts, "os", SimpleNamespace(name="nt", path=os.path))
+    fields = dict(st_dev=1, st_ino=2, st_mode=stat.S_IFREG | 0o600, st_size=16, st_mtime_ns=40, st_nlink=1)
+    named = SimpleNamespace(**fields, st_ctime_ns=20)
+    assert artifacts._matches_open_file(named, SimpleNamespace(**fields, st_ctime_ns=20))
+    assert not artifacts._matches_open_file(named, SimpleNamespace(**fields, st_ctime_ns=30))
+
+
 @pytest.fixture
 def removal_packet_fixture(
     removal_plan_fixture: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
@@ -2268,34 +2279,6 @@ def test_application_source_fallback_only_on_real_wheel_absence(tmp_path: Path, 
         assert (destination / "source" / "fallback-app" / "src" / "fallback_app" /
                 "__init__.py").read_text() == "VALUE = 1\n"
         assert not (destination / "wheels" / wheel.name).exists()
-
-
-@pytest.fixture(scope="session")
-def application_python(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    uv = shutil.which("uv")
-    if uv is None:
-        pytest.skip("a real uv executable is required")
-    root = tmp_path_factory.mktemp("application-managed-python")
-    home = root / "home"
-    home.mkdir()
-    environment = {
-        key: value for key, value in os.environ.items()
-        if not key.startswith("UV_") and key not in {"VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME"}
-    }
-    environment.update(
-        HOME=str(home), USERPROFILE=str(home),
-        UV_PYTHON_INSTALL_DIR=str(root / "python"), UV_CACHE_DIR=str(root / "cache"),
-    )
-    if os.name == "nt":
-        environment.update(HOMEDRIVE=home.drive, HOMEPATH=str(home)[len(home.drive):])
-    version = ".".join(map(str, sys.version_info[:3]))
-    result = subprocess.run(
-        [uv, "python", "install", "--no-bin", "--no-registry", version],
-        env=environment, capture_output=True, text=True, timeout=30,
-        creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    return root / "python"
 
 
 @pytest.fixture

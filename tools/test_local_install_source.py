@@ -4156,7 +4156,7 @@ def test_application_adapter_refuses_incomplete_or_changed_inputs_before_constru
 @pytest.mark.parametrize("native_source", [{"entry": True}], indirect=True)
 def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     native_source: tuple[ModuleType, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    capsys: pytest.CaptureFixture[str], application_python: Path,
 ) -> None:
     source, snapshot = native_source
     with source.project_inputs(snapshot, "demo-app") as (selected, inputs):
@@ -4167,7 +4167,7 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("UV_PYTHON", sys.executable)
+    monkeypatch.setenv("UV_PYTHON_INSTALL_DIR", str(application_python))
     monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "never")
     monkeypatch.setenv("UV_OFFLINE", "1")
     monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
@@ -4216,6 +4216,12 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     assert result == {"state": "staged", "slot": str(slot), "version": version}
     assert slot.parent == legacy.parent and re.fullmatch(r"~s-[0-9a-f]{24}", slot.name)
     assert not (legacy.parent / version).exists()
+    configuration = dict(
+        line.split(" = ", 1)
+        for line in (slot / ".venv" / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()
+        if " = " in line
+    )
+    assert Path(configuration["home"]).resolve().is_relative_to(application_python.resolve())
     runtime = source.engine.runtime
     assert runtime._read_version_dir(root, version) == slot
     receipt = slot / ".install-complete.json"
