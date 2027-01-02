@@ -687,6 +687,10 @@ class _SessionsMixin:
                 if prepare_retirement is not None and not prepare_retirement(conn):
                     conn.rollback()
                     return
+                remove_retirement_hold_for_deletion(
+                    conn, session_id, release_ownership=release_ownership,
+                    retirement_prepared=prepare_retirement is not None,
+                )
                 # Child rows must precede the FK-protected parent deletion.
                 conn.execute("DELETE FROM events WHERE session_id=?", (session_id,))
                 conn.execute("DELETE FROM turns WHERE session_id=?", (session_id,))
@@ -701,7 +705,6 @@ class _SessionsMixin:
 
                 removed(conn, session_id)
                 conn.execute("DELETE FROM pending_prompts WHERE session_id=?", (session_id,))
-                remove_retirement_hold_for_deletion(conn, session_id, release_ownership=release_ownership)
                 if release_ownership:
                     release_or_transfer_worktree_ownership_in_tx(conn, session_id=session_id)
                 conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))

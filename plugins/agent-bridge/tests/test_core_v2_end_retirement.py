@@ -671,6 +671,37 @@ async def test_failed_registry_commit_never_reopens_a_legacy_deleted_end(
 
 
 @pytest.mark.asyncio
+async def test_ordinary_deletion_cannot_release_an_unprepared_exact_end(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid, worktree = "unprepared-deletion", "retirement-owned"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership(worktree, sid, now=time.time())
+        monkeypatch.setattr(facade.engine._reconciler, "settle_retained_tunnels", AsyncMock(side_effect=[False, True]))
+        with pytest.raises(TransportUnavailableError, match="hosted-forward-cleanup-pending"):
+            await facade.end_session(sid, force=True)
+        db.append_event(sid, 2000, "retained-history", {}, time.time())
+
+        with pytest.raises(RuntimeError, match="Exact end must prepare retirement"):
+            db.delete_session(sid, release_ownership=True)
+        db.delete_session(sid, release_ownership=True, prepare_retirement=lambda _: False)
+        assert db.exact_end_worktree_held(sid)
+        assert (db.get_worktree_ownership(worktree) or {})["session_id"] == sid
+        assert [event["event_type"] for event in db.get_events(sid, after=1999)] == ["retained-history"]
+
+        assert (await facade.end_session(sid, force=True)).status.value == "ended"
+        assert db.get_session(sid) is None and db.get_worktree_ownership(worktree) is None
+        assert not db.get_events(sid) and transport.stop_calls == 1
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["ended", "split", "changed"])
 async def test_history_parent_insert_rechecks_core_custody_after_the_legacy_probe(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],

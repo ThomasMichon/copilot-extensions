@@ -204,9 +204,13 @@ def withdraw_assignment(conn: sqlite3.Connection, session_id: str, revision: int
     )
 
 
-def remove_retirement_hold_for_deletion(conn: sqlite3.Connection, session_id: str, *, release_ownership: bool) -> None:
+def remove_retirement_hold_for_deletion(
+    conn: sqlite3.Connection, session_id: str, *, release_ownership: bool, retirement_prepared: bool,
+) -> None:
     if not retirement_held(conn, session_id=session_id):
         return
+    if not retirement_prepared:
+        raise RuntimeError("Exact end must prepare retirement in the deletion transaction")
     if not release_ownership:
         raise RuntimeError("Exact end must release the retained assignment in the deletion transaction")
     _drop_rollback_guard(conn, session_id)
