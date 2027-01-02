@@ -38,6 +38,8 @@ def test_prefers_routing_table_over_config(cfg_dir: Path, monkeypatch: pytest.Mo
 
 
 def test_retired_storage_route_blocks_static_fallback_and_cached_client(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+
     from agent_bridge.client import BridgeConnectionError
 
     monkeypatch.setattr(routing, "_listening", lambda *_args, **_kwargs: True)
@@ -46,18 +48,40 @@ def test_retired_storage_route_blocks_static_fallback_and_cached_client(cfg_dir:
     )
     cached = BridgeClient.from_config()
     cached_stream = BridgeClient.from_config()
+    cached_after_publish = BridgeClient.from_config()
+    cached_stream_after_publish = BridgeClient.from_config()
     assert cached._base == old.base_url
     assert routing.reap_stale_active(cfg_dir, listening=lambda *_: False, pid_alive=lambda _: False)["reaped"]
     new = BridgeClient.from_config()
     assert not new._base
     monkeypatch.setattr("agent_bridge.client_read_budget.open_response", lambda *_a, **_k: pytest.fail("HTTP request opened"))
     monkeypatch.setattr("urllib.request.urlopen", lambda *_a, **_k: pytest.fail("SSE request opened"))
-    with pytest.raises(BridgeConnectionError, match="endpoint is retired"):
+    with pytest.raises(BridgeConnectionError, match="No current agent-bridge endpoint"):
         cached._request("GET", "/health")
     with pytest.raises(BridgeConnectionError):
         new._request("GET", "/health")
     with pytest.raises(BridgeConnectionError):
         cached_stream._stream_sse("/api/v1/sessions/example/events")
+    successor = routing.publish_active(cfg_dir, bind="127.0.0.1", port=9282, pid=202)
+    assert "retirement_only" not in (routing.read_table(cfg_dir) or {})
+    requests: list[str] = []
+
+    class Response(io.BytesIO):
+        status = 200
+
+    def observe(request: Any, **_kwargs: Any) -> Any:
+        requests.append(request.full_url)
+        assert request.full_url.startswith(successor.base_url + "/")
+        return Response(b'{"ready":true}')
+
+    monkeypatch.setattr("agent_bridge.client_read_budget.open_response", observe)
+    monkeypatch.setattr("urllib.request.urlopen", observe)
+    with pytest.raises(BridgeConnectionError, match="no longer selected"):
+        cached_after_publish._request("GET", "/health", _endpoint=old.base_url)
+    assert cached_after_publish._request("GET", "/health") == {"ready": True}
+    with cached_stream_after_publish._stream_sse("/api/v1/sessions/example/events"):
+        pass
+    assert len(requests) == 2
 
 
 def test_no_routing_table_env_forces_config_port(cfg_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:

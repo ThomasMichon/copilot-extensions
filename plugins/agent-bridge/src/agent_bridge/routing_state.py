@@ -296,6 +296,26 @@ def retired_client_endpoint(root: Path) -> str | None:
     return endpoint.base_url if endpoint is not None else None
 
 
+def revalidate_client_endpoint(client: Any, pinned: str | None) -> None:
+    """Revalidate an automatic client before sending credentials, not just after a connection fails."""
+    from .client import BridgeConnectionError
+
+    root = client._routing_root
+    if root is None:
+        return
+    selected = client._reresolve()
+    if selected is not None:
+        selected = selected.rstrip("/")
+        client._routing_bound = True
+        if pinned is not None and pinned.rstrip("/") != selected:
+            raise BridgeConnectionError("The pinned agent-bridge endpoint is no longer selected")
+        client._base = selected
+        return
+    if client._routing_bound or retired_client_endpoint(root) is not None:
+        client._base = ""
+        raise BridgeConnectionError("No current agent-bridge endpoint is selected")
+
+
 def _retirement_publication_refusal(
     selection: StoragePublication, active: dict[str, Any] | None, held: Callable[[], bool],
 ) -> str | None:

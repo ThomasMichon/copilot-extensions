@@ -181,6 +181,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         self._session_settle_grace = min(self._connect_grace, requested_settle_grace)
         self._reresolve = reresolve
         self._routing_root: Path | None = None
+        self._routing_bound = False
         self._forwarded_endpoint = forwarded_endpoint.rstrip("/") if forwarded_endpoint else None
         self._daemon_proto: tuple[int, int] | None = None
 
@@ -223,6 +224,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         explicit = os.environ.get("AGENT_BRIDGE_BASE_URL")
         reresolve: "Callable[[], str | None] | None" = None
         initial_forwarded: str | None = None
+        routing_bound = False
         routing_root: Path | None = None
         client_ref: list[BridgeClient] = []
         if explicit:
@@ -245,6 +247,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             try:
                 endpoint, forwarded = resolve_client_endpoint(root)
                 if endpoint is not None:
+                    routing_bound = True
                     base_url, initial_forwarded = endpoint, endpoint if forwarded else None
                 elif retired_client_endpoint(root) is not None:
                     base_url = ""
@@ -276,6 +279,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             reresolve=reresolve, forwarded_endpoint=initial_forwarded,
         )
         instance._routing_root = routing_root
+        instance._routing_bound = routing_bound
         if passive:
             configure_passive_client(instance, timeout=timeout)
         client_ref.append(instance)
@@ -296,6 +300,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
     ) -> dict[str, Any] | None:
         """Make an authenticated HTTP request. Returns parsed JSON or None for 204."""
         from .client_read_budget import ReadDeadlineExpired, open_response, remaining
+        from .routing_state import revalidate_client_endpoint
         from .startup_observation import current
 
         left = remaining()
@@ -376,12 +381,10 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         loading = LoadingRetry(self._connect_grace)
         backoff = 0.25
         while True:
-            if self._is_retired_endpoint(self._base if _endpoint is None else _endpoint) and (
-                _endpoint is not None or not _follow_active_endpoint()
-            ):
-                if _endpoint is None:
-                    self._base = ""
-                raise BridgeConnectionError("The selected agent-bridge endpoint is retired")
+            old_base = self._base
+            revalidate_client_endpoint(self, _endpoint)
+            if self._base != old_base and _endpoint is None:
+                req = _build_request()
             try:
                 with open_response(req, timeout=sock_timeout) as resp:
                     self._mark_connected()
@@ -514,11 +517,6 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
                     f"Cannot connect to agent-bridge at {self._base}: {exc}"
                 ) from exc
 
-    def _is_retired_endpoint(self, endpoint: str) -> bool:
-        from .routing_state import retired_client_endpoint
-
-        return self._routing_root is not None and retired_client_endpoint(self._routing_root) == endpoint.rstrip("/")
-
     def refresh_endpoint(self) -> bool:
         """Follow routing changes between requests or SSE reconnections; return whether the base changed."""
         self._daemon_proto = None
@@ -540,7 +538,10 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         stream_factory: Callable[[Any], SseStream] = SseStream,
     ) -> SseStream:
         """Stream SSE through the selected parser (the legacy parser by default)."""
-        if (not self._base or self._is_retired_endpoint(self._base)) and not self.refresh_endpoint():
+        from .routing_state import revalidate_client_endpoint
+
+        revalidate_client_endpoint(self, None)
+        if not self._base and not self.refresh_endpoint():
             raise BridgeConnectionError(
                 "No live dynamic agent-bridge endpoint is active in active.json "
                 "(config.yaml sets port: 0; start it with `agent-bridge service start`)"
