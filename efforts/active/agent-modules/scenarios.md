@@ -1,6 +1,6 @@
 # agent-modules v1 acceptance scenarios
 
-[Proposal](README.md) | [Commands](contract.md) | [Simulation](simulation.md)
+[Proposal](README.md) | [Guidance](guidance.md) | [Repository contract](contract.md) | [Simulation](simulation.md)
 
 These are visible, synthetic fixtures. They do not constitute a hidden
 control corpus. Apply them to each supported platform and language profile.
@@ -10,26 +10,17 @@ Use a disposable checkout, fake clock, recording peers and bounded host.
 
 | ID | Stimulus | Required observation |
 |---|---|---|
-| R1 | Start inside `modules/queue/src` without config. Add `schema_version: 1`, then set `modules_root: components/pure` with only `counter` there. | `list` changes from `not_adopted` to `[queue]` to `[counter]`. No old-root union, implicit directory creation or agent launch. |
+| R1 | Start inside `modules/queue/src` without config. Add `schema_version: 1`, then set `modules_root: components/pure` with only `counter` there. | Discovery changes from `not_adopted` to `[queue]` to `[counter]`. No old-root union, implicit directory creation or agent launch. |
 | R2 | Compare a valid empty root, absent root, duplicate YAML key, boolean version, parent escape, drive path, redirected ancestor, case collision and module ID mismatch. | Only the empty root succeeds with no entries. Name the missing root or invalid input. No fallback. Swap a directory for a link after planning: refuse use. |
 | R3 | Edit `modules/q/src/a`, `modules/q/docs/sub/b`, `modules/q/tests/c`, `modules/q/module.yaml`, `modules/group/q/src/d` and `app/modules/q/src/e`. Vary author, missing records and audit outcome. | Only the first two paths are excluded from routine code review in every run. Moving `a` into `tests` exposes the addition; moving `c` into `src` exposes the deletion. No automatic PR approval. |
 | R4 | A candidate changes the root to `components/pure` and adds `components/pure/q/src/a`. Repeat after the root is independently adopted. | The candidate cannot exempt its own new path. With that trusted base it is excluded. Config changes and nonmodule paths remain reviewable. |
 
 ## Builder
 
-Example invocation sequence in an adopted fixture:
-
-```text
-agent-modules --json plan queue
-agent-modules --json project queue --fresh --key p1
-agent-modules --json decide queue --projection p1 --key d1
-agent-modules --json build queue --decision d1 --key b1
-agent-modules --json status --key b1
-agent-modules --json audit queue --candidate <candidate-digest> --contract queue/v2 --key a1
-```
-
-Replace the placeholder with the returned digest. A pending action needs
-`status`, not a second key. Check each transition before continuing.
+Ask the coordinating agent to rebuild `queue` from its specification and
+qualify `queue/v2`. Expect separate projection, decision, implementation
+and audit results. A pending action needs observation of the original
+request, not a second key. Check each transition before continuing.
 
 - **B1 - Projection.** Build in two different checkout locations with equal
   inputs. Require equal locks. Change one shared obligation and require

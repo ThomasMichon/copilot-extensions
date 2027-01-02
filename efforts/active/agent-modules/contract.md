@@ -1,11 +1,12 @@
-# agent-modules v1: repository and command contract
+# agent-modules v1: repository and handoff contract
 
 [Proposal](README.md) | [Simulation](simulation.md) | [Acceptance cases](scenarios.md)
 
-Proposed behavior, not available commands. `agent-modules` is the plugin
-and logical CLI name. `modules` is the repository configuration namespace.
-The CLI owns discovery, projection, a bounded development protocol and
-qualification records. It does not own the editor, model, queue or forge.
+`agent-modules` is the proposed guidance plugin. `modules` is the
+repository configuration namespace. The [skills](guidance.md) teach
+agents to apply these conventions with the adopter's existing tools.
+Version 1 describes repository data and behavior, not a CLI, installer,
+host, orchestration service or compulsory runtime protocol.
 
 ## Repository opt-in
 
@@ -23,8 +24,8 @@ repository-relative directory string, default `modules`. For example,
 It does not also scan `modules/`. The location of the config never moves.
 
 Use the current Git worktree, not its common directory or anchor. From a
-subdirectory, use the innermost containing checkout. An explicit `--repo`
-must name a checkout root and takes precedence; never fall through to a
+subdirectory, use the innermost containing checkout. An explicitly selected
+checkout root takes precedence; never fall through to a
 different repository. Do not cross a nested repository to find an opt-in.
 No config means `not_adopted`, even if the default directory exists.
 No environment override, machine preference, implicit migration or
@@ -131,78 +132,30 @@ for exclusion. A module-only PR still follows the repository's verdict,
 CI and merge rules. The plugin reports paths; it never edits forge rules,
 approves a PR or infers review support from discovery success.
 
-## Command surface
+## Handoff and recovery
 
-`agent-modules [--repo PATH] [--json] VERB ...`. Read-only commands
-never provision a host, install a tool, write a lock or execute module code.
-Module selectors are IDs, not paths. The coordinator supplies operation
-names and structured inputs, not natural-language steering.
+Report adoption, relative root, module IDs, invalid entries, affected
+contracts, missing capabilities and the next responsible actor. For
+example: `queue: adoption blocked; shared retry rules conflict with
+queue/v2; specification owner to reconcile`. These are observations to
+communicate, not a new machine protocol. Inspection and planning never
+launch agents, install tools or execute candidate code.
 
-| Verb | Required result or effect |
-|---|---|
-| `list` | Report adoption, resolved relative root and IDs in ordinal order, including invalid entries with diagnostics. |
-| `show ID` | Report declaration, selected profile, effective constraints, proposed and adopted lock IDs, current evidence and precise stale reasons. |
-| `plan ID` | Compare current inputs with the adoption, name invalidated contracts and affected consumers, report missing capabilities and distinguish proposed from trusted review roots. |
-| `project ID [--fresh]` | Freeze a proposal and materialize its bounded inputs. `--fresh` starts a clean workspace without deleting existing files. Do not adopt or run a builder. |
-| `decide ID --projection KEY` | Request the module agent's decision for the named project operation. No implementation work. |
-| `build ID --decision KEY` | Request a candidate and developer tests in the workspace of that accepted decision. Return the candidate digest and staged output inventory. |
-| `audit ID --candidate DIGEST --contract FAMILY/vN` | Run independent checks for this artifact and provided contract. Report developer checks separately. |
-| `resolve --application FILE` | Read-only. Resolve the application's declared selections and report the proposed immutable graph or every unresolved edge. |
-| `assemble --application FILE --graph DIGEST` | Verify the selection again and exercise the composition against mocks. No live bindings or deployment. |
-| `status --key KEY` | Read-only. Return the recorded operation, its disposition, recoverable handles and next action without retrying it. |
+For a consequential operation, use the owning provider's preview,
+authorization and stable request key. Preserve the selected module, input
+digests and handle before proceeding. Reusing a key with different intent
+conflicts. After a disconnect rediscover the original target, inspect
+the existing request and apply the [bounded retry rule](simulation.md#event-loop-and-effects)
+to that identity. If still unknown, retain an accountable next action;
+do not launch replacement work or treat an acknowledgment as completion.
+The provider owns its journal. The plugin does not keep a second queue.
 
-`project`, `decide`, `build`, `audit` and `assemble` require `--key KEY`
-for execution. All support `--dry-run` (`-n`) without a key, returning the
-planned reads, writes, capabilities and refusals without creating state.
-Keys are nonblank strings scoped to the selected repository and worktree.
-Record the resolved request and input digests before handing off work.
-Same key and request returns the existing disposition, not a second run.
-Changed intent conflicts; changed inputs cannot retarget an existing run.
-Reconcile lost replies by key. Rediscover the original target after
-disconnect. Apply the [bounded retry rule](simulation.md#event-loop-and-effects)
-to the same request, never a new launch identity. If the outcome cannot
-be established, report `unknown` and retain an accountable next action;
-do not start replacement work.
-Keep this journal outside source and immutable runtime slots. Deleting a
-cache cannot erase an unsettled operation.
-
-`--json` writes one UTF-8 object on stdout. Required fields: `schema`
-(`agent-modules/v1`), `command`, `status`, `code`, `result` (object or
-null), `diagnostics` (ordered list of `{code, path, message}`; path may
-be null). Include `key` for keyed operations. Stable codes are for tools;
-messages explain recovery. No secrets or hidden cases. Example:
-
-```json
-{"schema":"agent-modules/v1","command":"list","status":"ok","code":"ok","result":{"modules_root":"modules","modules":["queue"]},"diagnostics":[]}
-```
-
-Exit 0 `ok` (including an explicitly reported dry run); 2 `invalid`
-(syntax, unknown option, invalid config or declaration); 3 `blocked`
-(not adopted, challenge, stale lock, conflict, unsupported capability,
-unavailable isolation or unresolved graph); 4 `failed` (completed negative
-audit); 5 `incomplete` (pending, unknown, interrupted or incomplete audit).
-`code` gives the specific reason. `list` with absent config reports
-`blocked/not_adopted`, not an empty inventory. `status` reports the
-disposition of the original request; an unknown key is `blocked/key_missing`.
-An unknown module is `blocked/module_missing`. A malformed inventory is
-`invalid`, never a successful partial list.
-No error silently substitutes a different workspace, model or provider.
-
-### Compatibility
-
-The selected executable's immutable runtime descriptor declares the
-`agent-modules/v1` command contract, config schema 1 and supported profiles.
-Do not infer these from a package version or the newest available payload.
-An older installation without a declaration cannot run v1 jobs. Unknown
-CLI syntax is invalid; readers may ignore new informational result fields
-but never an unsupported mandatory constraint. Resolve provider capabilities
-before effects, not by trying a launch and observing whether it worked.
-
-Add support in providers before switching callers. Keep old contracts and
-readers during migration, including for in-flight operations. Retire them
-only after consumers and outstanding work have moved. A downgrade that
-cannot read a lock or journal must leave it intact and report
-`blocked/unsupported_version`. No automatic rewriting of committed config.
+Check the actual selected provider's version and capabilities before
+effects. Do not assume compatibility from an installed plugin version.
+Introduce new semantics in providers before callers require them.
+Preserve old readers for outstanding operations. An incompatible rollback
+must leave locks and journals intact and report `unsupported_version`.
+No automatic rewriting of committed configuration.
 
 ## Projection and adoption
 
@@ -239,7 +192,7 @@ cannot read a lock or journal must leave it intact and report
 An incremental builder sees its own prior source, tests and optional
 notes. A fresh builder sees none of them, no earlier decision or prior
 conversation. It decides anew even for an identical lock; start this
-cycle with `project --fresh` and `decide` in a fresh workspace, not by copying
+cycle by projecting anew in a fresh workspace, not by copying
 the old decision. Both modes see the public projection and approved
 development tools, never siblings, repository history, private controls,
 credentials or unrelated host context. Enforce access, not just sparse

@@ -25,6 +25,14 @@ the specification has not done its job.
 
 ## Features
 
+### Guidance before infrastructure
+
+Agents can learn to adopt the convention, specify a module, drive a
+bounded builder and evaluate the result from task-specific guidance
+and examples. They can use existing tools without installing a new
+runtime. Substantial shared fixtures have a separate lifecycle under
+the suite installer, not a hidden installation path inside the plugin.
+
 ### Bounded development
 
 An agent can adopt a coherent projection, challenge contradictions, improve
@@ -80,5 +88,7 @@ isolated working directory alone is not a security boundary.
 
 - [Agent fabric](../../agent-fabric/README.md)
 - [Plugin service model](../../plugin-services/README.md)
+- [Harness guidance](../../harness-guidance/README.md)
+- [Application footprints](../../installer/application-footprints/README.md)
 - [Suite invariants](../../../docs/INVARIANTS.md)
 - [Proposed contract and acceptance plan](../../../efforts/active/agent-modules/README.md)

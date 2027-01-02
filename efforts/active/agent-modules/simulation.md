@@ -2,6 +2,10 @@
 
 [Proposal](README.md) | [Repository contract](contract.md) | [Acceptance cases](scenarios.md)
 
+This is the behavior the [guidance](guidance.md) teaches agents to
+specify and validate. It is not a runner bundled with the plugin.
+Use an adopter's existing harness or a separately installed fixture.
+
 ## Portable transition
 
 One request yields one response. These are **values**, not a requirement
@@ -127,7 +131,7 @@ separately. Notes never affect the digest, executable, or verdict.
 
 ## Resolve and assemble
 
-`--application` is a checked repository-relative YAML file outside module
+An application declaration is a reviewed repository-relative YAML file outside module
 outputs, using the same parsing and containment rules as repository config.
 The following is the **selection request**, not the resolved lock:
 
