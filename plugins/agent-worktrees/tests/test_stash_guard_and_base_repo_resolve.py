@@ -80,6 +80,38 @@ def test_shell_git_stash_readonly_and_redirect_policy(
     assert bool(result) is denied
 
 
+@pytest.mark.parametrize("escape", [r"\x2f", r"\057", r"\u002f", r"\U0000002f"])
+@pytest.mark.parametrize("posture", ["reference", "worktree", "delegated"])
+def test_shell_git_stash_list_ansi_c_encoded_absolute_target_from_outside_denies(
+    tmp_path: Path, escape: str, posture: str,
+) -> None:
+    root = tmp_path / "target"
+    (root / ".git").mkdir(parents=True)
+    row: dict[str, Any] = {
+        "name": "target",
+        "path": str(root),
+        "delegate": "agent-bridge" if posture == "delegated" else "none",
+    }
+    if posture != "delegated":
+        row["posture"] = posture
+    target = str(root / "notes.txt").replace("\\", "/")
+    if target.startswith("/"):
+        encoded = escape + target[1:]
+    else:
+        first_enc = f"\\x{ord(target[0]):02x}" if escape == r"\x2f" else (
+            f"\\{ord(target[0]):03o}" if escape == r"\057" else (
+                f"\\u{ord(target[0]):04x}" if escape == r"\u002f" else f"\\U{ord(target[0]):08x}"
+            )
+        )
+        encoded = first_enc + target[1:]
+    result = guard.decide({
+        "toolName": "bash",
+        "cwd": str(tmp_path),
+        "toolArgs": {"command": f"git stash list > $'{encoded}'"},
+    }, env={}, home=tmp_path, guarded_roots=[row])
+    assert result is not None and result["permissionDecision"] == "deny"
+
+
 def test_worktree_posture_denial_names_operator_base_repo_remediation(tmp_path: Path) -> None:
     root = tmp_path / "target"
     (root / ".git").mkdir(parents=True)

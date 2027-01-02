@@ -409,6 +409,24 @@ def normalize_post_command(
     return re.sub(r"^\s*\.\s+", "", seg, count=1), False
 
 
+_ANSI_SIMPLE = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def _decode_ansi_escape(seg: str, index: int) -> tuple[str, int]:
+    """Decode one Bash ANSI-C escape starting at ``seg[index] == '\\\\'``."""
+    esc = seg[index + 1]
+    if esc in _ANSI_SIMPLE:
+        return _ANSI_SIMPLE[esc], index + 2
+    if esc in {"x", "u", "U"} and (m := re.match(rf"[0-9A-Fa-f]{{1,{2 if esc == 'x' else 4 if esc == 'u' else 8}}}", seg[index + 2:])):
+        code = int(m.group(0), 16)
+        return (chr(code) if 0 <= code <= 0x10FFFF else ""), index + 2 + len(m.group(0))
+    if "0" <= esc <= "7" and (m := re.match(r"[0-7]{1,3}", seg[index + 1:])):
+        return chr(int(m.group(0), 8) & 0xFF), index + 1 + len(m.group(0))
+    if esc == "c" and index + 2 < len(seg):
+        return chr(ord(seg[index + 2].upper()) ^ 0x40), index + 3
+    return "\\" + esc, index + 2
+
+
 def git_tokens(
     seg: str, tool: str, *, split_redirects: bool = False,
     strip_redirects: bool = False, syntax: set[str] | None = None,
@@ -446,9 +464,9 @@ def git_tokens(
             if char == "'":
                 quote = None
             elif char == "\\" and index + 1 < len(seg):
-                esc = seg[index + 1]
-                current.append({"n": "\n", "r": "\r", "t": "\t", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "e": "\x1b", "E": "\x1b"}.get(esc, esc))
-                index += 1
+                decoded, index = _decode_ansi_escape(seg, index)
+                current.append(decoded)
+                continue
             else:
                 current.append(char)
         elif quote:
@@ -714,54 +732,20 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
             or (powershell_escapes and char == "`")
             or (cmd_escapes and char == "^")
         )
-        if (
-            quote != "'"
-            and continuation_escape
-            and index + 1 < len(cmd)
-            and cmd[index + 1] in {"\r", "\n"}
-        ):
-            index += 2
-            if (
-                index < len(cmd)
-                and cmd[index - 1] == "\r"
-                and cmd[index] == "\n"
-            ):
-                index += 1
+        if quote != "'" and continuation_escape and index + 1 < len(cmd) and cmd[index + 1] in {"\r", "\n"}:
+            index += 2 + int(index + 2 < len(cmd) and cmd[index + 1] == "\r" and cmd[index + 2] == "\n")
             after_redirect_gt = prev_redirect_gt
             continue
         if quote:
-            if (
-                posix_escapes
-                and quote == '"'
-                and cmd.startswith("$(", index)
-                and (end := _shell_expression_end(cmd, index, "$(", tool)) is not None
-            ):
+            if posix_escapes and quote == '"' and cmd.startswith("$(", index) and (end := _shell_expression_end(cmd, index, "$(", tool)) is not None:
                 current.append(cmd[index:end])
                 index = end
                 continue
             current.append(char)
             if (
-                powershell_escapes
-                and quote == "'"
-                and char == "'"
-                and index + 1 < len(cmd)
-                and cmd[index + 1] == "'"
-            ):
-                current.append(cmd[index + 1])
-                index += 1
-            elif (
-                posix_escapes
-                and quote == '"'
-                and char == "\\"
-                and index + 1 < len(cmd)
-            ):
-                current.append(cmd[index + 1])
-                index += 1
-            elif (
-                powershell_escapes
-                and quote == '"'
-                and char == "`"
-                and index + 1 < len(cmd)
+                (powershell_escapes and quote == "'" and char == "'" and index + 1 < len(cmd) and cmd[index + 1] == "'")
+                or (posix_escapes and quote == '"' and char == "\\" and index + 1 < len(cmd))
+                or (powershell_escapes and quote == '"' and char == "`" and index + 1 < len(cmd))
             ):
                 current.append(cmd[index + 1])
                 index += 1

@@ -1822,6 +1822,25 @@ def test_shell_git_stash_list_literal_backslash_target_on_posix_denies(
     assert d and d["permissionDecision"] == "deny"
 
 
+@pytest.mark.parametrize("escape", [r"\x2f", r"\057", r"\u002f", r"\U0000002f"])
+def test_shell_git_stash_list_ansi_c_encoded_absolute_target_from_outside_denies(
+    tmp_path: Path, anchor: list[dict[str, str]], escape: str,
+) -> None:
+    gp = anchor[0]["path"]
+    target = str(Path(gp) / "notes.txt").replace("\\", "/")
+    if target.startswith("/"):
+        encoded = escape + target[1:]
+    else:
+        first_hex = f"\\x{ord(target[0]):02x}" if escape == r"\x2f" else (
+            f"\\{ord(target[0]):03o}" if escape == r"\057" else (
+                f"\\u{ord(target[0]):04x}" if escape == r"\u002f" else f"\\U{ord(target[0]):08x}"
+            )
+        )
+        encoded = first_hex + target[1:]
+    d = guard.decide(_shell(f"git stash list > $'{encoded}'", tmp_path), env={}, home=tmp_path, anchors=anchor)
+    assert d and d["permissionDecision"] == "deny"
+
+
 def test_deny_reason_names_operator_base_repo_remediation(
     tmp_path: Path, anchor: list[dict[str, str]],
 ) -> None:

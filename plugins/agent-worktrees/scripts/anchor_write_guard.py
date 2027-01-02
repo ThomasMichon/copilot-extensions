@@ -637,19 +637,12 @@ def _linked_worktree_git_dir(
 def _shell_hit(
     cmd: str, cwd: str, anchors: list[dict[str, str]], tool: str,
 ) -> dict[str, str] | None:
-    """Return an anchor hit for a shell command that WRITES into an anchor, or
-    None. Fires only on a real write target (redirect target / command-position
-    write verb argument / git mutation via ``-C <anchor>`` or the effective cwd),
-    never a path merely mentioned in an assignment, ``cd``, or a quoted data
-    payload."""
-    # Cheap early-out: no write-ish token anywhere -> definitely a read.
+    """Return an anchor hit for a shell command that writes into an anchor, or None."""
     if not _WRITE_VERBS.search(cmd):
         return None
     import anchor_shell_parser as parser
 
     canon_anchor = {_canon(a["path"]): a for a in anchors if a.get("path")}
-    # Effective cwd -- starts at the tool's cwd and follows in-command ``cd``s so
-    # a repo-scoped git write (no ``-C``) is attributed to the right repo.
     eff_cwd = cwd
     literal_roots = {}
 
@@ -667,11 +660,6 @@ def _shell_hit(
             if is_git else (None, [], [], False)
         )
         git_write = _git_subcommand_is_write(subcmd)
-        # A ``pull`` invocation is exempt from ``git_write`` ONLY when its
-        # actual SUBCOMMAND (not merely the word ``pull`` anywhere in the
-        # segment) is ``pull`` and the
-        # segment also explicitly carries ``--ff-only``. Any other write-sub
-        # verb (or a pull lacking that flag) is untouched.
         is_pull = subcmd == "pull"
         if (
             git_write
