@@ -131,6 +131,48 @@ async def test_owner_failure_redacts_before_output_truncation(owner_process: Own
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("platform", "verb", "override", "expected"), [
+    ("win32", "bind-session", None, 300),
+    ("win32", "bind-session", 90, 90),
+    ("win32", "record", None, 120),
+    ("linux", "bind-session", None, 120),
+    ("darwin", "bind-session", None, 120),
+])
+async def test_slow_binding_receipt_deadline(
+    owner_process: OwnerProcess, monkeypatch: pytest.MonkeyPatch,
+    platform: str, verb: str, override: int | None, expected: int,
+) -> None:
+    payload = {
+        "bound": True, "is_head": True, "worktree_id": "worktree-a",
+        "session": "native-a", "head_session": "native-a",
+    }
+    process, factory = owner_process(json.dumps(payload).encode(), returncode=0)
+    monkeypatch.setattr(authority, "sys", SimpleNamespace(platform=platform), raising=False)
+
+    async def wait_for(receipt: Any, timeout: float) -> Any:
+        result = await receipt
+        assert timeout == expected
+        if timeout < 219:
+            raise TimeoutError
+        return result
+
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
+    args = [verb, "--worktree-id", "worktree-a"]
+    if verb == "bind-session":
+        args.extend(["--session-id", "native-a"])
+    call = (authority.worktree_command(args, "project-a") if override is None
+            else authority.worktree_command(args, "project-a", timeout=override))
+    if expected >= 219:
+        assert await call == payload
+    else:
+        with pytest.raises(AcquisitionRefused) as refused:
+            await call
+        assert refused.value.code == "owner_operation_pending"
+    factory.assert_awaited_once()
+    process.communicate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_owner_timeout_preserves_unknown_outcome_without_retry(owner_process: OwnerProcess) -> None:
     process, factory = owner_process(returncode=None)
     process.communicate.side_effect = TimeoutError("synthetic acknowledgement timeout")
