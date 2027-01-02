@@ -1,6 +1,6 @@
 ---
 name: planning-efforts
-description: 'Create, plan, resume, journal, and archive tracked multi-step efforts under efforts/. Not for filing issues or writing standalone docs.'
+description: 'Plan, resume, journal or archive tracked efforts. Not issue filing.'
 ---
 
 # Planning Efforts

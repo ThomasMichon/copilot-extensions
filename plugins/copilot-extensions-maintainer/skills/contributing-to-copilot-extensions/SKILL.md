@@ -1,6 +1,6 @@
 ---
 name: contributing-to-copilot-extensions
-description: 'Author and land changes in ThomasMichon/copilot-extensions: worktree PR flow, changefiles, test/install-contract gates, visions, and rollout boundaries.'
+description: 'Contribute to copilot-extensions: changefiles, tests, PRs and release gates.'
 ---
 
 # Contributing to copilot-extensions

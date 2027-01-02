@@ -65,6 +65,7 @@ def test_packaged_source_installer_imports_without_checkout(
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / group["canonicalDir"] / name, target)
     probe = """
+import shutil
 import sys
 from pathlib import Path
 bundle = Path(sys.argv[1])
@@ -74,6 +75,12 @@ import install_source
 import installer_engine_short_slot
 assert Path(install_source.__file__).samefile(engine / "install_source.py")
 assert Path(installer_engine_short_slot.__file__).samefile(engine / "installer_engine_short_slot.py")
+runtime = bundle.parent / "prepared" / "runtime"
+runtime.mkdir(parents=True)
+reference = engine / "runtime_application_artifacts.py"
+shutil.copyfile(reference, runtime / reference.name)
+owner = installer_engine_short_slot.artifact_owner(bundle.parent / "app", runtime.parent)
+assert Path(owner.__file__).samefile(reference)
 """
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", probe, str(tmp_path / prefix)], cwd=tmp_path,
@@ -98,6 +105,23 @@ def test_packaged_source_tools_ship_the_trusted_runtime_resource_inputs() -> Non
             for name in (*resources.APPLICATIONS, resources.CONSUMER.name)
         }
         assert wanted <= shipped, sorted(wanted - shipped)
+
+
+def test_installer_materialization_does_not_repeat_application_artifact_owner() -> None:
+    from materialize_installer_engine import derived_file_pairs
+
+    artifact = "runtime_application_artifacts.py"
+    targets = {destination for _, destination in derived_file_pairs(ROOT, ROOT)}
+    assert not any(target.name == artifact for target in targets)
+    for manifest, prefix in (
+        ("plugins/agent-worktrees/packaged-assets.json", "project-manager-release"),
+        ("worktree-manager/packaged-assets.json", "runtime-input-provider"),
+        ("worktree-manager/packaged-assets.json", "runtime-source-tools"),
+    ):
+        groups = json.loads((ROOT / manifest).read_bytes())["groups"]
+        copies = [f"{group['payloadDir']}/{name}" for group in groups for name in group["files"]
+                  if Path(name).name == artifact and prefix in Path(group["payloadDir"]).parts]
+        assert copies == [f"scripts/{prefix}/libs/installer-engine/{artifact}"]
 
 
 @pytest.mark.parametrize("provider", ["runtime-input-provider", "runtime-source-tools"])

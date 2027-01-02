@@ -1,6 +1,6 @@
 ---
 name: backporting-visions
-description: 'Derive or reset a north-star vision from an existing component (Onboarding Superset or Architecture Reset) and audit invariant conformance.'
+description: 'Derive or reset a vision from an existing system; audit invariants.'
 ---
 
 # Backporting Visions

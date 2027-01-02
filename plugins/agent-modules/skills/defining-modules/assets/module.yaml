@@ -1,0 +1,15 @@
+schema_version: 1
+id: queue
+profile: python/v1
+entry: decision.py
+provides:
+  - {contract: queue/v1, capabilities: [reserve]}
+  - {contract: queue/v2, capabilities: [reserve, bind]}
+consumes: []
+ports: [launch]
+inputs:
+  - specifications/shared/constitution.md
+  - specifications/shared/framework.md
+  - specifications/queue/v1.md
+  - specifications/queue/v2.md
+  - specifications/queue/examples.json

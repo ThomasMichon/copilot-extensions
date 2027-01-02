@@ -1,6 +1,6 @@
 ---
 name: defining-subagents
-description: 'Write or review a Copilot .agent.md definition, tool scope, MCP readiness, and recursion guards. Not for routing a current task.'
+description: 'Author or review .agent.md tools, MCP and recursion. Not routing.'
 ---
 
 # Defining Sub-Agents

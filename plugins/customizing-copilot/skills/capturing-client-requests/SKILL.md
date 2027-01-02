@@ -1,6 +1,6 @@
 ---
 name: capturing-client-requests
-description: 'Capture and inspect a Copilot CLI request locally via a 127.0.0.1 fake provider for instruction/tool byte accounting (zero quota).'
+description: 'Capture CLI request bytes via a local fake provider, no quota.'
 ---
 
 # Capturing Client Requests

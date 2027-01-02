@@ -108,6 +108,7 @@ Legacy `~/.<app>/` roots remain supported on unmigrated (`legacy`) machines.
 | [budget-guidance](../plugins/budget-guidance/) | Monthly quota and usage | Marketplace SDK extension | Reads the requesting session on demand; no startup writer |
 | [efforts](../plugins/efforts/) | Planning and execution skills, plus opt-in transactional agendas with ordered subqueues and context-qualified continuations | Marketplace payload (skills + assets + standard-library Python helper) | Loaded on demand when a skill matches; legacy execution remains explicit; no runtime to install; optional agency/Manager delivery is separately negotiated |
 | [visions](../plugins/visions/) | North-star skills (`envisioning`, `visions-setup`) | Marketplace payload (skills + assets) | Loaded on demand when a skill matches; no runtime to install |
+| [agent-modules](../plugins/agent-modules/) | Contract-driven module development | Opt-in guidance, six skills and templates | No CLI, service or installer; uses the adopter's existing tools |
 | [context-handoff](../plugins/context-handoff/) | Continuity rules + session **extension** + handoff skills | Marketplace payload; no session guidance writer | Native rules carry standing policy. The extension supplies monitoring and transfer tools independently. |
 | [customizing-copilot](../plugins/customizing-copilot/) | Customization and CLI-diagnostics skills (authoring skills, sub-agents, MCP servers, plugins, harnesses, review, startup hangs, module decomposition, agent hoisting, guidance-change A/B evaluation) | Marketplace payload (skills) | Loaded on demand when a CLI customization or startup-diagnostics prompt matches; no runtime to install |
 | [copilot-extensions-harness](../plugins/copilot-extensions-harness/) | Consumer diagnosis, release checks and canonical repair boundary | Payload-only skills and static consumer projection | No hooks, agents or runtime; unrelated product tasks do not acquire source-maintenance scope |
@@ -444,7 +445,7 @@ flowchart TB
 
 > The `PO` node — `efforts`, `visions`, `context-handoff`, `customizing-copilot`,
 > `copilot-extensions-harness`, `wsl-setup`, `harness-knowledge`, and
-> `ai-attribution`, `agent-conduct-guidance`, `agent-roles`, and
+> `ai-attribution`, `agent-conduct-guidance`, `agent-roles`, `agent-modules`, and
 > `agent-remote-driver` —
 > deploy entirely from the marketplace payload — no installer, no
 > `~/.agent-*` runtime, no binstub.
