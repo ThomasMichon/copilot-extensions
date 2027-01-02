@@ -10,8 +10,7 @@ from typing import ContextManager, Literal, Protocol
 from zdd.private_protocol import Deadline, PeerIdentity, read_frame, write_frame
 from zdd.private_receiver import GuardedChannel
 
-from . import cache_recovery, serving_context
-from .cache import get_cache
+from . import serving_context
 from .rendezvous import Endpoint, is_local_native_endpoint
 from .service_cooperative_readiness import _slot_evidence
 from .service_handoff import peer_identity
@@ -62,15 +61,6 @@ def _offer(candidate: Candidate) -> dict[str, object]:
     }
 
 
-def _cache_scope() -> tuple[str, str]:
-    cache = get_cache()
-    with cache._selection_guard():
-        cache._refresh_selection()
-        return cache_recovery.source_key(cache._root_dir), cache_recovery.source_key(
-            cache._base_dir
-        )
-
-
 def attest_candidate(
     channel: GuardedChannel,
     deadline: Deadline,
@@ -93,22 +83,17 @@ def attest_candidate(
             observe_endpoint() == candidate.endpoint
             and observe_selection() == candidate.selection
             and _slot_evidence() == (candidate.generation, candidate.slot_identity)
-            and _cache_scope() == candidate.cache_scope
         )
 
     try:
         if not matches():
             return False
-        context = serving_context.verify()
+        context, read_scope = serving_context.verify_scoped_primary()
         if not matches():
             return False
     except (OSError, RuntimeError, ValueError):
         return False
-    if (
-        context.get("state") != "verified"
-        or context.get("context") != candidate.context
-        or context.get("primary_at_start") != "readable"
-    ):
+    if context != candidate.context or read_scope != candidate.cache_scope:
         return False
     channel.check_peer(deadline)
     write_frame(channel, {**offer, "prepared": True}, deadline)

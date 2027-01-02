@@ -18,8 +18,9 @@ from single_instance_lease import AlreadyRunningError, SingleInstance
 from zdd.private_protocol import Deadline, PeerIdentity
 from zdd.private_receiver import GuardedChannel
 
+from agent_vault import cache_protection, cache_recovery, serving_context
 from agent_vault import service_cooperative_transfer as transfer
-from agent_vault import serving_context
+from agent_vault.cache import PersistentCache
 from agent_vault.rendezvous import Endpoint
 from agent_vault.service_handoff import peer_identity
 
@@ -136,6 +137,39 @@ class Listener(Protocol):
     def close(self) -> None: ...
 
 
+def test_scoped_primary_pins_the_store_during_selection_aba(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, original, alternate = (tmp_path / name for name in ("configured", "a", "b"))
+    for path in (original, alternate):
+        path.mkdir()
+        (path / "credential-cache.enc").write_bytes(b"fixture")
+    selected = original
+    reads = []
+    monkeypatch.setenv("AGENT_VAULT_CACHE_DIR", str(root))
+    monkeypatch.setattr(cache_recovery, "selected_cache", lambda _root: (selected, None))
+    monkeypatch.setattr(cache_recovery, "source_key", lambda path: path.name)
+    instance = PersistentCache(root)
+    monkeypatch.setattr(instance, "_crypto_available", lambda: True)
+
+    def read(*, readonly: bool, strict: bool) -> dict[str, object]:
+        nonlocal selected
+        assert readonly and strict
+        selected = alternate
+        try:
+            instance._refresh_selection()
+            reads.append(instance._base_dir)
+            return {"v": 1, "entries": {}}
+        finally:
+            selected = original
+
+    monkeypatch.setattr(instance, "_read_selected_store", read)
+    assert cache_protection.inspect_scoped_primary(instance) == ("readable", ("configured", "a"))
+    assert reads == [original]
+    assert not instance._store_pinned
+
+
 @contextmanager
 def native_channel(
     root: Path,
@@ -231,14 +265,14 @@ def test_private_prepare_to_commit(
     deadline = Deadline(3, cancelled=cancelled)
     transaction = transfer.CooperativeTransfer(initial, candidate, owner, deadline)
 
-    def primary() -> dict[str, str]:
-        return {
-            "state": "verified",
-            "context": context,
-            "primary_at_start": case if case in ("empty", "unreadable") else "readable",
-        }
+    def primary() -> tuple[str, tuple[str, str]]:
+        if case in ("empty", "unreadable"):
+            raise serving_context.ServingContextError(
+                "cache_primary_unreadable", "fixture refusal"
+            )
+        return context, ("different", "cache") if case == "wrong_cache" else candidate.cache_scope
 
-    monkeypatch.setattr(serving_context, "verify", primary)
+    monkeypatch.setattr(serving_context, "verify_scoped_primary", primary)
     monkeypatch.setattr(
         transfer,
         "_slot_evidence",
@@ -246,11 +280,6 @@ def test_private_prepare_to_commit(
             candidate.generation,
             ("old", "inode") if case == "wrong_slot" else candidate.slot_identity,
         ),
-    )
-    monkeypatch.setattr(
-        transfer,
-        "_cache_scope",
-        lambda: ("different", "cache") if case == "wrong_cache" else candidate.cache_scope,
     )
 
     def attest(channel: GuardedChannel) -> None:
